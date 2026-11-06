@@ -105,13 +105,34 @@ fn main() {
         assert_eq!(ior_engine_process_key(engine, 0x6E), 0); // 'n' forwarded
     }
 
-    // Back to Chinese and a punctuation example: with an empty preedit the
-    // comma commits the Chinese counterpart directly.
+    // Back to Chinese: with the documented default `engine.chinese_punct =
+    // false` (half-width symbols, see README) the comma is forwarded
+    // as-is even in Chinese mode.
     // SAFETY: engine is live for the whole demo.
     unsafe {
         assert_eq!(ior_engine_process_key(engine, 0xFFE2), 1); // Shift_R
         assert_eq!(ior_engine_ascii_mode(engine), 0);
+        assert_eq!(ior_engine_process_key(engine, 0x2C), 0); // ',' forwarded
     }
+
+    // SAFETY: engine is released exactly once before the config demo below.
+    unsafe { ior_engine_free(engine) };
+
+    // Chinese punctuation is opt-in via config: point XDG_CONFIG_HOME at a
+    // temp dir holding `chinese_punct = true`, then create a second engine
+    // the same way the fcitx5 shell does — with an empty preedit the comma
+    // now commits the full-width counterpart directly.
+    let cfg_dir = std::env::temp_dir().join("ior-m0-demo-config");
+    let ior_dir = cfg_dir.join("fcitx5").join("ior");
+    std::fs::create_dir_all(&ior_dir).expect("mkdir temp config");
+    std::fs::write(
+        ior_dir.join("config.toml"),
+        "[engine]\nchinese_punct = true\n",
+    )
+    .expect("write temp config");
+    std::env::set_var("XDG_CONFIG_HOME", &cfg_dir);
+    let engine = ior_engine_new();
+    assert!(!engine.is_null(), "engine allocation failed");
     assert_eq!(key(engine, 0x2C), 2, "',' should commit '，'");
     println!("punct: {}", take_commit(engine));
 

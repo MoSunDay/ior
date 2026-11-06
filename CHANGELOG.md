@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### fix(addon)：m0_demo 与文档默认值对齐——chinese_punct 默认半角，示例改为经 config 打开全角标点
+
+- 症状：`cargo run -p fcitx5-ior --example m0_demo` 在标点断言处 panic
+  （`',' should commit '，'`，实际 forward）。
+- 根因：M2b（245a501）起 `engine.chinese_punct` 默认 `false`（README 明示
+  "默认 false = 半角符号"），示例仍按 M0 时代全角默认断言；CI 只编译不运行
+  example，故长期未被发现。
+- 修复：默认路径断言改为半角逗号 forward（status 0）；随后以临时
+  `XDG_CONFIG_HOME` + `[engine] chinese_punct = true` 重建引擎，演示
+  空预edit 逗号直上屏 `，`（status 2），与 fcitx5 壳创建路径一致。
+- 验证：m0_demo 全绿；`cargo test --workspace` 全过；fmt/clippy/行数检查通过。
+
+
 ### feat(voice)：实时预览默认开启——ctrl+grave 一按即实时转写，再按关闭上屏
 
 - `voice.live` 默认 `false` → `true`：按 `ctrl+grave` 开始录音后面板实时
