@@ -13,7 +13,7 @@
   example，故长期未被发现。
 - 修复：默认路径断言改为半角逗号 forward（status 0）；随后以临时
   `XDG_CONFIG_HOME` + `[engine] chinese_punct = true` 重建引擎，演示
-  空预edit 逗号直上屏 `，`（status 2），与 fcitx5 壳创建路径一致。
+  空 preedit 逗号直上屏 `，`（status 2），与 fcitx5 壳创建路径一致。
 - 验证：m0_demo 全绿；`cargo test --workspace` 全过；fmt/clippy/行数检查通过。
 
 
