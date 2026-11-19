@@ -78,12 +78,37 @@ pub struct Response {
 /// Sends `req` and waits for the full response. Errors carry a short
 /// `what failed` prefix for the journal.
 pub fn post(req: &Post) -> Result<Response, String> {
-    let addr = (req.url.host.as_str(), req.url.port)
+    let request = build_request_bytes(&req.url, &req.content_type, &req.headers, &req.body);
+    exchange(&req.url, &request, req.timeout_ms)
+}
+
+/// One GET request with extra headers and no body (e.g. `/v1/models`
+/// discovery). Same error style as [`post`].
+pub fn get(url: &Url, headers: &[(String, String)], timeout_ms: u64) -> Result<Response, String> {
+    let host = if url.port == 80 {
+        url.host.clone()
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
+    let mut head = format!(
+        "GET {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n",
+        url.path
+    );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    exchange(url, head.as_bytes(), timeout_ms)
+}
+
+/// Connects, writes `request`, reads until a complete response parses.
+fn exchange(url: &Url, request: &[u8], timeout_ms: u64) -> Result<Response, String> {
+    let addr = (url.host.as_str(), url.port)
         .to_socket_addrs()
-        .map_err(|err| format!("asr dns {}: {err}", req.url.host))?
+        .map_err(|err| format!("asr dns {}: {err}", url.host))?
         .next()
-        .ok_or_else(|| format!("asr host {} resolved to nothing", req.url.host))?;
-    let timeout = Duration::from_millis(req.timeout_ms);
+        .ok_or_else(|| format!("asr host {} resolved to nothing", url.host))?;
+    let timeout = Duration::from_millis(timeout_ms);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|err| format!("asr connect {addr}: {err}"))?;
     stream
@@ -92,9 +117,8 @@ pub fn post(req: &Post) -> Result<Response, String> {
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|err| format!("asr socket: {err}"))?;
-    let request = build_request_bytes(&req.url, &req.content_type, &req.headers, &req.body);
     stream
-        .write_all(&request)
+        .write_all(request)
         .map_err(|err| format!("asr send: {err}"))?;
     // Read to EOF (we always send Connection: close) but also stop as
     // soon as a complete response is parsable, so keep-alive servers
@@ -221,6 +245,36 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_hits_the_target_and_reads_the_response() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut got = vec![0u8; 4096];
+            let n = sock.read(&mut got).expect("read");
+            let text = String::from_utf8_lossy(&got[..n]).to_string();
+            assert!(
+                text.starts_with("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:"),
+                "{text}"
+            );
+            assert!(text.contains("Connection: close"));
+            let body = r#"{"object":"list","data":[{"id":"m"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).expect("write");
+        });
+        let url = parse_url(&format!("http://127.0.0.1:{port}/v1/models")).unwrap();
+        let response = get(&url, &[], 2_000).expect("get");
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"id\":\"m\""));
+        server.join().expect("server thread");
+    }
 
     #[test]
     fn parses_urls_with_and_without_ports() {

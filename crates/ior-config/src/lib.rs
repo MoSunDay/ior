@@ -45,9 +45,10 @@
 //!   booleans, same names as engine-core `FuzzyConfig`
 //! - `switches.<name>` — dynamic boolean switch table (any name)
 //! - `punct.<name>` — string or array-of-strings mapping placeholder
-//! - `voice.{enabled,hotkey,hotkey_mode,capture_command,sample_rate,
-//!   max_duration_ms}` — voice-input controls (`hotkey_mode` is
-//!   `"toggle"` | `"hold"`; rates/durations are range-checked)
+//! - `voice.{enabled,hotkey,hotkey_mode,release_action,capture_command,
+//!   sample_rate,max_duration_ms,context_chars}` — voice-input controls
+//!   (`hotkey_mode` is `"toggle"` | `"hold"`, `release_action` is
+//!   `"transcribe"` | `"cancel"`; rates/durations/ranges are checked)
 //! - `voice.asr.{engine,fallback,sensevoice_command,sensevoice_model_dir,
 //!   sensevoice_threads,timeout_ms}` — ASR engine chain (`engine` is
 //!   `"auto"` | `"sensevoice"` | `"remote"`)
@@ -77,7 +78,7 @@ mod lex;
 pub use error::ParseError;
 pub use model::{
     default_switches, default_table, to_table, AsrEngineMode, Config, DoublePinyin, Engine,
-    EnterAction, Fuzzy, HotkeyMode, Llm, LlmAsr, PunctValue, Voice, VoiceAsr,
+    EnterAction, Fuzzy, HotkeyMode, Llm, LlmAsr, PunctValue, ReleaseAction, Voice, VoiceAsr,
 };
 pub use parser::{is_bare_key, parse};
 pub use patch::{apply, apply_with_warnings, merge_tables, serialize_config, serialize_table};

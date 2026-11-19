@@ -22,7 +22,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn remote(endpoint: &str) -> AsrSettings {
     AsrSettings {
         endpoint: endpoint.to_string(),
-        model: "Qwen/Qwen3-ASR-4B".to_string(),
+        model: "Qwen/Qwen3-ASR-1.7B".to_string(),
         api_key_env: "IOR_ASR_TEST_KEY".to_string(),
         language: "zh".to_string(),
         timeout_ms: 2_000,
@@ -93,7 +93,10 @@ fn transcribe_best_falls_back_and_journals() {
     let server = std::thread::spawn(move || {
         let (mut sock, _) = listener.accept().expect("accept");
         let mut got = vec![0u8; 65536];
-        let _ = sock.read(&mut got).expect("read");
+        let n = sock.read(&mut got).expect("read");
+        let request = String::from_utf8_lossy(&got[..n]);
+        assert!(request.contains("name=\"prompt\""), "prompt field");
+        assert!(request.contains("上一句上下文"), "prompt value");
         let transcript = "远端结果";
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
@@ -112,7 +115,8 @@ fn transcribe_best_falls_back_and_journals() {
         num_threads: 1,
         timeout_ms: 2_000,
     });
-    let result = transcribe_best(&chain, b"RIFF-stub").expect("remote fallback");
+    let result =
+        transcribe_best_with_prompt(&chain, b"RIFF-stub", "上一句上下文").expect("remote fallback");
     assert_eq!(result.text, "远端结果");
     assert_eq!(result.journal.len(), 1);
     assert!(

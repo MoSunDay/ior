@@ -2,7 +2,7 @@
 //! module inside the repo line budget; parsing semantics are unchanged.
 
 use super::{expect_bool, expect_int_in, expect_nonempty_str, expect_table, parse_enum};
-use crate::model::{AsrEngineMode, HotkeyMode, Voice, VoiceAsr};
+use crate::model::{AsrEngineMode, HotkeyMode, ReleaseAction, Voice, VoiceAsr};
 use crate::value::Value;
 
 pub(super) fn parse_voice(value: &Value, warnings: &mut Vec<String>) -> Result<Voice, String> {
@@ -19,6 +19,19 @@ pub(super) fn parse_voice(value: &Value, warnings: &mut Vec<String>) -> Result<V
                     &["toggle", "hold"],
                     HotkeyMode::parse,
                 )?
+            }
+            "release_action" => {
+                voice.release_action = parse_enum(
+                    value,
+                    "voice.release_action",
+                    &["transcribe", "cancel"],
+                    ReleaseAction::parse,
+                )?
+            }
+            "context_chars" => {
+                voice.context_chars =
+                    u32::try_from(expect_int_in(value, "voice.context_chars", 0, 2_000)?)
+                        .expect("range checked")
             }
             "capture_command" => {
                 voice.capture_command =
@@ -102,6 +115,8 @@ mod tests {
         let voice = t.get_table_mut("voice").unwrap();
         voice.insert("hotkey".into(), Value::Str("ctrl+`".into()));
         voice.insert("hotkey_mode".into(), Value::Str("hold".into()));
+        voice.insert("release_action".into(), Value::Str("cancel".into()));
+        voice.insert("context_chars".into(), Value::Int(321));
         voice.insert("enabled".into(), Value::Bool(false));
         voice.insert("sample_rate".into(), Value::Int(44_100));
         voice.insert("live".into(), Value::Bool(true));
@@ -119,6 +134,8 @@ mod tests {
         assert!(!loaded.config.voice.enabled);
         assert_eq!(loaded.config.voice.hotkey, "ctrl+`");
         assert_eq!(loaded.config.voice.hotkey_mode, HotkeyMode::Hold);
+        assert_eq!(loaded.config.voice.release_action, ReleaseAction::Cancel);
+        assert_eq!(loaded.config.voice.context_chars, 321);
         assert_eq!(loaded.config.voice.sample_rate, 44_100);
         assert!(loaded.config.voice.live);
         assert_eq!(loaded.config.voice.live_interval_ms, 1_500);
@@ -149,6 +166,24 @@ mod tests {
         assert_eq!(
             from_table(&t).unwrap_err(),
             "voice.hotkey_mode: expected one of \"toggle\", \"hold\", got \"click\""
+        );
+
+        let mut t = default_table();
+        t.get_table_mut("voice")
+            .unwrap()
+            .insert("release_action".into(), Value::Str("stop".into()));
+        assert_eq!(
+            from_table(&t).unwrap_err(),
+            "voice.release_action: expected one of \"transcribe\", \"cancel\", got \"stop\""
+        );
+
+        let mut t = default_table();
+        t.get_table_mut("voice")
+            .unwrap()
+            .insert("context_chars".into(), Value::Int(2_001));
+        assert_eq!(
+            from_table(&t).unwrap_err(),
+            "voice.context_chars: expected an integer in 0..=2000, got 2001"
         );
 
         let mut t = default_table();

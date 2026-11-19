@@ -14,6 +14,7 @@
 //! - [`http`]: http://-only POST client (multipart and JSON bodies).
 //! - [`json`]: string escape/extract for the optional polish call.
 //! - [`asr`]: remote transcription request assembly and response handling.
+//! - [`context`]: recent-transcript tail sent as the remote ASR prompt.
 //!
 //! Remaining roadmap (V2-V4): silero VAD gating, streaming bilingual
 //! ASR (sherpa-onnx zipformer), batch re-decode (whisper-rs), and a
@@ -21,6 +22,7 @@
 
 pub mod asr;
 pub mod capture;
+pub mod context;
 pub mod engine;
 pub mod hotkey;
 pub mod http;

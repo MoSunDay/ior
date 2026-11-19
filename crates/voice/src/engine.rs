@@ -132,7 +132,17 @@ pub struct Transcription {
 /// engine logs one journal line and the next engine is tried; if every
 /// engine fails the returned error carries each attempt once.
 pub fn transcribe_best(chain: &[EngineConfig], wav: &[u8]) -> Result<Transcription, String> {
-    transcribe_best_inner(chain, wav, &|| false)
+    transcribe_best_inner(chain, wav, "", &|| false)
+}
+
+/// Like [`transcribe_best`], with a recent-transcript prompt. Only remote
+/// engines receive it; SenseVoice has no prompt input.
+pub fn transcribe_best_with_prompt(
+    chain: &[EngineConfig],
+    wav: &[u8],
+    prompt: &str,
+) -> Result<Transcription, String> {
+    transcribe_best_inner(chain, wav, prompt, &|| false)
 }
 
 /// Like [`transcribe_best`], but checks `cancelled` before and after each
@@ -143,12 +153,24 @@ pub fn transcribe_best_with_cancel<F: Fn() -> bool>(
     wav: &[u8],
     cancelled: &F,
 ) -> Result<Transcription, String> {
-    transcribe_best_inner(chain, wav, cancelled)
+    transcribe_best_inner(chain, wav, "", cancelled)
+}
+
+/// [`transcribe_best_with_prompt`] plus the cancellation check used by the
+/// interactive worker.
+pub fn transcribe_best_with_prompt_and_cancel<F: Fn() -> bool>(
+    chain: &[EngineConfig],
+    wav: &[u8],
+    prompt: &str,
+    cancelled: &F,
+) -> Result<Transcription, String> {
+    transcribe_best_inner(chain, wav, prompt, cancelled)
 }
 
 fn transcribe_best_inner<F: Fn() -> bool>(
     chain: &[EngineConfig],
     wav: &[u8],
+    prompt: &str,
     cancelled: &F,
 ) -> Result<Transcription, String> {
     if chain.is_empty() {
@@ -164,7 +186,7 @@ fn transcribe_best_inner<F: Fn() -> bool>(
         }
         let result = match engine {
             EngineConfig::SenseVoice(settings) => sensevoice::transcribe(settings, wav),
-            EngineConfig::Remote(settings) => asr::transcribe(settings, wav),
+            EngineConfig::Remote(settings) => asr::transcribe_with_prompt(settings, wav, prompt),
         };
         if cancelled() {
             return Err("cancelled".to_string());

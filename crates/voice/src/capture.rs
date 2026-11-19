@@ -113,9 +113,20 @@ pub struct Recorder {
     pub child: Arc<Mutex<Child>>,
     /// Its stdout pipe (raw audio stream).
     pub stdout: ChildStdout,
-    /// Disarms the kill watchdog when dropped, i.e. when the capture
-    /// loop ended before the watchdog had to fire.
-    watchdog: Option<Sender<()>>,
+    /// Disarms and reaps the kill watchdog when taken, i.e. when the
+    /// capture loop ended before the watchdog had to fire.
+    watchdog: Option<Watchdog>,
+    /// Whether the child has been killed *and* reaped already; guards
+    /// against a second group kill after the pid could be recycled.
+    reaped: bool,
+}
+
+/// The kill watchdog's disarm channel plus its thread: dropping the
+/// channel ends the loop, joining the handle proves the thread is gone
+/// before the library hosting it may be unloaded.
+struct Watchdog {
+    disarm: Sender<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Spawns `argv` with stdout piped and stderr inherited (recorder
@@ -126,6 +137,7 @@ pub fn start(argv: &[String]) -> io::Result<Recorder> {
         child,
         stdout,
         watchdog: None,
+        reaped: false,
     })
 }
 
@@ -145,6 +157,12 @@ pub fn start_guarded(
     let (child, stdout) = spawn(argv)?;
     let (tx, rx) = mpsc::channel::<()>();
     let watched = Arc::clone(&child);
+    // Set by `stop` before it kills and reaps: once the child is reaped
+    // its pid (== the process-group id) may be recycled, so the watchdog
+    // must not group-kill past this point even if it already passed the
+    // channel check when the tick expired.
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let still_armed = Arc::clone(&armed);
     let spawn_watchdog = std::thread::Builder::new()
         .name("ior-recorder-watchdog".to_string())
         .spawn(move || loop {
@@ -152,6 +170,9 @@ pub fn start_guarded(
                 // Disarmed: the capture loop ended first.
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if !still_armed.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
             }
             if should_kill() || Instant::now() >= deadline {
                 kill_child(&watched);
@@ -165,7 +186,11 @@ pub fn start_guarded(
     Ok(Recorder {
         child,
         stdout,
-        watchdog: Some(tx),
+        watchdog: Some(Watchdog {
+            disarm: tx,
+            handle: Some(spawn_watchdog.expect("checked above")),
+        }),
+        reaped: false,
     })
 }
 
@@ -175,32 +200,79 @@ fn kill_child(child: &Arc<Mutex<Child>>) {
     let mut guard = child
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = guard.kill();
+    kill_process_tree(&mut guard);
+}
+
+/// SIGKILLs the recorder's whole process group, then the child itself.
+/// A `sh -c` recorder's descendants inherit the stdout pipe write end
+/// and would keep it open past a bare child kill, so the worker's
+/// `read` would never see EOF. The group id is the child's pid (its own
+/// group leader, see [`spawn`]); killing the group is safe while the
+/// child is unreaped — the zombie leader pins the id — and `stop`
+/// reaps only after its own group kill, with the watchdog disarmed.
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The child leads its own process group (see [`spawn`]); kill the
+        // whole group so descendants holding the stdout pipe cannot keep
+        // the worker's read blocked. `/bin/kill` is procps-ng on the
+        // supported hosts; spawning it keeps the crate dependency-free.
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", pgid.as_str()])
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
 }
 
 fn spawn(argv: &[String]) -> io::Result<(Arc<Mutex<Child>>, ChildStdout)> {
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    // The recorder leads its own process group so `kill_process_tree`
+    // can SIGKILL descendants too, without touching fcitx5's group.
+    #[cfg(unix)]
+    let mut command = {
+        use std::os::unix::process::CommandExt;
+        let mut command = command_for(argv);
+        command.process_group(0);
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = command_for(argv);
+    let mut child = command.spawn()?;
     let stdout = child.stdout.take().expect("stdout was piped");
     Ok((Arc::new(Mutex::new(child)), stdout))
 }
 
+fn command_for(argv: &[String]) -> Command {
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    command
+}
+
 /// Stops a recorder: kill (it would never exit on its own) and reap.
-/// Also disarms the watchdog so it never fires on a dead pid.
+/// Disarms and joins the watchdog first, so no kill races the reap and
+/// no watchdog thread outlives the recorder.
 pub fn stop(recorder: &mut Recorder) {
-    {
-        let mut guard = recorder
-            .child
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = guard.kill();
-        let _ = guard.wait();
+    if let Some(watchdog) = recorder.watchdog.take() {
+        drop(watchdog.disarm);
+        if let Some(handle) = watchdog.handle {
+            let _ = handle.join();
+        }
     }
-    recorder.watchdog = None;
+    if recorder.reaped {
+        return;
+    }
+    recorder.reaped = true;
+    let mut guard = recorder
+        .child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    kill_process_tree(&mut guard);
+    let _ = guard.wait();
 }
 
 impl Drop for Recorder {
@@ -380,6 +452,49 @@ mod tests {
         kill.store(true, std::sync::atomic::Ordering::Relaxed);
         let pcm = read_all(&mut recorder, 1 << 20, None).expect("read");
         assert!(pcm.is_empty());
+    }
+
+    #[test]
+    fn stop_ends_a_read_blocked_on_a_grandchild_writer() {
+        // `sleep` here is the recorder's *grandchild* and inherits the
+        // stdout pipe write end: killing only `sh` (the old behavior)
+        // left the pipe open, so the worker's `read` blocked forever —
+        // no EOF, no byte cap, no stop check. The group kill must reach
+        // both processes for the EOF the capture loop needs.
+        let argv: Vec<String> = ["sh", "-c", "printf x; sleep 30"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let mut recorder = start_guarded(
+            &argv,
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(move || flag.load(std::sync::atomic::Ordering::Relaxed)),
+        )
+        .expect("spawn sh");
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let pcm = read_all(&mut recorder, 1 << 20, None).expect("read");
+            let _ = done_tx.send(pcm);
+        });
+        std::thread::sleep(Duration::from_millis(300)); // let the read block
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pcm = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("group kill must EOF the pipe promptly");
+        reader.join().expect("reader thread");
+        assert_eq!(pcm, b"x");
+    }
+
+    #[test]
+    fn double_stop_is_harmless() {
+        // stop() then Drop (read_all calls stop, Drop calls it again):
+        // the second pass must be a no-op, never a second group kill
+        // against a possibly recycled pid.
+        let mut recorder = start(&silent_recorder_argv()).expect("spawn sleep");
+        stop(&mut recorder);
+        stop(&mut recorder);
     }
 
     #[test]

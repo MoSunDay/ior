@@ -55,11 +55,12 @@ fcitx5-remote -s ior           # 切到 ior（也可用 fcitx5-configtool）
 
 ## C ABI（v2）
 
-`ior_engine_abi_version()` 返回 **2**；共 **32 个** `ior_` 符号
-（18 个 v2 核心 + 10 个 voice 增补 + 1 个 `page_key_direction` 翻页键查询
-+ 2 个全角 `full_width`/`set_full_width` + 1 个删除自造词
-`candidate_delete`）（声明见 `ioraddon.h`，Rust 侧源
-`crates/fcitx5-addon/src/ffi.rs` 等 `ffi_*.rs`）。
+`ior_engine_abi_version()` 返回 **2**；共 **34 个** `ior_` 符号
+（19 个核心/查询，其中含 `ior_engine_new`、`abi_version` 与翻页键查询
+`page_key_direction`；另有 12 个 voice 增补、2 个全角
+`full_width`/`set_full_width`、1 个删除自造词 `candidate_delete`）
+（声明见 `ioraddon.h`，Rust 侧源 `crates/fcitx5-addon/src/ffi.rs` 等
+`ffi_*.rs`）。
 v2 相对 v1 的变化：
 
 - **候选只暴露当前页**：`ior_engine_candidate_count` / `candidate`

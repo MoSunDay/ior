@@ -15,15 +15,16 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use engine_core::config::{self as core_config, EngineConfig, FuzzyConfig};
+use engine_core::config::EngineConfig;
 use engine_core::dict::Dictionary;
-use engine_core::lm::{self, GramModel};
+use engine_core::lm::GramModel;
 use engine_core::session::{self, ProcessResult, Session};
 use engine_core::user_dict::{self, UserDict};
 use ior_config as user_config;
 
+use crate::startup::{startup_dictionary, startup_lm, startup_user_config, to_engine_config};
 use crate::voice_settings;
 use crate::voice_state;
 
@@ -61,18 +62,6 @@ pub fn new_engine() -> IorEngine {
         startup_lm(),
         voice_settings::settings_from_config(&user),
     )
-}
-
-/// The full user config (engine + voice/llm sections), defaults on any
-/// miss; shared by `new_engine` and the voice runtime.
-pub fn startup_user_config() -> user_config::Config {
-    let Some(path) = config_path(
-        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    ) else {
-        return user_config::Config::default();
-    };
-    read_user_config(&path).unwrap_or_default()
 }
 
 /// Builds an engine over caller-supplied config + dictionary without a
@@ -119,161 +108,6 @@ pub fn new_engine_with_voice(
     };
     refresh(&mut engine);
     engine
-}
-
-/// Engine config for a fresh client: the user's TOML over the defaults.
-pub fn startup_config() -> EngineConfig {
-    let Some(path) = config_path(
-        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    ) else {
-        return core_config::default_config();
-    };
-    match read_user_config(&path) {
-        Some(config) => to_engine_config(&config),
-        None => core_config::default_config(),
-    }
-}
-
-/// Dictionary for a fresh client: installed `core.ior` when present and
-/// loadable, the builtin table otherwise.
-pub fn startup_dictionary() -> Dictionary {
-    let paths = dict_paths(
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    );
-    for path in paths {
-        match fs::read(&path) {
-            Ok(bytes) => match Dictionary::from_ior_bytes(&bytes) {
-                Ok(dict) => return dict,
-                Err(err) => eprintln!("ior: {}: {err}", path.display()),
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("ior: {}: {err}", path.display()),
-        }
-    }
-    Dictionary::builtin()
-}
-
-/// Optional language model for a fresh client: `core.gram` next to an
-/// installed `core.ior` (user data dir first, then system share dir).
-/// Missing files mean "no LM"; unreadable or invalid files are reported
-/// and skipped so a bad model can never prevent the engine from starting.
-pub fn startup_lm() -> Option<GramModel> {
-    let paths = lm_paths(
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    );
-    read_lm(&paths)
-}
-
-/// First readable, parseable `.gram` in `paths`; diagnostics to stderr.
-fn read_lm(paths: &[PathBuf]) -> Option<GramModel> {
-    for path in paths {
-        match fs::read(path) {
-            Ok(bytes) => match lm::from_gram_bytes(&bytes) {
-                Ok(model) => return Some(model),
-                Err(err) => eprintln!("ior: {}: {err}", path.display()),
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("ior: {}: {err}", path.display()),
-        }
-    }
-    None
-}
-
-/// `$XDG_CONFIG_HOME/fcitx5/ior/config.toml`, falling back to
-/// `$HOME/.config/fcitx5/ior/config.toml` (pure resolution).
-fn config_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
-    let base = match xdg_config_home {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => home.map(|h| Path::new(h).join(".config"))?,
-    };
-    Some(base.join("fcitx5").join("ior").join("config.toml"))
-}
-
-/// Dictionary lookup order: the user data dir first (lets a user drop in
-/// an updated `core.ior` without touching /usr), then the system share
-/// dir the install script targets.
-fn dict_paths(xdg_data_home: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
-    data_paths(xdg_data_home, home, "core.ior")
-}
-
-/// Language-model lookup order, mirroring [`dict_paths`] with `core.gram`.
-fn lm_paths(xdg_data_home: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
-    data_paths(xdg_data_home, home, "core.gram")
-}
-
-/// User data dir entry followed by the system share dir entry.
-fn data_paths(xdg_data_home: Option<&str>, home: Option<&str>, file: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let user_base = match xdg_data_home {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => home.map(|h| Path::new(h).join(".local").join("share")),
-    };
-    if let Some(base) = user_base {
-        paths.push(base.join("fcitx5").join("ior").join(file));
-    }
-    paths.push(Path::new("/usr/share/fcitx5/ior").join(file));
-    paths
-}
-
-/// Reads and validates one user config file; `None` (after a one-line
-/// stderr diagnostic, which fcitx5 shows in its journal) on any error.
-fn read_user_config(path: &Path) -> Option<user_config::Config> {
-    let text = fs::read_to_string(path).ok()?;
-    match user_config::apply_with_warnings(
-        &user_config::default_table(),
-        &user_config::parse(&text).ok()?,
-    ) {
-        Ok(loaded) => {
-            for warning in loaded.warnings {
-                eprintln!("ior: {}: {warning}", path.display());
-            }
-            Some(loaded.config)
-        }
-        Err(err) => {
-            eprintln!("ior: {}: {err}", path.display());
-            None
-        }
-    }
-}
-
-/// Maps the user-facing config model onto engine-core's runtime config.
-fn to_engine_config(cfg: &user_config::Config) -> EngineConfig {
-    let enter_action = match cfg.engine.enter_action {
-        user_config::EnterAction::Raw => core_config::EnterAction::CommitRaw,
-        user_config::EnterAction::Candidate => core_config::EnterAction::CommitBest,
-    };
-    let double_pinyin = match cfg.engine.double_pinyin {
-        user_config::DoublePinyin::Off => core_config::DoublePinyin::Off,
-        user_config::DoublePinyin::Natural => core_config::DoublePinyin::Natural,
-        user_config::DoublePinyin::Xiaohe => core_config::DoublePinyin::Xiaohe,
-        user_config::DoublePinyin::Mspy => core_config::DoublePinyin::Mspy,
-        user_config::DoublePinyin::Custom => core_config::DoublePinyin::Custom,
-    };
-    let fuzzy = &cfg.engine.fuzzy;
-    EngineConfig {
-        fuzzy: FuzzyConfig {
-            z_zh: fuzzy.z_zh,
-            c_ch: fuzzy.c_ch,
-            s_sh: fuzzy.s_sh,
-            n_l: fuzzy.n_l,
-            f_h: fuzzy.f_h,
-            an_ang: fuzzy.an_ang,
-            en_eng: fuzzy.en_eng,
-            in_ing: fuzzy.in_ing,
-        },
-        double_pinyin,
-        user_learning: cfg.engine.user_learning,
-        page_size: cfg.engine.page_size,
-        prev_page_keys: cfg.engine.prev_page_keys.clone(),
-        next_page_keys: cfg.engine.next_page_keys.clone(),
-        max_candidates: cfg.engine.max_candidates,
-        chinese_punct: cfg.engine.chinese_punct,
-        full_width: cfg.engine.full_width,
-        enter_action,
-    }
 }
 
 /// Feeds one mapped character to the session and refreshes the display
@@ -509,6 +343,7 @@ fn to_cstring(s: &str) -> CString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_core::config as core_config;
     use engine_core::dict::Dictionary;
 
     /// Ten entries for `ma` (frequency order) so paging has two full pages.
@@ -662,94 +497,6 @@ mod tests {
         assert_eq!(engine.preedit_buf.to_str(), Ok("ni"));
         assert!(!engine.candidates_buf.is_empty());
     }
-    #[test]
-    fn config_path_prefers_xdg_then_home() {
-        assert_eq!(
-            config_path(Some("/xdg"), Some("/home/u")),
-            Some(PathBuf::from("/xdg/fcitx5/ior/config.toml"))
-        );
-        assert_eq!(
-            config_path(None, Some("/home/u")),
-            Some(PathBuf::from("/home/u/.config/fcitx5/ior/config.toml"))
-        );
-        assert_eq!(config_path(None, None), None);
-        // an empty XDG_CONFIG_HOME falls back to HOME
-        assert_eq!(
-            config_path(Some(""), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.config/fcitx5/ior/config.toml"))
-        );
-    }
-
-    #[test]
-    fn dict_path_prefers_user_data_dir_then_system() {
-        assert_eq!(
-            dict_paths(Some("/xdg"), Some("/home/u")),
-            vec![
-                PathBuf::from("/xdg/fcitx5/ior/core.ior"),
-                PathBuf::from("/usr/share/fcitx5/ior/core.ior"),
-            ]
-        );
-        assert_eq!(
-            dict_paths(None, Some("/home/u")),
-            vec![
-                PathBuf::from("/home/u/.local/share/fcitx5/ior/core.ior"),
-                PathBuf::from("/usr/share/fcitx5/ior/core.ior"),
-            ]
-        );
-        assert_eq!(
-            dict_paths(None, None),
-            vec![PathBuf::from("/usr/share/fcitx5/ior/core.ior")]
-        );
-    }
-
-    #[test]
-    fn lm_path_mirrors_dictionary_lookup() {
-        assert_eq!(
-            lm_paths(Some("/xdg"), Some("/home/u")),
-            vec![
-                PathBuf::from("/xdg/fcitx5/ior/core.gram"),
-                PathBuf::from("/usr/share/fcitx5/ior/core.gram"),
-            ]
-        );
-        assert_eq!(
-            lm_paths(None, None),
-            vec![PathBuf::from("/usr/share/fcitx5/ior/core.gram")]
-        );
-    }
-
-    #[test]
-    fn read_lm_skips_missing_and_broken_files() {
-        let dir = std::env::temp_dir().join(format!("ior-lm-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("mkdir");
-        let broken = dir.join("broken.gram");
-        let good = dir.join("good.gram");
-        fs::write(&broken, b"not a gram").expect("write");
-
-        // Golden 你好=8 / 金=3 model (header + 3 unigrams + 1 bigram).
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"IOGRAM");
-        bytes.extend_from_slice(&[1, 3]);
-        for count in [3u32, 1, 0, 19] {
-            bytes.extend_from_slice(&count.to_le_bytes());
-        }
-        for key in ["你", "好", "金"] {
-            bytes.push(key.len() as u8);
-            bytes.extend_from_slice(key.as_bytes());
-        }
-        for value in [8u8, 8, 3] {
-            bytes.push(value);
-        }
-        bytes.push(6);
-        bytes.extend_from_slice("你好".as_bytes());
-        bytes.push(8);
-        fs::write(&good, bytes).expect("write");
-
-        let paths = vec![dir.join("missing.gram"), broken, good];
-        let model = read_lm(&paths).expect("loads the valid model after bad paths");
-        assert_eq!(model.total_weight(), 19);
-        assert_eq!(model.counts(), (3, 1, 0));
-        fs::remove_dir_all(&dir).ok();
-    }
 
     #[test]
     fn user_toml_maps_onto_engine_config() {
@@ -770,21 +517,5 @@ mod tests {
         assert!(!cfg.user_learning);
         assert!(cfg.fuzzy.z_zh && cfg.fuzzy.n_l);
         assert!(!cfg.fuzzy.an_ang);
-    }
-
-    #[test]
-    fn startup_config_survives_missing_or_broken_files() {
-        let dir = std::env::temp_dir().join(format!("ior-cfg-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join("config.toml");
-        // missing file -> defaults
-        assert!(read_user_config(&path).is_none());
-        // broken TOML -> None, no panic
-        fs::write(&path, "not toml at all\n").expect("write");
-        assert!(read_user_config(&path).is_none());
-        // unknown key -> warning but a usable config
-        fs::write(&path, "[engine]\nunknown_knob = 1\n").expect("write");
-        assert!(read_user_config(&path).is_some());
-        fs::remove_dir_all(&dir).ok();
     }
 }

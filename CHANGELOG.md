@@ -4,6 +4,63 @@
 
 ## [Unreleased]
 
+### feat(voice)：ctrl+grave 改为按住说话；release_action / context_chars；node04 + 1.7B 部署
+
+- `voice.hotkey_mode = "hold"` 成为推荐交互：按住 `ctrl+grave` 录音，松开
+  停止并转写；新增 `voice.release_action = "transcribe" | "cancel"`（默认
+  transcribe），hold 松手可改为一律丢弃本次录音。toggle 语义不变，且
+  release_action 在 toggle 下被忽略。C++ 热键处理改为 release 路径优先匹配，
+  松开以单独 keysym 命中（NumLock 等无关位不干扰），避免 hold 松手被 modifier
+  掩码吞掉；X11 自动重复的 release+press 对用 50ms 确认窗口吞掉，长按不会
+  反复开始/取消；`pollVoice` 的 sd-event 周期定时器在每次回调后显式
+  `setEnabled(true)` 重新武装（此前只触发一次，Final 事件可能滞留
+  transcribing）；`ior_engine_voice_stop` 现按 release_action 选择 stop/cancel。
+- 新增 `voice.context_chars`（0..=2000，默认 0；推荐 200）：把最近已上屏
+  转写文本的尾部（Unicode 字符计数，不切字节）放进远端
+  `/v1/audio/transcriptions` 的 `prompt` 表单字段；空 prompt 不上线。
+  `voice::context::{tail_chars,remember}` 为纯函数并覆盖多字节边界。
+  **vLLM 0.24 起**才消费该字段；本地 SenseVoice 忽略 prompt。
+- **型号更正**：`Qwen/Qwen3-ASR-4B` 不存在，实际发布为
+  `Qwen/Qwen3-ASR-0.6B` / `1.7B`；代码默认 fallback 与部署脚本统一改为
+  `Qwen/Qwen3-ASR-1.7B`。历史 changelog 与旧验证文档保留原文并标注
+  2026-11-18 更正。
+- `scripts/deploy-asr-node02.sh` 升级到 `vllm[audio]>=0.24` 与 1.7B 默认；
+  新增 `scripts/deploy-asr-node04.sh`：node04 无 systemd，用 venv +
+  `start-stop-daemon` 安装 `vllm[audio]==0.24.0+cu129`（PyPI 的 0.24.0 是
+  cu13 构建，565 驱动不可用）+ torch 2.11.0 cu129，
+  从 hf-mirror 预下载 1.7B，监听 18000，带 `ior-asr-ctl start|stop|restart|status|logs`。
+  `docs/NODE04-DEPLOY.md` 记录 hold/release/context 配置和冒烟命令。
+- `voice-doctor.sh` 检查 hold/release_action/context_chars，并在
+  context_chars > 0 时用 `/version` 提示服务端是否 ≥0.24；
+  `voice_cabi_driver.py` 的临时配置树补齐新键。
+- 测试：`voice_state` 覆盖 hold 松开转写并更新 context、cancel 松手丢弃；
+  `voice_worker`/`voice_live` 全链路传递 prompt；`engine` 测试断言 prompt
+  字段真正进入 multipart；workspace fmt/clippy/test 全绿。
+
+### fix(voice)：失败不再静默——错误态 3 + last_error、model auto 探测、配置按节恢复
+
+- 症状：`ctrl+grave` 语音输入长期不可用且完全无提示——worker 错误不进面板/
+  FFI；配置一节损坏即整文件回退默认，默认 model 与 node02 实际模型不一致；
+  live 预览对故障端点反复整段重试。
+- 错误通道：`voice_state` 新增 `STATE_ERROR=3` 与 `last_error_buf`，worker
+  失败（取消除外）进入 STATE_ERROR；C ABI 新增第 12 个 voice 符号
+  `ior_engine_voice_last_error`（借用串，下次 `ior_*` 前有效）。C++ 面板
+  渲染 `[voice] <error>`，8 秒自消，任意状态变化重绘；error 态按热键解除
+  并重新开始录音。
+- model auto：`voice::http::get` + `voice::json::extract_string_fields` +
+  `voice::asr::{resolve_auto_model,pick_audio_model}` 在启动时探测
+  `/v1/models`，按 whisper/asr/sensevoice/paraformer 关键词选音频模型，
+  超时/非 200/无匹配回退 `Qwen/Qwen3-ASR-1.7B` 并 journal；
+  `llm.asr.model` 默认改为 `auto`（探针可注入测试）。
+- 配置恢复：启动解析拆入 `src/startup.rs`，损坏只丢弃具名顶层节，语法错误
+  才整文件回退；C ABI 与合法配置语义不变。
+- live 降级：连续 2 次 partial 失败后停止预览、只提示一次，录音主流程不受
+  影响。
+- 工具：新增 `scripts/voice-doctor.sh`（6 层只读体检）与
+  `scripts/voice_cabi_driver.py`（ctypes 直驱 12 个 voice 符号）。
+- 测试：`cargo test --workspace` 全绿（含 auto 探测超时、错误态解除重启、
+  live 降级、按节配置恢复）；fmt/clippy/行数门禁与 addon cmake 构建通过。
+
 ### fix(addon)：m0_demo 与文档默认值对齐——chinese_punct 默认半角，示例改为经 config 打开全角标点
 
 - 症状：`cargo run -p fcitx5-ior --example m0_demo` 在标点断言处 panic
@@ -352,6 +409,7 @@
 - ASR：OpenAI 兼容 `POST /v1/audio/transcriptions`（`response_format=text`），
   默认 `http://node02:8000` + `Qwen/Qwen3-ASR-4B`；可选润色走
   `/v1/chat/completions` 抽 `content` 字段。
+  2026-11-18 更正：4B 型号不存在，当时未部署；实际型号为 0.6B/1.7B。
 - 密钥只经环境变量（`IOR_ASR_API_KEY` / `IOR_LLM_API_KEY`），配置文件仅存
   变量名；endpoint 强制 `http://` 前缀（内网明文模型，见安全模型文档）。
 
@@ -409,6 +467,7 @@
   （零新增显存）。whisper-small 对 espeak 机器音有幻觉（识别成字幕署名），
   管线正确、音源受限；完整记录见 `docs/NODE02-DEPLOY.md`（新增 8GB
   共享卡配方节）、`docs/VOICE-VERIFY.md`（新增实测结果节）。
+  2026-11-18 更正：上句 4B 型号不存在；按实际 1.7B/0.6B 理解，历史原文保留。
 - 宿主直驱 C ABI 验证：ctypes 按 thin-shell 相同调用序驱动
   `libior_engine.so`（null-safety×11、热键元数据、toggle→stop→poll→
   take_text、cancel 路径）全过，含真实 node02 端点的端到端转写。

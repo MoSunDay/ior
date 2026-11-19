@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 pub use crate::voice_settings::{
-    PolishSettings, VoiceSettings, STATE_IDLE, STATE_RECORDING, STATE_TRANSCRIBING,
+    PolishSettings, VoiceSettings, STATE_ERROR, STATE_IDLE, STATE_RECORDING, STATE_TRANSCRIBING,
 };
 use crate::voice_worker::{self, VoiceEvent};
+use voice::context;
 
 /// Cross-thread signals for one utterance: `stop` ends the recording
 /// (the worker still transcribes), `cancelled` aborts everything and the
@@ -76,6 +77,13 @@ pub struct VoiceRuntime {
     pub has_text: bool,
     /// Latest provisional live transcript (display only, never committed).
     pub partial_buf: CString,
+    /// Last utterance failure summary (empty = none); exposed through
+    /// `ior_engine_voice_last_error` and shown on the panel while
+    /// `phase == STATE_ERROR`.
+    pub last_error_buf: CString,
+    /// Tail of recent committed transcripts, sent as the remote ASR
+    /// prompt on the next utterance (empty when `context_chars = 0`).
+    pub history: String,
     /// Signals shared with the worker thread.
     pub signals: Option<Arc<WorkerSignals>>,
     /// Worker event channel (live partials + one final result).
@@ -92,6 +100,8 @@ pub fn new_runtime(settings: VoiceSettings) -> VoiceRuntime {
         text_buf: CString::new("").expect("empty CString"),
         has_text: false,
         partial_buf: CString::new("").expect("empty CString"),
+        last_error_buf: CString::new("").expect("empty CString"),
+        history: String::new(),
         signals: None,
         rx: None,
         handle: None,
@@ -116,21 +126,36 @@ pub fn phase(runtime: &VoiceRuntime) -> u32 {
 
 /// Voice hotkey press. Idle starts recording; in toggle mode a press
 /// while recording stops capture and starts transcription, and a press
-/// while transcribing cancels. `hold` mode calls [`stop_and_transcribe`]
-/// on key release; a hold-mode press while recording is a no-op, while
-/// a press during transcription still cancels.
+/// while transcribing cancels. `hold` mode calls [`release`] on key
+/// release; a hold-mode press while recording is a no-op, while a press
+/// during transcription still cancels.
 pub fn toggle(runtime: &mut VoiceRuntime) -> u32 {
     match runtime.phase {
         STATE_IDLE if runtime.settings.enabled => start_recording(runtime),
+        STATE_IDLE => {
+            // Only reachable through direct FFI calls (a disabled hotkey
+            // never reaches the shell); record why without hijacking the
+            // phase — "off" is a state, not an error.
+            let context = "voice input disabled (voice.enabled = false or a dead hotkey)";
+            eprintln!("ior: voice: {context}");
+            runtime.last_error_buf = to_cstring(context);
+            runtime.phase
+        }
         STATE_RECORDING if runtime.settings.hold_mode => runtime.phase,
         STATE_RECORDING => stop_and_transcribe(runtime),
         STATE_TRANSCRIBING => cancel(runtime),
+        STATE_ERROR if runtime.settings.enabled => {
+            // Pressing the hotkey again dismisses the error and retries.
+            dismiss_error(runtime);
+            start_recording(runtime)
+        }
+        STATE_ERROR => runtime.phase,
         _ => runtime.phase,
     }
 }
 
-/// Stops capture and transcribes: the toggle-mode second press and the
-/// `hold`-mode release. A no-op in every other phase.
+/// Stops capture and transcribes: the toggle-mode second press. A no-op
+/// in every other phase.
 pub fn stop_and_transcribe(runtime: &mut VoiceRuntime) -> u32 {
     if runtime.phase == STATE_RECORDING {
         if let Some(signals) = &runtime.signals {
@@ -141,17 +166,36 @@ pub fn stop_and_transcribe(runtime: &mut VoiceRuntime) -> u32 {
     runtime.phase
 }
 
+/// Hold-mode hotkey release: transcribe by default, or discard the
+/// utterance when `voice.release_action = "cancel"`. A no-op outside
+/// `Recording`, so a late release cannot cancel an upload.
+pub fn release(runtime: &mut VoiceRuntime) -> u32 {
+    if runtime.phase != STATE_RECORDING {
+        return runtime.phase;
+    }
+    match runtime.settings.release_action {
+        ior_config::ReleaseAction::Transcribe => stop_and_transcribe(runtime),
+        ior_config::ReleaseAction::Cancel => cancel(runtime),
+    }
+}
+
 /// Aborts recording/transcription and drops any pending result. The worker
 /// observes the flag between capture, each engine attempt, and polish; an
 /// in-flight child/HTTP request finishes before the thread exits.
 pub fn cancel(runtime: &mut VoiceRuntime) -> u32 {
+    if runtime.phase == STATE_ERROR {
+        return dismiss_error(runtime);
+    }
     if let Some(signals) = &runtime.signals {
         signals.cancel();
     }
     // Dropping the receiver makes the worker's send fail fast. The worker
-    // observes the flag after the in-flight step and exits.
+    // observes the flag after the in-flight step and exits. Its handle
+    // is kept (never detached): `poll` reaps it once finished, and the
+    // runtime `Drop` joins it — a detached worker would run inside a
+    // library fcitx5 may be tearing down (`exit()` with live addon
+    // threads aborts the process).
     runtime.rx = None;
-    runtime.handle = None;
     runtime.signals = None;
     runtime.has_text = false;
     runtime.partial_buf = CString::new("").expect("empty CString");
@@ -164,6 +208,20 @@ pub fn cancel(runtime: &mut VoiceRuntime) -> u32 {
 /// when a transcript is ready in `take_text`. Errors are logged to stderr
 /// (the journal) and folded back to `Idle`.
 pub fn poll(runtime: &mut VoiceRuntime) -> u32 {
+    // A cancelled worker has no channel left; reap it once finished so
+    // the handle cannot linger until teardown. `is_finished` keeps this
+    // non-blocking (joining a live worker would freeze the UI).
+    if runtime.rx.is_none() && runtime.handle.is_some() {
+        let finished = runtime
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished());
+        if finished {
+            if let Some(handle) = runtime.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
     while let Some(rx) = runtime.rx.as_ref() {
         let event = rx.try_recv();
         match event {
@@ -171,14 +229,29 @@ pub fn poll(runtime: &mut VoiceRuntime) -> u32 {
                 runtime.partial_buf = to_cstring(&text);
             }
             Ok(VoiceEvent::Final(result)) => {
+                let mut failed = None;
                 match result {
                     Ok(text) => {
+                        let history = context::remember(
+                            &runtime.history,
+                            &text,
+                            runtime.settings.context_chars,
+                        );
+                        runtime.history = history;
                         runtime.text_buf = to_cstring(&text);
                         runtime.has_text = true;
                     }
-                    Err(context) => eprintln!("ior: voice: {context}"),
+                    Err(context) => {
+                        eprintln!("ior: voice: {context}");
+                        if context != "cancelled" {
+                            failed = Some(context);
+                        }
+                    }
                 }
                 cleanup(runtime);
+                if let Some(context) = failed {
+                    note_error(runtime, &context);
+                }
                 break;
             }
             Err(mpsc::TryRecvError::Empty) => break,
@@ -193,6 +266,26 @@ pub fn poll(runtime: &mut VoiceRuntime) -> u32 {
 /// it wholesale on every update; only `take_text` is ever committed.
 pub fn partial_text(runtime: &VoiceRuntime) -> &str {
     runtime.partial_buf.to_str().unwrap_or("")
+}
+
+/// Last utterance failure summary ("" when none). Cleared when the
+/// next utterance starts or the shown error is dismissed.
+pub fn last_error(runtime: &VoiceRuntime) -> &str {
+    runtime.last_error_buf.to_str().unwrap_or("")
+}
+
+/// Records `context` in the error channel and enters `STATE_ERROR`.
+/// The journal line and the panel summary must always pair up.
+fn note_error(runtime: &mut VoiceRuntime, context: &str) {
+    runtime.last_error_buf = to_cstring(context);
+    runtime.phase = STATE_ERROR;
+}
+
+/// Leaves `STATE_ERROR` (panel timeout or a new hotkey press).
+fn dismiss_error(runtime: &mut VoiceRuntime) -> u32 {
+    runtime.last_error_buf = CString::new("").expect("empty CString");
+    runtime.phase = STATE_IDLE;
+    STATE_IDLE
 }
 
 /// Returns the latest transcript ("" before the first one). Delivery is
@@ -215,18 +308,30 @@ fn cleanup(runtime: &mut VoiceRuntime) {
     runtime.phase = STATE_IDLE;
 }
 
-/// Spawns the worker and enters `Recording`.
+/// Spawns the worker and enters `Recording`. An empty engine chain or
+/// a spawn failure surfaces immediately through the error channel
+/// instead of recording an utterance that can never transcribe.
 fn start_recording(runtime: &mut VoiceRuntime) -> u32 {
+    if runtime.settings.asr.is_empty() {
+        note_error(
+            runtime,
+            "no ASR engine available (install SenseVoice via              scripts/download_models.sh or configure llm.asr.endpoint)",
+        );
+        return runtime.phase;
+    }
+    runtime.last_error_buf = CString::new("").expect("empty CString");
     let (tx, rx) = mpsc::channel();
     let signals = Arc::new(WorkerSignals::new());
     let settings = runtime.settings.clone();
+    let context_chars = runtime.settings.context_chars as usize;
+    let context = context::tail_chars(&runtime.history, context_chars);
     let worker_signals = Arc::clone(&signals);
     let spawn = std::thread::Builder::new()
         .name("ior-voice".to_string())
         .spawn(move || {
             // A dropped receiver (cancel) turns sends into no-ops; the
             // worker still exits promptly thanks to the signals.
-            voice_worker::run_event(&settings, &worker_signals, &tx);
+            voice_worker::run_event(&settings, &worker_signals, &context, &tx);
         });
     match spawn {
         Ok(handle) => {
@@ -236,7 +341,11 @@ fn start_recording(runtime: &mut VoiceRuntime) -> u32 {
             runtime.handle = Some(handle);
             runtime.phase = STATE_RECORDING;
         }
-        Err(err) => eprintln!("ior: voice: worker spawn failed: {err}"),
+        Err(err) => {
+            let context = format!("worker spawn failed: {err}");
+            eprintln!("ior: voice: {context}");
+            note_error(runtime, &context);
+        }
     }
     runtime.phase
 }
@@ -247,9 +356,17 @@ fn to_cstring(text: &str) -> CString {
 
 impl Drop for VoiceRuntime {
     fn drop(&mut self) {
-        // Engine teardown mid-recording: signal, drop the channel and
-        // detach. The worker is bounded (byte cap) and self-terminates.
+        // Engine teardown mid-utterance: signal, drop the channel, then
+        // JOIN the worker. A detached worker would keep running while
+        // fcitx5 unloads this library and `exit()`s — live threads in a
+        // torn-down process abort it (the observed SIGABRT deaths).
+        // The join is bounded: `stop`/`cancel` group-kill the recorder
+        // (EOF ends the capture read) and the engine chain skips once
+        // cancelled; worst case one in-flight HTTP request times out.
         cancel(self);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -270,7 +387,7 @@ mod tests {
 
     fn wait_idle(runtime: &mut VoiceRuntime) -> u32 {
         for _ in 0..200 {
-            if poll(runtime) != 0 || phase(runtime) == STATE_IDLE {
+            if poll(runtime) != 0 || matches!(phase(runtime), STATE_IDLE | STATE_ERROR) {
                 return phase(runtime);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -510,16 +627,18 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_transcribe_surfaces_the_transcript() {
+    fn hold_release_transcribes_and_updates_context() {
         // Slow capture: only the explicit hold-release stop can end this
         // recording, so a ready ASR stub proves stop really stopped it.
-        let (port, ready, release, server) = spawn_transcript_stub("你好世界");
+        let (port, ready, release_tx, server) = spawn_transcript_stub("你好世界");
         let script = slow_capture_script();
         let mut settings = test_settings(
             &format!("sh {}", script.display()),
             &format!("http://127.0.0.1:{port}/v1/audio/transcriptions"),
         );
         settings.max_duration_ms = 60_000;
+        settings.hold_mode = true;
+        settings.context_chars = 200;
         let mut runtime = new_runtime(settings);
         assert_eq!(toggle(&mut runtime), STATE_RECORDING);
         // Let the capture buffer some audio first (a real hold lasts
@@ -530,11 +649,11 @@ mod tests {
             Err(std::sync::mpsc::TryRecvError::Empty),
             "ASR started before the hold-release stop"
         );
-        assert_eq!(stop_and_transcribe(&mut runtime), STATE_TRANSCRIBING);
+        assert_eq!(release(&mut runtime), STATE_TRANSCRIBING);
         ready
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("worker reached the ASR stub");
-        release.send(()).expect("release stub");
+        release_tx.send(()).expect("release stub");
         for _ in 0..200 {
             if poll(&mut runtime) == 1 {
                 break;
@@ -543,19 +662,22 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(take_text(&mut runtime), "你好世界");
+        assert_eq!(runtime.history, "你好世界");
         assert_eq!(phase(&runtime), STATE_IDLE);
         server.join().expect("server thread");
         let _ = std::fs::remove_file(&script);
     }
 
     #[test]
-    fn hold_toggle_while_recording_is_a_noop() {
+    fn hold_toggle_is_a_noop_and_cancel_release_discards() {
         let mut settings = test_settings("cat /dev/null", "http://127.0.0.1:1/x");
         settings.hold_mode = true;
+        settings.release_action = ior_config::ReleaseAction::Cancel;
         let mut runtime = new_runtime(settings);
         assert_eq!(toggle(&mut runtime), STATE_RECORDING);
         assert_eq!(toggle(&mut runtime), STATE_RECORDING);
-        assert_eq!(cancel(&mut runtime), STATE_IDLE);
+        assert_eq!(release(&mut runtime), STATE_IDLE);
+        assert!(!runtime.has_text);
     }
 
     #[test]
@@ -567,21 +689,60 @@ mod tests {
         let mut runtime = new_runtime(test_settings("sleep 30", "http://127.0.0.1:1/x"));
         assert_eq!(toggle(&mut runtime), STATE_RECORDING);
         assert_eq!(toggle(&mut runtime), STATE_TRANSCRIBING);
-        assert_eq!(wait_idle(&mut runtime), STATE_IDLE);
+        // "captured no audio" is a failure the panel must show.
+        assert_eq!(wait_idle(&mut runtime), STATE_ERROR);
+        assert!(last_error(&runtime).starts_with("captured no audio"));
         assert_eq!(take_text(&mut runtime), "");
+        assert_eq!(cancel(&mut runtime), STATE_IDLE); // dismiss
+        assert_eq!(last_error(&runtime), "");
     }
 
     #[test]
-    fn worker_errors_return_to_idle_with_no_text() {
-        // arecord-missing command -> worker fails fast -> poll -> idle.
+    fn drop_joins_a_worker_whose_grandchild_holds_the_pipe() {
+        // Teardown mid-recording used to detach the worker; a recorder
+        // whose grandchild kept the pipe open wedged that thread forever
+        // (and a detached worker outliving addon teardown aborts
+        // fcitx5). Drop must join it, bounded by the recorder group
+        // kill — not hang, not leak the thread.
+        let mut settings = test_settings("sh -c 'printf x; sleep 30'", "http://127.0.0.1:1/x");
+        settings.live = false;
+        let mut runtime = new_runtime(settings);
+        assert_eq!(toggle(&mut runtime), STATE_RECORDING);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let start = std::time::Instant::now();
+        drop(runtime);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "drop must not hang on a wedged recorder"
+        );
+    }
+
+    #[test]
+    fn worker_errors_surface_through_the_error_channel() {
+        // arecord-missing command -> worker fails fast -> poll parks the
+        // runtime in the error state with a queryable one-line reason.
         let mut runtime = new_runtime(test_settings(
             "ior-voice-no-such-recorder --stub",
             "http://127.0.0.1:1/x",
         ));
         assert_eq!(toggle(&mut runtime), STATE_RECORDING);
-        wait_idle(&mut runtime);
+        assert_eq!(wait_idle(&mut runtime), STATE_ERROR);
+        assert!(last_error(&runtime).starts_with("capture spawn"));
         assert_eq!(poll(&mut runtime), 0);
         assert_eq!(take_text(&mut runtime), "");
+        // The next hotkey press dismisses the error and retries.
+        assert_eq!(toggle(&mut runtime), STATE_RECORDING);
+        assert_eq!(last_error(&runtime), "");
+    }
+
+    #[test]
+    fn an_empty_engine_chain_fails_at_toggle_time_not_after_recording() {
+        let mut settings = test_settings("cat /dev/zero", "http://127.0.0.1:1/x");
+        settings.asr.clear();
+        let mut runtime = new_runtime(settings);
+        assert_eq!(toggle(&mut runtime), STATE_ERROR);
+        assert!(last_error(&runtime).starts_with("no ASR engine available"));
+        assert_eq!(poll(&mut runtime), 0);
     }
 
     #[test]
