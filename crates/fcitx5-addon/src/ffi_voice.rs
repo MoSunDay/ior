@@ -14,17 +14,21 @@
 //! uint32_t ior_engine_voice_poll(IorEngineC*);
 //! const char* ior_engine_voice_partial_text(const IorEngineC*);
 //! const char* ior_engine_voice_take_text(IorEngineC*);
+//! const char* ior_engine_voice_last_error(const IorEngineC*);
 //! ```
 //!
 //! `hotkey_*` return the parsed `voice.hotkey` (`(0, 0)` keysym/mods when
 //! voice input is disabled or the hotkey spec is dead (`"none"` /
 //! unparsable) — a keysym of 0 never matches a real key).
-//! State codes: 0 idle, 1 recording, 2 transcribing. `toggle` is the
+//! State codes: 0 idle, 1 recording, 2 transcribing, 3 error (the
+//! last utterance failed; `last_error` carries the summary until the
+//! next utterance starts, `cancel` dismisses it). `toggle` is the
 //! hotkey press: idle -> recording; in toggle mode a press while
 //! recording stops capture and starts transcription; a press while
 //! transcribing cancels (either mode); in hold mode a press while
 //! recording is a no-op. `stop` is the `hold`-mode release (recording ->
-//! transcribing). `poll` returns 1 exactly once per finished transcript,
+//! transcribing, or -> idle when `voice.release_action = "cancel"`).
+//! `poll` returns 1 exactly once per finished transcript,
 //! then `take_text` hands it out (UTF-8, NUL-terminated, valid until the
 //! next `ior_*` call). With `voice.live = true`, workers also emit
 //! provisional transcripts while recording: `partial_text` returns the
@@ -104,10 +108,10 @@ pub unsafe extern "C" fn ior_engine_voice_hotkey_name(engine: *const IorEngine) 
     }
 }
 
-/// The label lives in the runtime; this helper only reborrows it as a C
-/// pointer (valid until the next `ior_*` call, per the crate contract).
+/// The label is a `CString`, so the returned pointer is always
+/// NUL-terminated (valid until the runtime is freed, per the ABI).
 fn store_hotkey_label(runtime: &VoiceRuntime) -> *const c_char {
-    runtime.settings.hotkey_label.as_ptr().cast()
+    runtime.settings.hotkey_label.as_ptr()
 }
 
 /// # Safety
@@ -128,14 +132,15 @@ pub unsafe extern "C" fn ior_engine_voice_toggle(engine: *mut IorEngine) -> u32 
     as_mut(engine).map_or(0, |e| voice_state::toggle(&mut e.voice))
 }
 
-/// `hold`-mode release: stop recording and transcribe.
+/// `hold`-mode release: transcribe, or discard when
+/// `voice.release_action = "cancel"`.
 ///
 /// # Safety
 ///
 /// `engine` must be null or a live pointer from `ior_engine_new`.
 #[no_mangle]
 pub unsafe extern "C" fn ior_engine_voice_stop(engine: *mut IorEngine) -> u32 {
-    as_mut(engine).map_or(0, |e| voice_state::stop_and_transcribe(&mut e.voice))
+    as_mut(engine).map_or(0, |e| voice_state::release(&mut e.voice))
 }
 
 /// Cancels recording/transcription; returns the new state.
@@ -189,10 +194,35 @@ pub unsafe extern "C" fn ior_engine_voice_partial_text(engine: *const IorEngine)
     }
 }
 
+/// Last utterance failure summary ("" when none; never null). Non-empty
+/// exactly while the state is 3, plus a disabled-runtime toggle attempt
+/// (recorded without entering the error state). Valid until the next
+/// `ior_*` call, like every returned string.
+///
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_voice_last_error(engine: *const IorEngine) -> *const c_char {
+    match as_ref(engine) {
+        Some(engine) => voice_state::last_error(&engine.voice).as_ptr().cast(),
+        None => empty_ptr(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine_state;
+    use engine_core::config::EngineConfig;
+    use engine_core::dict::Dictionary;
+
+    /// Host-config-independent engine: tests must not read the developer's
+    /// `~/.config/fcitx5/ior/config.toml` (a legitimate hold-mode config
+    /// would otherwise flip the expected hotkey mode).
+    fn hermetic_engine() -> IorEngine {
+        engine_state::new_engine_with(EngineConfig::default(), Dictionary::builtin())
+    }
 
     fn text(ptr: *const c_char) -> String {
         unsafe { std::ffi::CStr::from_ptr(ptr) }
@@ -226,11 +256,41 @@ mod tests {
             text(unsafe { ior_engine_voice_take_text(std::ptr::null_mut()) }),
             ""
         );
+        assert_eq!(
+            text(unsafe { ior_engine_voice_last_error(std::ptr::null()) }),
+            ""
+        );
+    }
+
+    #[test]
+    fn worker_failments_surface_through_last_error() {
+        let mut engine = hermetic_engine();
+        // SAFETY: engine comes from new_engine (same thread).
+        unsafe { ior_engine_voice_toggle(&mut engine) };
+        assert_eq!(unsafe { ior_engine_voice_state(&engine) }, 1);
+        // The default capture command resolves a real recorder or fails
+        // fast; either way the runtime must settle and stay queryable.
+        let mut state = 0;
+        for _ in 0..400 {
+            state = unsafe { ior_engine_voice_state(&engine) };
+            if matches!(state, 0 | 3) {
+                break;
+            }
+            unsafe { ior_engine_voice_poll(&mut engine) };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if state == 3 {
+            let err = unsafe { ior_engine_voice_last_error(&engine) };
+            assert!(!text(err).is_empty());
+            // Dismiss via cancel, then the channel reads empty.
+            assert_eq!(unsafe { ior_engine_voice_cancel(&mut engine) }, 0);
+            assert_eq!(text(unsafe { ior_engine_voice_last_error(&engine) }), "");
+        }
     }
 
     #[test]
     fn hotkey_uses_x11_grave_and_fcitx_ctrl_bit() {
-        let engine = engine_state::new_engine();
+        let engine = hermetic_engine();
         // SAFETY: engine comes from new_engine (same thread).
         assert_eq!(
             unsafe { ior_engine_voice_hotkey_keysym(&engine) },

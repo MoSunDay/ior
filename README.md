@@ -115,18 +115,21 @@ enter_action = "raw"       # raw（回车上屏拼音原码）| candidate（同�
 z_zh = true
 an_ang = true
 
-# 语音输入：ctrl+` 按一次进入语音输入（录音），再按一次停止并转写（转写中再按取消） → auto 本地 SenseVoice 优先、node02 Qwen3-ASR 兜底（默认即开；`live` 实时预览同样默认开）
+# 语音输入：ctrl+` 按住说话、松开转写
+# 示例走 node04:vLLM Qwen3-ASR-1.7B；装好本地 SenseVoice 后可用 engine="auto" 本地优先
 [voice]
 enabled = true            # false 时热键完全透传
 hotkey = "ctrl+grave"     # 热键可配；"none" 关闭热键
-hotkey_mode = "toggle"    # toggle=按下开始，再按停止并转写 | hold=按住说话
+hotkey_mode = "hold"      # hold=按住说话、松开转写 | toggle=按一次开、再按停
+release_action = "transcribe"  # hold 松开：transcribe | cancel（丢弃本次录音）
+context_chars = 200       # 最近 200 字上屏文本作为远端 ASR prompt（0=关）
 capture_command = "auto"  # auto 探测 pw-record → parec → arecord
-max_duration_ms = 60000   # 单次上限，到点自动停并转写（toggle 也可再按热键停止）
+max_duration_ms = 60000   # 单次上限，到点自动停并转写
 live = true               # 录音期间面板实时预览（默认开；链上无远端引擎则回退纯提示）
 live_interval_ms = 2000   # live 预览节奏，500..=10000 ms
 
 [voice.asr]               # ASR 引擎选择：auto = 本地 SenseVoice → 远端兜底
-engine = "auto"           # auto | sensevoice | remote
+engine = "remote"         # auto | sensevoice | remote（node04 固定走远端）
 fallback = true           # 首选引擎失败后尝试下一个
 sensevoice_command = "auto"        # auto 探测 sherpa-onnx-offline；也可写显式 argv
 sensevoice_model_dir = "auto"      # auto 探测 $XDG_DATA_HOME/ior/models/sensevoice-small
@@ -134,8 +137,9 @@ sensevoice_threads = 2
 timeout_ms = 20000
 
 [llm.asr]                 # 远端转写服务（OpenAI 兼容 /v1/audio/transcriptions）
-endpoint = "http://node02:8000/v1/audio/transcriptions"
-model = "Qwen/Qwen3-ASR-4B"
+endpoint = "http://node04:18000/v1/audio/transcriptions"
+model = "Qwen/Qwen3-ASR-1.7B"  # 也可 "auto"；4B 型号不存在，只有 0.6B/1.7B
+# node02 现有服务则用 http://node02:8000/v1/audio/transcriptions
 
 [llm]                     # 可选润色（chat 服务），默认关
 enabled = false
@@ -146,7 +150,7 @@ endpoint = "http://node02:8001/v1/chat/completions"
 不变。安装 `sherpa-onnx-offline`（版本钉死）与模型、配置矩阵、降级 journal
 和真机验证清单见 `docs/SENSEVOICE-LOCAL.md`。远端部署、安全模型、密钥经
 环境变量 `IOR_ASR_API_KEY` / `IOR_LLM_API_KEY` 而非配置文件，见
-`docs/NODE02-DEPLOY.md`；验证清单见 `docs/VOICE-VERIFY.md`。
+`docs/NODE02-DEPLOY.md`、`docs/NODE04-DEPLOY.md`；验证清单见 `docs/VOICE-VERIFY.md`。
 
 `voice.live` 是**客户端合成的预览**，不是原生流式 ASR：当前转写端点只接受
 完整 WAV。录音期间 ior 每 `live_interval_ms` 用链上第一个远端引擎重转写
@@ -169,7 +173,7 @@ endpoint = "http://node02:8001/v1/chat/completions"
 | M3.5 🟡 部分 | `ior-config` TOML/schema/patch + 启动映射 ✅；switches/punct 生效、热重载、配置 UI 待做 |
 | M4 🟡 部分 | 分页/标点/Shift 中英/FFI v2 ✅ 真机实测；以词定字/符号面板/per-IC/状态区/联想待做 |
 | M4+/M5 | 编译期简体（OpenCC t2s）✅、评测体系（CI 门禁）✅；运行时简繁切换、反查与码表方案为 backlog |
-| 二期 V1 ✅ 远端先行 | 按键说话→采集→node02 Qwen3-ASR 转写（+可选润色）：voice crate、FFI v2 语音符号（现 11 个）、C++ 热键/轮询/上屏；部署脚本与文档见 `docs/NODE02-DEPLOY.md` |
+| 二期 V1 ✅ 远端先行 | 按键说话→采集→node02 Qwen3-ASR 转写（+可选润色）：voice crate、FFI v2 语音符号（现 12 个）、C++ 热键/轮询/上屏；部署脚本与文档见 `docs/NODE02-DEPLOY.md` |
 | 二期 V1.5 ✅ 本地可选 | SenseVoice-Small 经 shell out `sherpa-onnx-offline` 接入；`auto` 本地优先、远端兜底，模型可选用 `scripts/download_models.sh --sensevoice` 下载（`docs/SENSEVOICE-LOCAL.md`） |
 | 二期 V1.6 ✅ 实时预览（默认开） | 录音期间用远端 trailing-window 重转写合成实时字幕（本地引擎不参与 partials，`voice.live = false` 关闭）；二按/松开仍走全量引擎链并一次性上屏 |
 | 二期 V2~V4 | 语音：V2 本地 VAD+流式 ASR → V3 批量精解码 → V4 常驻 GPU 引擎槽位与模型管理 |

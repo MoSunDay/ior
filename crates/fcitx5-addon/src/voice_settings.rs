@@ -7,7 +7,8 @@
 //! type, including the already-probed ASR engine chain.
 
 use ior_config as user_config;
-use voice::asr::AsrSettings;
+use std::ffi::CString;
+use voice::asr::{self, AsrSettings};
 use voice::engine::{self, EngineConfig, EngineOptions, EnginePolicy};
 use voice::hotkey::{self, Hotkey};
 use voice::sensevoice::SenseVoiceConfig;
@@ -18,6 +19,10 @@ pub const STATE_IDLE: u32 = 0;
 pub const STATE_RECORDING: u32 = 1;
 /// Recording ended; the worker is uploading / polishing.
 pub const STATE_TRANSCRIBING: u32 = 2;
+/// The last utterance failed: `ior_engine_voice_last_error` carries the
+/// one-line reason, the panel shows it, and the next hotkey press (or
+/// the panel timeout) returns to [`STATE_IDLE`].
+pub const STATE_ERROR: u32 = 3;
 
 /// Frozen voice settings handed to the worker thread (cloned on start).
 #[derive(Debug, Clone)]
@@ -26,10 +31,15 @@ pub struct VoiceSettings {
     pub enabled: bool,
     /// Parsed `voice.hotkey`.
     pub hotkey: Hotkey,
-    /// Display name of the hotkey (for preedit hints).
-    pub hotkey_label: String,
+    /// Display name of the hotkey (for preedit hints). `CString` keeps
+    /// the C ABI's `const char*` NUL-terminated.
+    pub hotkey_label: CString,
     /// True when `voice.hotkey_mode = "hold"`.
     pub hold_mode: bool,
+    /// `voice.release_action`: transcribe or discard on hold release.
+    pub release_action: user_config::ReleaseAction,
+    /// `voice.context_chars`: recent transcript tail sent as ASR prompt.
+    pub context_chars: u32,
     /// `voice.capture_command`.
     pub capture_command: String,
     /// `voice.sample_rate`.
@@ -63,6 +73,15 @@ pub struct PolishSettings {
 /// into worker settings. `hotkey = "none"` (or any unparsable spec)
 /// leaves the hotkey dead (`keysym 0`) after a journal diagnostic.
 pub fn settings_from_config(config: &user_config::Config) -> VoiceSettings {
+    settings_from_config_with(config, probe_remote_model)
+}
+
+/// [`settings_from_config`] with the `/v1/models` probe injected, so the
+/// resolution logic is unit-testable without a network.
+pub fn settings_from_config_with(
+    config: &user_config::Config,
+    probe: fn(&AsrSettings) -> Result<String, String>,
+) -> VoiceSettings {
     let spec = config.voice.hotkey.trim();
     let disabled = Hotkey { keysym: 0, mods: 0 };
     let hotkey = if spec.eq_ignore_ascii_case("none") {
@@ -80,13 +99,14 @@ pub fn settings_from_config(config: &user_config::Config) -> VoiceSettings {
             }
         }
     };
-    let remote = AsrSettings {
+    let mut remote = AsrSettings {
         endpoint: config.llm.asr.endpoint.clone(),
         model: config.llm.asr.model.clone(),
         api_key_env: config.llm.asr.api_key_env.clone(),
         language: config.llm.asr.language.clone(),
         timeout_ms: u64::from(config.llm.asr.timeout_ms),
     };
+    remote.model = resolve_model(remote.model.clone(), &remote, probe);
     let options = EngineOptions {
         policy: engine_policy(config.voice.asr.engine),
         fallback: config.voice.asr.fallback,
@@ -100,15 +120,24 @@ pub fn settings_from_config(config: &user_config::Config) -> VoiceSettings {
     };
     let asr = engine::resolve_chain(&options);
     log_engine_chain(&asr, config.voice.asr.engine);
+    if config.voice.context_chars > 0 {
+        eprintln!(
+            "ior: asr prompt context: last {} chars of committed transcripts",
+            config.voice.context_chars
+        );
+    }
     VoiceSettings {
         enabled: config.voice.enabled,
-        hotkey_label: if hotkey.keysym == 0 {
+        hotkey_label: CString::new(if hotkey.keysym == 0 {
             "none".to_string()
         } else {
             hotkey::hotkey_name(hotkey)
-        },
+        })
+        .expect("hotkey label has no NUL"),
         hotkey,
         hold_mode: config.voice.hotkey_mode == user_config::HotkeyMode::Hold,
+        release_action: config.voice.release_action,
+        context_chars: config.voice.context_chars,
         capture_command: config.voice.capture_command.clone(),
         sample_rate: config.voice.sample_rate,
         max_duration_ms: config.voice.max_duration_ms,
@@ -122,6 +151,48 @@ pub fn settings_from_config(config: &user_config::Config) -> VoiceSettings {
             timeout_ms: 10_000,
         }),
     }
+}
+
+/// Maps the configured model onto the frozen one: concrete ids pass
+/// through; [`asr::MODEL_AUTO`] is resolved through `probe`, falling
+/// back to [`asr::MODEL_FALLBACK`] with a journal line either way (the
+/// startup journal must show which model every utterance will use).
+fn resolve_model(
+    configured: String,
+    remote: &AsrSettings,
+    probe: fn(&AsrSettings) -> Result<String, String>,
+) -> String {
+    if configured != asr::MODEL_AUTO {
+        return configured;
+    }
+    match probe(remote) {
+        Ok(model) => {
+            let shown = asr::models_url(&remote.endpoint)
+                .map(|url| format!("http://{}:{}{}", url.host, url.port, url.path))
+                .unwrap_or_else(|_| format!("{}/v1/models", remote.endpoint));
+            eprintln!("ior: asr model auto -> {model} (from {shown})");
+            model
+        }
+        Err(reason) => {
+            eprintln!(
+                "ior: asr model auto not resolved ({reason}); using {} \
+                 (set llm.asr.model to pin a model)",
+                asr::MODEL_FALLBACK
+            );
+            asr::MODEL_FALLBACK.to_string()
+        }
+    }
+}
+
+/// The deployed probe: GET `/v1/models` (bounded by the endpoint's own
+/// timeout, capped at 1.5 s). Under `cfg(test)` the suite must stay
+/// hermetic, so the probe reports "skipped" and the resolver falls back
+/// (stub probes cover the real logic).
+fn probe_remote_model(remote: &AsrSettings) -> Result<String, String> {
+    if cfg!(test) {
+        return Err("model probe skipped under cfg(test)".to_string());
+    }
+    asr::resolve_auto_model(remote)
 }
 
 fn engine_policy(mode: user_config::AsrEngineMode) -> EnginePolicy {
@@ -195,11 +266,16 @@ mod tests {
                 mods: hotkey::MOD_CTRL
             }
         );
-        assert_eq!(settings.hotkey_label, "ctrl+`");
+        assert_eq!(settings.hotkey_label.to_str().unwrap(), "ctrl+`");
         assert!(!settings.hold_mode);
+        assert_eq!(
+            settings.release_action,
+            user_config::ReleaseAction::Transcribe
+        );
+        assert_eq!(settings.context_chars, 0);
         assert!(settings.live, "live preview is the default UX");
         assert_eq!(settings.live_interval_ms, 2_000);
-        assert_eq!(remote_of(&settings).model, "Qwen/Qwen3-ASR-4B");
+        assert_eq!(remote_of(&settings).model, "Qwen/Qwen3-ASR-1.7B");
         assert!(settings.polish.is_none(), "llm.enabled defaults false");
     }
 
@@ -233,6 +309,47 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    fn probe_ok(remote: &AsrSettings) -> Result<String, String> {
+        Ok(format!("openai-mirror/whisper-small@{}", remote.endpoint))
+    }
+
+    fn probe_dead(_remote: &AsrSettings) -> Result<String, String> {
+        Err("asr connect refused".to_string())
+    }
+
+    #[test]
+    fn model_auto_resolves_through_the_probe() {
+        let settings = settings_from_config_with(&Config::default(), probe_ok);
+        // The endpoint rides along, proving the probe saw the real one.
+        assert_eq!(
+            remote_of(&settings).model,
+            "openai-mirror/whisper-small@http://node02:8000/v1/audio/transcriptions"
+        );
+    }
+
+    #[test]
+    fn model_auto_falls_back_when_the_probe_fails() {
+        let settings = settings_from_config_with(&Config::default(), probe_dead);
+        assert_eq!(remote_of(&settings).model, "Qwen/Qwen3-ASR-1.7B");
+    }
+
+    #[test]
+    fn concrete_models_bypass_the_probe() {
+        let mut config = Config::default();
+        config.llm.asr.model = "my/model".to_string();
+        let settings = settings_from_config_with(&config, probe_dead);
+        assert_eq!(remote_of(&settings).model, "my/model");
+    }
+
+    #[test]
+    fn deployed_probe_is_skipped_under_cfg_test_for_hermeticity() {
+        // settings_from_config must never touch the network in tests.
+        assert_eq!(
+            probe_remote_model(remote_of(&settings_from_config(&Config::default()))).unwrap_err(),
+            "model probe skipped under cfg(test)"
+        );
+    }
+
     fn settings_with_hotkey(spec: &str) -> VoiceSettings {
         let mut config = Config::default();
         config.voice.hotkey = spec.to_string();
@@ -245,7 +362,7 @@ mod tests {
             let settings = settings_with_hotkey(spec);
             assert_eq!(settings.hotkey.keysym, 0, "{spec:?}");
             assert_eq!(settings.hotkey.mods, 0, "{spec:?}");
-            assert_eq!(settings.hotkey_label, "none", "{spec:?}");
+            assert_eq!(settings.hotkey_label.to_str().unwrap(), "none", "{spec:?}");
             assert!(settings.enabled, "enabled stays a separate switch");
         }
     }
@@ -256,13 +373,25 @@ mod tests {
         // be turned off via the hotkey setting (regression pin).
         let settings = settings_with_hotkey("off");
         assert_eq!(settings.hotkey.keysym, 0);
-        assert_eq!(settings.hotkey_label, "none");
+        assert_eq!(settings.hotkey_label.to_str().unwrap(), "none");
+    }
+
+    #[test]
+    fn hold_release_action_and_prompt_context_are_frozen() {
+        let mut config = Config::default();
+        config.voice.hotkey_mode = user_config::HotkeyMode::Hold;
+        config.voice.release_action = user_config::ReleaseAction::Cancel;
+        config.voice.context_chars = 200;
+        let settings = settings_from_config(&config);
+        assert!(settings.hold_mode);
+        assert_eq!(settings.release_action, user_config::ReleaseAction::Cancel);
+        assert_eq!(settings.context_chars, 200);
     }
 
     #[test]
     fn parsed_hotkey_survives_the_none_path() {
         let settings = settings_with_hotkey("ctrl+shift+u");
         assert_eq!(settings.hotkey.mods, hotkey::MOD_CTRL | hotkey::MOD_SHIFT);
-        assert_eq!(settings.hotkey_label, "ctrl+shift+u");
+        assert_eq!(settings.hotkey_label.to_str().unwrap(), "ctrl+shift+u");
     }
 }

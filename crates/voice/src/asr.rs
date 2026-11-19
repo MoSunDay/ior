@@ -12,7 +12,7 @@ use crate::http::{self, Post, Url};
 pub struct AsrSettings {
     /// `http://host:port/v1/audio/transcriptions`.
     pub endpoint: String,
-    /// Model id, e.g. `Qwen/Qwen3-ASR-4B`.
+    /// Model id, e.g. `Qwen/Qwen3-ASR-1.7B`.
     pub model: String,
     /// Name of the environment variable holding the API key (unset or
     /// empty variable = no Authorization header, for keyless LAN vLLM).
@@ -26,20 +26,28 @@ pub struct AsrSettings {
 /// POSTs `wav` and returns the transcript (trimmed). Errors are
 /// journal-ready one-liners with an `asr`/`asr http <status>` prefix.
 pub fn transcribe(settings: &AsrSettings, wav: &[u8]) -> Result<String, String> {
+    transcribe_with_prompt(settings, wav, "")
+}
+
+/// Like [`transcribe`], with an optional recent-transcript `prompt`.
+/// vLLM >= 0.24 consumes it for decoder context; older compatible
+/// servers accept the field and ignore it. Empty prompts are omitted.
+pub fn transcribe_with_prompt(
+    settings: &AsrSettings,
+    wav: &[u8],
+    prompt: &str,
+) -> Result<String, String> {
     let url: Url = http::parse_url(&settings.endpoint)?;
     let boundary = make_boundary();
-    let body = multipart_body(
-        &boundary,
-        &[
-            ("model".to_string(), settings.model.clone()),
-            ("language".to_string(), settings.language.clone()),
-            ("response_format".to_string(), "text".to_string()),
-        ],
-        "file",
-        "audio.wav",
-        "audio/wav",
-        wav,
-    );
+    let mut fields = vec![
+        ("model".to_string(), settings.model.clone()),
+        ("language".to_string(), settings.language.clone()),
+        ("response_format".to_string(), "text".to_string()),
+    ];
+    if !prompt.trim().is_empty() {
+        fields.push(("prompt".to_string(), prompt.trim().to_string()));
+    }
+    let body = multipart_body(&boundary, &fields, "file", "audio.wav", "audio/wav", wav);
     let response = http::post(&Post {
         url,
         content_type: format!("multipart/form-data; boundary={boundary}"),
@@ -85,6 +93,66 @@ pub fn auth_header(api_key_env: &str) -> Vec<(String, String)> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Sentinel model id meaning "ask the service": `resolve_auto_model`
+/// replaces it with the first audio model of `/v1/models` (the
+/// `LlmAsr::default`). Concrete ids are sent verbatim.
+pub const MODEL_AUTO: &str = "auto";
+
+/// Concrete model used when the `/v1/models` probe fails, so a
+/// misconfigured endpoint still yields an actionable HTTP error instead
+/// of a guaranteed-404 on `"auto"`.
+pub const MODEL_FALLBACK: &str = "Qwen/Qwen3-ASR-1.7B";
+
+/// Upper bound for the `/v1/models` probe: startup must never stall on
+/// an unreachable service (the caller falls back to [`MODEL_FALLBACK`]).
+const MODEL_PROBE_TIMEOUT_MS: u64 = 1_500;
+
+/// The `/v1/models` URL of the service behind a transcriptions
+/// `endpoint` (scheme/host/port kept, path replaced).
+pub fn models_url(endpoint: &str) -> Result<Url, String> {
+    let url = http::parse_url(endpoint)?;
+    Ok(Url {
+        host: url.host,
+        port: url.port,
+        path: "/v1/models".to_string(),
+    })
+}
+
+/// Resolves the [`MODEL_AUTO`] sentinel: GET `/v1/models`, pick the
+/// first audio-looking id (`whisper`/`asr`/`sensevoice`/`paraformer`
+/// substring, case-insensitive; vLLM serves chat and audio models from
+/// one port, and permission entries carry non-audio `"id"`s too), else
+/// the first id. Errors are journal-ready one-liners.
+pub fn resolve_auto_model(remote: &AsrSettings) -> Result<String, String> {
+    let url = models_url(&remote.endpoint)?;
+    let timeout = MODEL_PROBE_TIMEOUT_MS.min(remote.timeout_ms.max(1));
+    let response = http::get(&url, &auth_header(&remote.api_key_env), timeout)?;
+    if response.status != 200 {
+        return Err(format!(
+            "asr models http {}: {}",
+            response.status,
+            response.body.trim()
+        ));
+    }
+    let ids = crate::json::extract_string_fields(&response.body, "id");
+    pick_audio_model(&ids).ok_or_else(|| "asr models response had no model ids".to_string())
+}
+
+/// First audio-keyword id, else the first id, else `None` (empty list).
+fn pick_audio_model(ids: &[String]) -> Option<String> {
+    ids.iter()
+        .find(|id| is_audio_model(id))
+        .cloned()
+        .or_else(|| ids.first().cloned())
+}
+
+fn is_audio_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ["whisper", "asr", "sensevoice", "paraformer"]
+        .iter()
+        .any(|keyword| id.contains(keyword))
 }
 
 /// Boundary from time + a process-unique counter (no external crates).
@@ -134,10 +202,99 @@ pub fn multipart_body(
 mod tests {
     use super::*;
 
+    /// TcpListener stub serving canned responses, one per connection.
+    fn models_stub(responses: Vec<&'static str>) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for response in responses {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut got = vec![0u8; 1024];
+                let _ = sock.read(&mut got); // drain the request
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn models_url_keeps_the_service_and_swaps_the_path() {
+        let url = models_url("http://node02:8000/v1/audio/transcriptions").unwrap();
+        assert_eq!(url.host, "node02");
+        assert_eq!(url.port, 8000);
+        assert_eq!(url.path, "/v1/models");
+        assert!(models_url("https://node02/x").is_err());
+    }
+
+    #[test]
+    fn auto_resolution_prefers_the_audio_model() {
+        let body = concat!(
+            "{\"object\":\"list\",\"data\":[",
+            "{\"id\":\"qwen/Qwen2.5-7B-Instruct\"},",
+            "{\"id\":\"openai-mirror/whisper-small\",\"object\":\"model\",",
+            "\"permission\":[{\"id\":\"modelperm-x\"}]}]}"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let addr = models_stub(vec![Box::leak(response.into_boxed_str())]);
+        let mut remote = settings(&format!("http://{addr}/v1/audio/transcriptions"));
+        remote.timeout_ms = 2_000;
+        assert_eq!(
+            resolve_auto_model(&remote).unwrap(),
+            "openai-mirror/whisper-small"
+        );
+    }
+
+    #[test]
+    fn auto_resolution_without_audio_keywords_takes_the_first_id() {
+        let body = r#"{"data":[{"id":"some/model"},{"id":"other/model"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let addr = models_stub(vec![Box::leak(response.into_boxed_str())]);
+        let mut remote = settings(&format!("http://{addr}/v1/audio/transcriptions"));
+        remote.timeout_ms = 2_000;
+        assert_eq!(resolve_auto_model(&remote).unwrap(), "some/model");
+    }
+
+    #[test]
+    fn auto_resolution_fails_on_non_200() {
+        let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let addr = models_stub(vec![response]);
+        let mut remote = settings(&format!("http://{addr}/v1/audio/transcriptions"));
+        remote.timeout_ms = 2_000;
+        let err = resolve_auto_model(&remote).unwrap_err();
+        assert!(err.starts_with("asr models http 404"), "{err}");
+    }
+
+    #[test]
+    fn auto_resolution_times_out_when_the_service_stalls() {
+        // Accepts the connection but never answers: the bounded probe
+        // must give up, not hang the startup.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let held = listener.accept().expect("accept");
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            drop(held);
+        });
+        let mut remote = settings(&format!("http://{addr}/v1/audio/transcriptions"));
+        remote.timeout_ms = 300; // below MODEL_PROBE_TIMEOUT_MS on purpose
+        let start = std::time::Instant::now();
+        assert!(resolve_auto_model(&remote).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     fn settings(endpoint: &str) -> AsrSettings {
         AsrSettings {
             endpoint: endpoint.to_string(),
-            model: "Qwen/Qwen3-ASR-4B".to_string(),
+            model: "Qwen/Qwen3-ASR-1.7B".to_string(),
             api_key_env: "IOR_ASR_TEST_KEY".to_string(),
             language: "zh".to_string(),
             timeout_ms: 500,
@@ -214,6 +371,8 @@ mod tests {
             );
             assert!(text.contains("multipart/form-data; boundary="));
             assert!(text.contains("name=\"model\""), "model field");
+            assert!(text.contains("name=\"prompt\""), "prompt field");
+            assert!(text.contains("上一句上下文"), "prompt value");
             assert!(text.contains("RIFF-stub"), "audio payload");
             let transcript = "你好，普通话测试。";
             let response = format!(
@@ -223,9 +382,10 @@ mod tests {
             );
             sock.write_all(response.as_bytes()).expect("write");
         });
-        let result = transcribe(
+        let result = transcribe_with_prompt(
             &settings(&format!("http://127.0.0.1:{port}/v1/audio/transcriptions")),
             b"RIFF-stub",
+            "上一句上下文",
         );
         assert_eq!(result.unwrap(), "你好，普通话测试。");
         server.join().expect("server thread");

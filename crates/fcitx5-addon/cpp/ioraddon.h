@@ -82,8 +82,10 @@ int32_t ior_engine_userdb_load(IorEngineC* engine, const char* path);
 int32_t ior_engine_userdb_decay(IorEngineC* engine, uint32_t elapsed_secs,
                                 uint32_t half_life_secs);
 // Voice input (additive, still ABI v2). State codes: 0 idle, 1
-// recording, 2 transcribing. hotkey_keysym returns 0 while voice input
-// is disabled (a keysym of 0 never matches a real key). mods uses the
+// recording, 2 transcribing, 3 error (last utterance failed;
+// last_error carries the one-line reason until the next utterance
+// starts or cancel dismisses it). hotkey_keysym returns 0 while voice
+// input is disabled (a keysym of 0 never matches a real key). mods uses the
 // fcitx KeyState bits (Ctrl = 1<<2); mode: 0 toggle, 1 hold (0 while
 // disabled). toggle: idle -> recording; toggle-mode recording -> stop +
 // transcribe; transcribing -> cancel; hold-mode recording press is a
@@ -103,6 +105,7 @@ uint32_t ior_engine_voice_cancel(IorEngineC* engine);
 uint32_t ior_engine_voice_poll(IorEngineC* engine);
 const char* ior_engine_voice_partial_text(const IorEngineC* engine);
 const char* ior_engine_voice_take_text(IorEngineC* engine);
+const char* ior_engine_voice_last_error(const IorEngineC* engine);
 uint32_t ior_engine_abi_version(void);
 } // extern "C"
 
@@ -116,6 +119,10 @@ class Instance;
 #include <fcitx/text.h>
 
 #include <memory>
+
+// Panel-hint durations: 1s for mode toggles, 8s for voice errors.
+constexpr uint64_t kModeHintUsec = 1'000'000;
+constexpr uint64_t kVoiceErrorUsec = 8'000'000;
 
 namespace fcitx {
 class InputContext;
@@ -166,8 +173,14 @@ public:
 
     // Brief panel hint after a mode toggle ("Chinese"/"English" on
     // Shift, "Full-width"/"Half-width" on the status-area action);
-    // a one-shot timer clears it (replacing a pending one).
-    void showHint(fcitx::InputContext& ic, const std::string& text);
+    // a one-shot timer clears it (replacing a pending one). `usec` is
+    // the hint duration (default 1s; voice errors stay 8s).
+    void showHint(fcitx::InputContext& ic, const std::string& text,
+                  uint64_t usec = kModeHintUsec);
+    // Arms the one-shot timer that dismisses a shown voice error (the
+    // panel paints it, this clears state + panel 8s later). Only the
+    // transition into the error state arms it.
+    void armVoiceErrorClear(fcitx::InputContext& ic);
 
 private:
     IorEngineC* raw_;
@@ -175,6 +188,9 @@ private:
     // configured [voice] hotkey (default ctrl+grave). Returns true when
     // the event was consumed.
     bool handleVoiceHotkey(fcitx::InputContext* ic, fcitx::KeyEvent& keyEvent);
+    // Confirmed hold-mode key-up: stops capture and transcribes. Runs
+    // from the release timer, or immediately when there is no event loop.
+    void finishVoiceRelease();
     // Status-area callback: flips the engine's full-width flag and
     // refreshes the action's check state + panel hint.
     void toggleWidth(fcitx::InputContext* ic);
@@ -182,21 +198,34 @@ private:
     // mode (a second click while it is on cancels it).
     void toggleDeleteMode(fcitx::InputContext* ic);
     // Where a finished voice transcript is committed. Like the shared
-    // engine itself, one IC is an accepted simplification (M0).
-    fcitx::InputContext* lastIc_ = nullptr;
+    // engine itself, one IC is an accepted simplification (M0). Watched
+    // (never a raw pointer): the poll timer outlives input contexts, and
+    // a destroyed IC must not be dereferenced from the timer callback.
+    fcitx::TrackableObjectReference<fcitx::InputContext> lastIc_;
     // Last live-transcript rendered by pollVoice; only a changed partial
     // repaints the panel (the poll timer runs every 50ms).
     std::string voicePartial_;
+    // Last voice state rendered by updateUI: entering state 3 (error)
+    // arms the dismiss timer exactly once per failure.
+    uint32_t voiceStateSeen_ = 0;
+    // One-shot dismissal of a shown voice error (replaces any pending).
+    std::unique_ptr<fcitx::EventSourceTime> voiceErrorEvent_;
     // 50ms timer polling ior_engine_voice_poll so transcripts land even
     // without further key events.
     std::unique_ptr<fcitx::EventSourceTime> voicePollEvent_;
-    // Voice-hotkey press/release pairing: X11 auto-repeat re-fires
-    // presses with no release in between, so a press while one is
-    // already held is a repeat and must be swallowed — otherwise a held
+    // Deferred key-up: X11 auto-repeat emits release+press pairs, so a
+    // release only stops capture after this short grace window. A press
+    // arriving first cancels it and is swallowed as a repeat.
+    std::unique_ptr<fcitx::EventSourceTime> voiceReleaseEvent_;
+    // True while voiceReleaseEvent_ is armed. The one-shot source stays
+    // owned after it fires, so the callback cannot reset its own pointer;
+    // this flag is what marks a pending release instead.
+    bool voiceReleasePending_ = false;
+    // Voice-hotkey press/release pairing: a press while one is already
+    // held is an auto-repeat and must be swallowed — otherwise a held
     // toggle hotkey advances the voice phase once per repeat (stop then
-    // cancel) and ends on a random phase.
-    // Cleared on release
-    // and on reset() in case a release is lost to a focus change.
+    // cancel) and ends on a random phase. Cleared on release and on
+    // reset() in case a release is lost to a focus change.
     bool voiceHotkeyDown_ = false;
     // The fcitx5 event loop (null in tests): drives the voice poll and
     // the mode-hint timers.

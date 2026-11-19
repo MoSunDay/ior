@@ -12,7 +12,7 @@
 #   scripts/deploy-asr-node02.sh [user@]node02 [选项]
 # 选项：
 #   --asr-port N        ASR 端口（默认 8000）
-#   --asr-model ID      ASR 模型（默认 Qwen/Qwen3-ASR-4B）
+#   --asr-model ID      ASR 模型（默认 Qwen/Qwen3-ASR-1.7B）
 #   --with-llm          同时部署润色服务
 #   --llm-port N        润色端口（默认 8001）
 #   --llm-model ID      润色模型（默认 Qwen/Qwen2.5-7B-Instruct）
@@ -26,7 +26,7 @@
 #       --gpu-util 0.22 --asr-args "--enforce-eager --max-model-len 448"
 set -euo pipefail
 
-REMOTE="" ASR_PORT=8000 ASR_MODEL="Qwen/Qwen3-ASR-4B"
+REMOTE="" ASR_PORT=8000 ASR_MODEL="Qwen/Qwen3-ASR-1.7B"
 WITH_LLM=0 LLM_PORT=8001 LLM_MODEL="Qwen/Qwen2.5-7B-Instruct" GPU=12
 GPU_UTIL="" ASR_ARGS="" PIP_INDEX=""
 
@@ -94,14 +94,14 @@ exec sudo -H -u vllm env $PASS "$BIN" "$@"
 ENT
   sudo chmod 755 /usr/local/bin/vllm-entrypoint'
 
-# 2) 依赖：vLLM >= 0.11（audio/transcriptions 路由），装进 vllm 账号的
+# 2) 依赖：vLLM >= 0.24（audio/transcriptions 路由 + prompt 上下文），装进 vllm 账号的
 #    --user 目录（root 的 ~/.local 对服务账号不可见）。pip 对已满足的
 #    版本是 no-op，重复执行幂等；国内可追加清华 pypi 源。
 # 注意：sudo env_reset 会丢弃环境变量，镜像索引用 --index-url 参数传入。
 PIP_FLAGS=""
 [ -n "$PIP_INDEX" ] && PIP_FLAGS="--index-url $PIP_INDEX"
 # modelscope SDK 是 VLLM_USE_MODELSCOPE 下载路径的运行时依赖（vllm 不自带）。
-run "sudo -H -u vllm python3 -m pip install --user 'vllm[audio]>=0.11' modelscope $PIP_FLAGS &&
+run "sudo -H -u vllm python3 -m pip install --user 'vllm[audio]>=0.24' modelscope $PIP_FLAGS &&
   sudo -H -u vllm /home/vllm/.local/bin/vllm --version 2>/dev/null | head -1"
 
 # 3) 模型预下载到本地目录。vllm 启动时的在线存在性检查会直连

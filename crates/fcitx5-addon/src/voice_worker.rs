@@ -26,12 +26,18 @@ pub enum VoiceEvent {
 }
 
 /// Worker entry used by the runtime: live mode streams partials through
-/// `tx` before its one `Final`; batch mode sends only `Final`.
-pub fn run_event(settings: &VoiceSettings, signals: &Arc<WorkerSignals>, tx: &Sender<VoiceEvent>) {
+/// `tx` before its one `Final`; batch mode sends only `Final`. `context`
+/// is the frozen recent-transcript tail sent to remote ASR engines.
+pub fn run_event(
+    settings: &VoiceSettings,
+    signals: &Arc<WorkerSignals>,
+    context: &str,
+    tx: &Sender<VoiceEvent>,
+) {
     let result = if settings.live {
-        voice_live::run(settings, signals, tx)
+        voice_live::run(settings, signals, context, tx)
     } else {
-        run(settings, signals)
+        run(settings, signals, context)
     };
     let _ = tx.send(VoiceEvent::Final(result));
 }
@@ -39,13 +45,17 @@ pub fn run_event(settings: &VoiceSettings, signals: &Arc<WorkerSignals>, tx: &Se
 /// Runs one batch utterance end to end. `signals.stopped()` ends the
 /// capture loop (transcription continues); `signals.cancelled()` aborts
 /// with `Err("cancelled")` and the runtime discards the result.
-pub fn run(settings: &VoiceSettings, signals: &Arc<WorkerSignals>) -> Result<String, String> {
+pub fn run(
+    settings: &VoiceSettings,
+    signals: &Arc<WorkerSignals>,
+    context: &str,
+) -> Result<String, String> {
     let mut recorder = start_recorder(settings, signals)?;
     let max_bytes = max_capture_bytes(settings);
     let stream = capture::read_all(&mut recorder, max_bytes, Some(&|| signals.stopped()))
         .map_err(|err| format!("capture read: {err}"))?;
     drop(recorder); // kill + reap even on error paths
-    transcribe_stream(settings, &stream, signals)
+    transcribe_stream(settings, &stream, signals, context)
 }
 
 /// Slack over `max_duration_ms` before the recorder kill-watchdog fires.
@@ -84,6 +94,7 @@ pub(crate) fn transcribe_stream(
     settings: &VoiceSettings,
     stream: &[u8],
     signals: &WorkerSignals,
+    context: &str,
 ) -> Result<String, String> {
     if signals.cancelled() {
         return Err("cancelled".to_string());
@@ -94,7 +105,9 @@ pub(crate) fn transcribe_stream(
     let pcm = capture::strip_wav_header(stream)?;
     let wav = capture::wav_bytes(pcm, settings.sample_rate);
     let transcription =
-        engine::transcribe_best_with_cancel(&settings.asr, &wav, &|| signals.cancelled())?;
+        engine::transcribe_best_with_prompt_and_cancel(&settings.asr, &wav, context, &|| {
+            signals.cancelled()
+        })?;
     for line in &transcription.journal {
         eprintln!("ior: {line}");
     }
@@ -210,7 +223,7 @@ mod tests {
         let signals = fresh_signals();
         // A custom command is not PATH-validated up front; the spawn
         // error is the clean failure.
-        let err = run(&settings("ior-voice-missing-recorder"), &signals).unwrap_err();
+        let err = run(&settings("ior-voice-missing-recorder"), &signals, "").unwrap_err();
         assert!(err.contains("capture spawn"), "{err}");
         // "auto" resolves per-host: either the install hint or a real
         // recorder argv; both are valid outcomes, only assert the shape.
@@ -230,6 +243,7 @@ mod tests {
         let err = run(
             &settings(&format!("cat /dev/null #{port}-never-used")),
             &signals,
+            "",
         )
         .unwrap_err();
         assert_eq!(err, "cancelled");
@@ -275,7 +289,7 @@ mod tests {
             }),
             EngineConfig::Remote(AsrSettings {
                 endpoint: format!("http://127.0.0.1:{port}/v1/audio/transcriptions"),
-                model: "Qwen/Qwen3-ASR-4B".to_string(),
+                model: "Qwen/Qwen3-ASR-1.7B".to_string(),
                 api_key_env: "IOR_ASR_TEST_KEY".to_string(),
                 language: "zh".to_string(),
                 timeout_ms: 500,
@@ -283,7 +297,7 @@ mod tests {
         ];
         let signals = Arc::new(WorkerSignals::new());
         let err = std::thread::scope(|scope| {
-            let worker = scope.spawn(|| run(&settings, &signals));
+            let worker = scope.spawn(|| run(&settings, &signals, ""));
             for _ in 0..200 {
                 if started.exists() {
                     break;
@@ -306,7 +320,7 @@ mod tests {
     #[test]
     fn empty_capture_is_an_error_not_an_upload() {
         let signals = fresh_signals();
-        let err = run(&settings("cat /dev/null"), &signals).unwrap_err();
+        let err = run(&settings("cat /dev/null"), &signals, "").unwrap_err();
         assert!(err.contains("no audio"), "{err}");
     }
 
@@ -334,7 +348,7 @@ mod tests {
             timeout_ms: 2_000,
         })];
         let signals = fresh_signals();
-        assert_eq!(run(&settings, &signals).unwrap(), "你好");
+        assert_eq!(run(&settings, &signals, "").unwrap(), "你好");
         let _ = fs::remove_dir_all(base);
     }
 

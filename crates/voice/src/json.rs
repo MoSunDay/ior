@@ -27,9 +27,18 @@ pub fn escape_string(text: &str) -> String {
 /// Extracts the string value of the first top-level-ish `"key"` whose
 /// name matches `key` exactly. `None` when absent or not a string.
 pub fn extract_string_field(text: &str, key: &str) -> Option<String> {
+    extract_string_fields(text, key).into_iter().next()
+}
+
+/// Every string value of entries named `key`, in document order — e.g.
+/// all `"id"` ids of a `/v1/models` listing (nested entries included:
+/// vLLM's model permissions carry their own `"id"`). Non-string values
+/// and key mentions inside other strings never match.
+pub fn extract_string_fields(text: &str, key: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let needle = format!("\"{key}\"");
     let needle = needle.as_bytes();
+    let mut out = Vec::new();
     let mut idx = 0;
     let mut in_string = false;
     while idx < bytes.len() {
@@ -50,13 +59,20 @@ pub fn extract_string_field(text: &str, key: &str) -> Option<String> {
             // actually the needle (a key), then fall through to consuming
             // the string so its contents can never trigger matches.
             if bytes[idx..].starts_with(needle) && opens_object_entry(bytes, idx) {
-                return parse_string_at(bytes, skip_colon(bytes, idx + needle.len()));
+                if let Some((value, end)) =
+                    parse_string_spanning(bytes, skip_colon(bytes, idx + needle.len()))
+                {
+                    out.push(value);
+                    idx = end;
+                    continue;
+                }
+                // Not a string value: consume the key literal as a string.
             }
             in_string = true;
         }
         idx += 1;
     }
-    None
+    out
 }
 
 /// The needle must open an object entry, i.e. the previous non-whitespace
@@ -89,8 +105,9 @@ fn skip_colon(bytes: &[u8], mut idx: usize) -> usize {
     idx
 }
 
-/// Parses a JSON string literal starting at `idx` (must be a `"`).
-fn parse_string_at(bytes: &[u8], idx: usize) -> Option<String> {
+/// Parses a JSON string literal starting at `idx` (must be a `"`),
+/// returning the decoded value and the index just past its closing quote.
+fn parse_string_spanning(bytes: &[u8], idx: usize) -> Option<(String, usize)> {
     if idx >= bytes.len() || bytes[idx] != b'"' {
         return None;
     }
@@ -98,7 +115,7 @@ fn parse_string_at(bytes: &[u8], idx: usize) -> Option<String> {
     let mut i = idx + 1;
     while i < bytes.len() {
         match bytes[i] {
-            b'"' => return Some(out),
+            b'"' => return Some((out, i + 1)),
             b'\\' => {
                 i += 1;
                 match *bytes.get(i)? {
@@ -188,6 +205,22 @@ mod tests {
         assert_eq!(extract_string_field(body, "content").unwrap(), "a\"b\\c\nA");
         let emoji = r#"{"content":"\ud83c\udfb9"}"#; // 🎹 U+1F3B9
         assert_eq!(extract_string_field(emoji, "content").unwrap(), "🎹");
+    }
+
+    #[test]
+    fn extracts_every_id_from_a_models_listing() {
+        // vLLM /v1/models: model ids plus nested permission ids, both
+        // named "id"; document order is preserved.
+        let body = r#"{"object":"list","data":[{"id":"openai-mirror/whisper-small","object":"model","permission":[{"id":"modelperm-x"}]}]}"#;
+        assert_eq!(
+            extract_string_fields(body, "id"),
+            vec![
+                "openai-mirror/whisper-small".to_string(),
+                "modelperm-x".to_string()
+            ]
+        );
+        assert_eq!(extract_string_fields(body, "object"), vec!["list", "model"]);
+        assert!(extract_string_fields(body, "missing").is_empty());
     }
 
     #[test]
