@@ -4,6 +4,10 @@
 
 use crate::value::{Table, Value};
 
+mod llm;
+
+pub use llm::{ApiProtocol, Asr, Llm};
+
 /// `engine.enter_action`: what Enter does to the un-committed preedit.
 /// Mirrors engine-core's `EnterAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,66 +81,6 @@ impl DoublePinyin {
             "xiaohe" | "flypy" => Some(DoublePinyin::Xiaohe),
             "mspy" => Some(DoublePinyin::Mspy),
             "custom" => Some(DoublePinyin::Custom),
-            _ => None,
-        }
-    }
-}
-
-/// `voice.hotkey_mode`: how the voice hotkey interacts with recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HotkeyMode {
-    /// `"toggle"`: press starts recording, the next press stops capture
-    /// and transcribes; pressing again while transcribing cancels.
-    #[default]
-    Toggle,
-    /// `"hold"`: press starts, release stops and transcribes
-    /// (push-to-talk).
-    Hold,
-}
-
-impl HotkeyMode {
-    /// Canonical TOML string.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HotkeyMode::Toggle => "toggle",
-            HotkeyMode::Hold => "hold",
-        }
-    }
-
-    /// Parses one of `"toggle"` | `"hold"` (push-to-talk alias included).
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "toggle" => Some(HotkeyMode::Toggle),
-            "hold" | "push_to_talk" | "push-to-talk" => Some(HotkeyMode::Hold),
-            _ => None,
-        }
-    }
-}
-
-/// `voice.release_action`: what releasing the hotkey does in hold mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ReleaseAction {
-    /// `"transcribe"`: stop capture and send the utterance to ASR.
-    #[default]
-    Transcribe,
-    /// `"cancel"`: stop capture and discard the utterance.
-    Cancel,
-}
-
-impl ReleaseAction {
-    /// Canonical TOML string.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ReleaseAction::Transcribe => "transcribe",
-            ReleaseAction::Cancel => "cancel",
-        }
-    }
-
-    /// Parses `"transcribe"` | `"cancel"`.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "transcribe" => Some(ReleaseAction::Transcribe),
-            "cancel" => Some(ReleaseAction::Cancel),
             _ => None,
         }
     }
@@ -248,15 +192,15 @@ pub struct Voice {
     pub enabled: bool,
     /// Hotkey spec, e.g. `"ctrl+grave"` (alias `"ctrl+\`"`); `"none"`
     /// (or any unparsable spec) leaves the hotkey dead. Parsed by
-    /// `voice::hotkey::parse_hotkey` in the addon.
+    /// `voice::hotkey::parse_hotkey` in the addon. Toggle interaction:
+    /// the first press starts a recording, the second ends it and commits.
     pub hotkey: String,
-    /// Hotkey semantics (`toggle` | `hold`).
-    pub hotkey_mode: HotkeyMode,
-    /// Hold-mode release behavior (`transcribe` | `cancel`); ignored in
-    /// toggle mode, where the second press always transcribes.
-    pub release_action: ReleaseAction,
-    /// Number of recent transcript characters sent as the remote ASR
-    /// `prompt` (0 = off; local SenseVoice ignores prompts).
+    /// Polish toggle hotkey spec (`"ctrl+1"`), pressed while recording
+    /// to switch LLM polish on/off; `"none"` (or unparsable) disables it.
+    pub polish_hotkey: String,
+    /// Number of transcript-tail characters sent as the remote ASR
+    /// `prompt` **within one hold** (0 = off; local SenseVoice ignores
+    /// prompts). Nothing is remembered across holds.
     pub context_chars: u32,
     /// Capture command: `"auto"` probes pw-record / parec / arecord, any
     /// other value is an argv split on spaces (test stubs use `cat`).
@@ -272,7 +216,7 @@ pub struct Voice {
     /// remote engine degrade to the plain listening hint.
     pub live: bool,
     /// `voice.live_interval_ms`: audio interval between live partial
-    /// transcriptions (clamped by the schema to 500..=10000).
+    /// transcriptions (500..=10000; other values are a schema error).
     pub live_interval_ms: u32,
     /// `[voice.asr]`: engine selection and local SenseVoice knobs.
     pub asr: VoiceAsr,
@@ -283,9 +227,8 @@ impl Default for Voice {
         Voice {
             enabled: true,
             hotkey: "ctrl+grave".to_string(),
-            hotkey_mode: HotkeyMode::default(),
-            release_action: ReleaseAction::default(),
-            context_chars: 0,
+            polish_hotkey: "ctrl+1".to_string(),
+            context_chars: 200,
             capture_command: "auto".to_string(),
             sample_rate: 16_000,
             max_duration_ms: 60_000,
@@ -296,8 +239,8 @@ impl Default for Voice {
     }
 }
 
-/// The `[voice.asr]` section: engine chain selection. `[llm.asr]` stays
-/// the remote endpoint's own settings for compatibility.
+/// The `[voice.asr]` section: engine chain selection. The remote
+/// endpoint's own settings live in the top-level `[asr]` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceAsr {
     /// `auto` (local first, remote fallback) | `sensevoice` | `remote`.
@@ -327,64 +270,6 @@ impl Default for VoiceAsr {
     }
 }
 
-/// The `[llm.asr]` section: the remote transcription service (node02,
-/// Qwen-first, OpenAI-compatible `/v1/audio/transcriptions`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LlmAsr {
-    /// Service URL, `http://` only (see docs/NODE02-DEPLOY.md).
-    pub endpoint: String,
-    /// Model id, `"auto"` (default) probes the service's `/v1/models`
-    /// and picks its audio model; any concrete id is sent verbatim.
-    pub model: String,
-    /// Environment variable holding the API key; the key itself never
-    /// enters the config file (unset = no Authorization header).
-    pub api_key_env: String,
-    /// ISO language hint passed to the service (`"zh"`).
-    pub language: String,
-    /// Per-request network timeout.
-    pub timeout_ms: u32,
-}
-
-impl Default for LlmAsr {
-    fn default() -> Self {
-        LlmAsr {
-            endpoint: "http://node02:8000/v1/audio/transcriptions".to_string(),
-            model: "auto".to_string(),
-            api_key_env: "IOR_ASR_API_KEY".to_string(),
-            language: "zh".to_string(),
-            timeout_ms: 5_000,
-        }
-    }
-}
-
-/// The `[llm]` section: optional transcript polish plus the nested
-/// `[llm.asr]` transcription settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Llm {
-    /// Run the transcript through the polish endpoint before commit.
-    pub enabled: bool,
-    /// OpenAI-compatible chat completions URL on node02.
-    pub endpoint: String,
-    /// Polish model id.
-    pub model: String,
-    /// Environment variable holding the API key (see `LlmAsr::api_key_env`).
-    pub api_key_env: String,
-    /// `[llm.asr]`: the transcription service itself.
-    pub asr: LlmAsr,
-}
-
-impl Default for Llm {
-    fn default() -> Self {
-        Llm {
-            enabled: false,
-            endpoint: "http://node02:8001/v1/chat/completions".to_string(),
-            model: "Qwen/Qwen2.5-7B-Instruct".to_string(),
-            api_key_env: "IOR_LLM_API_KEY".to_string(),
-            asr: LlmAsr::default(),
-        }
-    }
-}
-
 /// One `punct.<name>` entry: a single character, or an ordered list of
 /// alternatives (placeholder until the P5 punct system reads it).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,7 +292,9 @@ pub struct Config {
     pub punct: Vec<(String, PunctValue)>,
     /// `[voice]`: voice-input controls.
     pub voice: Voice,
-    /// `[llm]` + `[llm.asr]`: remote ASR and optional polish.
+    /// `[asr]`: the remote transcription service.
+    pub asr: Asr,
+    /// `[llm]`: the optional polish chat endpoint.
     pub llm: Llm,
 }
 
@@ -420,6 +307,7 @@ impl Default for Config {
             switches: default_switches(),
             punct: Vec::new(),
             voice: Voice::default(),
+            asr: Asr::default(),
             llm: Llm::default(),
         }
     }
@@ -522,12 +410,8 @@ pub fn to_table(config: &Config) -> Table {
     voice.insert("enabled".into(), Value::Bool(config.voice.enabled));
     voice.insert("hotkey".into(), Value::Str(config.voice.hotkey.clone()));
     voice.insert(
-        "hotkey_mode".into(),
-        Value::Str(config.voice.hotkey_mode.as_str().to_string()),
-    );
-    voice.insert(
-        "release_action".into(),
-        Value::Str(config.voice.release_action.as_str().to_string()),
+        "polish_hotkey".into(),
+        Value::Str(config.voice.polish_hotkey.clone()),
     );
     voice.insert(
         "context_chars".into(),
@@ -574,40 +458,14 @@ pub fn to_table(config: &Config) -> Table {
     );
     voice.insert("asr".into(), Value::Table(voice_asr));
 
-    let mut asr = Table::new();
-    asr.insert(
-        "endpoint".into(),
-        Value::Str(config.llm.asr.endpoint.clone()),
-    );
-    asr.insert("model".into(), Value::Str(config.llm.asr.model.clone()));
-    asr.insert(
-        "api_key_env".into(),
-        Value::Str(config.llm.asr.api_key_env.clone()),
-    );
-    asr.insert(
-        "language".into(),
-        Value::Str(config.llm.asr.language.clone()),
-    );
-    asr.insert(
-        "timeout_ms".into(),
-        Value::Int(i64::from(config.llm.asr.timeout_ms)),
-    );
-
-    let mut llm = Table::new();
-    llm.insert("enabled".into(), Value::Bool(config.llm.enabled));
-    llm.insert("endpoint".into(), Value::Str(config.llm.endpoint.clone()));
-    llm.insert("model".into(), Value::Str(config.llm.model.clone()));
-    llm.insert(
-        "api_key_env".into(),
-        Value::Str(config.llm.api_key_env.clone()),
-    );
-    llm.insert("asr".into(), Value::Table(asr));
+    let llm = llm::llm_table(&config.llm);
 
     let mut root = Table::new();
     root.insert("engine".into(), Value::Table(engine));
     root.insert("switches".into(), Value::Table(switches));
     root.insert("punct".into(), Value::Table(punct));
     root.insert("voice".into(), Value::Table(voice));
+    root.insert("asr".into(), Value::Table(llm::asr_table(&config.asr)));
     root.insert("llm".into(), Value::Table(llm));
     root
 }
@@ -636,6 +494,7 @@ mod tests {
         assert_eq!(c.switches, default_switches());
         assert!(c.punct.is_empty());
         assert_eq!(c.voice, Voice::default());
+        assert_eq!(c.asr, Asr::default());
         assert_eq!(c.llm, Llm::default());
     }
 
@@ -682,11 +541,15 @@ mod tests {
     fn to_table_covers_voice_and_llm() {
         let table = to_table(&Config::default());
         let voice = table.get_table("voice").expect("voice");
-        assert_eq!(voice.len(), 11);
+        assert_eq!(voice.len(), 10);
         assert_eq!(str_of(voice.get("hotkey")), Some("ctrl+grave"));
-        assert_eq!(str_of(voice.get("hotkey_mode")), Some("toggle"));
-        assert_eq!(str_of(voice.get("release_action")), Some("transcribe"));
-        assert_eq!(int_of(voice.get("context_chars")), Some(0));
+        assert_eq!(str_of(voice.get("polish_hotkey")), Some("ctrl+1"));
+        assert!(
+            voice.get("hotkey_mode").is_none(),
+            "toggle semantics are gone"
+        );
+        assert!(voice.get("release_action").is_none());
+        assert_eq!(int_of(voice.get("context_chars")), Some(200));
         assert_eq!(int_of(voice.get("sample_rate")), Some(16_000));
         assert_eq!(bool_of(voice.get("live")), Some(true));
         assert_eq!(int_of(voice.get("live_interval_ms")), Some(2_000));
@@ -696,11 +559,22 @@ mod tests {
         assert_eq!(bool_of(voice_asr.get("fallback")), Some(true));
         assert_eq!(int_of(voice_asr.get("sensevoice_threads")), Some(2));
         let llm = table.get_table("llm").expect("llm");
-        assert_eq!(llm.len(), 5);
-        assert_eq!(bool_of(llm.get("enabled")), Some(false));
-        let asr = llm.get_table("asr").expect("llm.asr");
-        assert_eq!(asr.len(), 5);
+        assert_eq!(llm.len(), 10);
+        assert!(llm.get("asr").is_none(), "ASR moved to the top level");
+        assert!(llm.get("live").is_none(), "automatic live polish is gone");
+        assert!(llm.get("surrounding_chars").is_none(), "no cursor context");
+        assert_eq!(bool_of(llm.get("enabled")), Some(true));
+        assert_eq!(str_of(llm.get("protocol")), Some("openai"));
+        assert_eq!(str_of(llm.get("api_key")), Some(""));
+        assert_eq!(int_of(llm.get("timeout_ms")), Some(15_000));
+        assert_eq!(int_of(llm.get("max_tokens")), Some(1_024));
+        assert_eq!(str_of(llm.get("system_prompt")), Some(""));
+        assert_eq!(bool_of(llm.get("disable_thinking")), Some(false));
+        let asr = table.get_table("asr").expect("asr");
+        assert_eq!(asr.len(), 7);
+        assert_eq!(str_of(asr.get("protocol")), Some("openai"));
         assert_eq!(str_of(asr.get("model")), Some("auto"));
+        assert_eq!(str_of(asr.get("api_key")), Some(""));
         assert_eq!(
             str_of(asr.get("endpoint")),
             Some("http://node02:8000/v1/audio/transcriptions")
@@ -721,28 +595,6 @@ mod tests {
         assert_eq!(AsrEngineMode::parse("gpu"), None);
         assert_eq!(VoiceAsr::default().sensevoice_threads, 2);
         assert!(VoiceAsr::default().fallback);
-    }
-
-    #[test]
-    fn hotkey_mode_strings_roundtrip() {
-        assert_eq!(HotkeyMode::default(), HotkeyMode::Toggle);
-        assert_eq!(HotkeyMode::parse("toggle"), Some(HotkeyMode::Toggle));
-        assert_eq!(HotkeyMode::parse("hold"), Some(HotkeyMode::Hold));
-        assert_eq!(HotkeyMode::parse("push-to-talk"), Some(HotkeyMode::Hold));
-        assert_eq!(HotkeyMode::parse("click"), None);
-        assert_eq!(HotkeyMode::Hold.as_str(), "hold");
-    }
-
-    #[test]
-    fn release_action_strings_roundtrip() {
-        assert_eq!(ReleaseAction::default(), ReleaseAction::Transcribe);
-        assert_eq!(
-            ReleaseAction::parse("transcribe"),
-            Some(ReleaseAction::Transcribe)
-        );
-        assert_eq!(ReleaseAction::parse("cancel"), Some(ReleaseAction::Cancel));
-        assert_eq!(ReleaseAction::parse("stop"), None);
-        assert_eq!(ReleaseAction::Cancel.as_str(), "cancel");
     }
 
     fn str_of(value: Option<&Value>) -> Option<&str> {

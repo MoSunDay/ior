@@ -13,8 +13,44 @@ use crate::value::{escape_string, kind, Table, Value};
 
 /// Deep-merges `user` over `default`, returning a fresh table. Unknown
 /// user keys pass through (the schema step turns them into warnings).
+/// Keys of the deprecated `[llm.asr]` table fold into `[asr]` below the
+/// user's own top-level keys (see [`fold_legacy_asr`]).
 pub fn merge_tables(default: &Table, user: &Table) -> Result<Table, String> {
-    merge_section(default, user, "")
+    fold_legacy_asr(merge_section(default, user, "")?, user)
+}
+
+/// `[llm.asr]` is the deprecated home of the ASR settings: every
+/// schema-known key the user did not write in the top-level `[asr]` is
+/// copied there, so an old file keeps working while a top-level key
+/// always wins. Unknown keys stay for the schema to warn about under
+/// the path the user wrote; a kind clash names `llm.asr.<key>` so
+/// section recovery drops `[llm]`, not `[asr]`.
+fn fold_legacy_asr(mut merged: Table, user: &Table) -> Result<Table, String> {
+    let Some(legacy) = user.get_table("llm").and_then(|llm| llm.get_table("asr")) else {
+        return Ok(merged);
+    };
+    let top_level = user.get_table("asr");
+    let Some(asr) = merged.get_table_mut("asr") else {
+        return Ok(merged);
+    };
+    for (key, value) in legacy.iter() {
+        if top_level.is_some_and(|top| top.get(key).is_some()) {
+            continue;
+        }
+        match asr.get(key) {
+            None => {}
+            Some(base) if kind(base) == kind(value) => asr.insert(key.to_string(), value.clone()),
+            Some(base) => {
+                return Err(format!(
+                    "llm.asr.{key}: cannot override {} with {} \
+                     (kinds must match; arrays replace wholesale)",
+                    kind(base),
+                    kind(value)
+                ))
+            }
+        }
+    }
+    Ok(merged)
 }
 
 /// Applies a user patch over the defaults and extracts the typed config.
@@ -208,9 +244,46 @@ mod tests {
             loaded.warnings,
             vec![
                 "unknown key 'engine.typo'".to_string(),
-                "unknown key 'mystery' (known sections: engine, switches, punct, voice, llm)"
+                "unknown key 'mystery' (known sections: engine, switches, punct, voice, asr, llm)"
                     .to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn legacy_llm_asr_folds_below_top_level_keys() {
+        let user = parse(
+            "[llm.asr]\nendpoint = \"http://legacy:8000/v1/audio/transcriptions\"\n\
+             model = \"legacy/asr\"\nmystery = true\n\
+             [asr]\nmodel = \"top/asr\"\n",
+        )
+        .expect("parses");
+        let loaded = apply_with_warnings(&model::default_table(), &user).expect("folds");
+        assert_eq!(
+            loaded.config.asr.endpoint, "http://legacy:8000/v1/audio/transcriptions",
+            "keys absent from [asr] come from the alias"
+        );
+        assert_eq!(loaded.config.asr.model, "top/asr", "top-level wins");
+        assert_eq!(
+            loaded.config.asr.timeout_ms, 5_000,
+            "defaults fill the rest"
+        );
+        assert_eq!(
+            loaded.warnings,
+            vec![
+                "llm.asr is deprecated; use [asr] (top-level [asr] wins)".to_string(),
+                "unknown key 'llm.asr.mystery'".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_llm_asr_kind_clash_names_the_alias() {
+        let user = parse("[llm.asr]\nendpoint = 1\n").expect("parses");
+        assert_eq!(
+            merge_tables(&model::default_table(), &user).unwrap_err(),
+            "llm.asr.endpoint: cannot override string with integer \
+             (kinds must match; arrays replace wholesale)"
         );
     }
 

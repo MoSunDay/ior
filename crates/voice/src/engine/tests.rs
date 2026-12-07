@@ -23,6 +23,7 @@ fn remote(endpoint: &str) -> AsrSettings {
     AsrSettings {
         endpoint: endpoint.to_string(),
         model: "Qwen/Qwen3-ASR-1.7B".to_string(),
+        api_key: net::auth::Secret::default(),
         api_key_env: "IOR_ASR_TEST_KEY".to_string(),
         language: "zh".to_string(),
         timeout_ms: 2_000,

@@ -50,7 +50,7 @@ list_models() {
 	printf '  %-36s %-22s %8s\n' "whisper-turbo" "asr-batch-fast" "~750 MB"
 	echo
 	echo "Only sensevoice-small has a real download today; the rest are V2+."
-	echo "The binary (sherpa-onnx-offline) is documented in docs/SENSEVOICE-LOCAL.md."
+	echo "The binary (sherpa-onnx-offline) and the [voice.asr] keys are documented in README."
 }
 
 download_file() {

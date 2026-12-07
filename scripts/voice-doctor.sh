@@ -4,15 +4,21 @@
 # Layers (each check prints [ ok ] / [WARN] / [FAIL] plus a hint):
 #   1 config   - user config exists and carries the keys the engine needs
 #   2 capture  - a recorder binary is resolvable (or a custom command set)
-#   3 asr-net  - /v1/models answers and serves an audio-looking model
-#   4 install  - installed libior.so matches the build, 12 voice symbols
+#   3 asr-net  - /v1/models answers and serves an audio-looking model,
+#                plus the [llm] chat endpoint for the polish rounds
+#   4 install  - installed libior.so matches the build, ABI v3 symbols
+#                (17 voice symbols: toggle session + polish hotkey)
 #   5 runtime  - fcitx5 runs the addon, startup journal anchors present
 #   6 cabi     - (--full) host-direct C ABI driver incl. a real
-#                transcription roundtrip and the error channel
+#                press -> press (toggle) transcription roundtrip and the
+#                error channel (ABI v3)
 #
-# Read-only by design: nothing here edits the config, restarts fcitx5,
-# or talks to the ASR endpoint in a mutating way. Exit code = number of
-# FAIL checks (0 = healthy; WARNs never fail the run).
+# Layers 1-5 are read-only: nothing here edits the config or restarts
+# fcitx5. Layer 6 (--full) sends real audio to the ASR endpoint (and to
+# the LLM when its endpoint answers), builds the cdylib if missing and
+# runs the driver against a throwaway XDG_CONFIG_HOME under /tmp. Exit code =
+# number of FAIL checks (0 = healthy; WARNs never fail; the layer-6
+# driver counts as one check whatever its internal failure count).
 #
 # Usage: scripts/voice-doctor.sh [--full]
 set -u
@@ -20,12 +26,16 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/ior/config.toml"
 INSTALLED=/usr/lib/x86_64-linux-gnu/fcitx5/libior.so
-# README builds at the workspace root; keep the in-tree path as a fallback
-# for older runbooks (docs/M1-VERIFY.md).
+# README builds at the workspace root; the CMake runbook builds under
+# crates/fcitx5-addon/cpp/build. Prefer whichever artifact is newer so the
+# install comparison follows the build that was actually installed.
+BUILT=""
 if [ -f "$ROOT/build/libior.so" ]; then
     BUILT="$ROOT/build/libior.so"
-else
-    BUILT="$ROOT/crates/fcitx5-addon/cpp/build/libior.so"
+fi
+CPP_BUILD="$ROOT/crates/fcitx5-addon/cpp/build/libior.so"
+if [ -f "$CPP_BUILD" ] && { [ -z "$BUILT" ] || [ "$CPP_BUILD" -nt "$BUILT" ]; }; then
+    BUILT="$CPP_BUILD"
 fi
 CDYLIB="$ROOT/target/release/libior_engine.so"
 FAILS=0
@@ -37,40 +47,98 @@ fail() { say "[FAIL] $*"; FAILS=$((FAILS + 1)); }
 
 section() { say; say "== $1 =="; }
 
+# First `key = value` line inside a named config section ("" when the
+# section or key is absent). `want` is an awk regex for the section name.
+section_value() {
+    awk -v want="$1" -v key="$2" '
+        /^\[/ { inside = ($0 ~ "^\\[" want "\\]") }
+        inside && $0 ~ ("^[ \t]*" key "[ \t]*=") {
+            sub(/^[^=]*=[ \t]*/, ""); gsub(/"/, "")
+            sub(/[ \t]+#.*$/, ""); print; exit
+        }
+    ' "$CONFIG" 2>/dev/null
+}
+
+section_endpoint() { section_value "$1" endpoint; }
+
+# Reports whether an API key is configured - "set via api_key" (written in
+# the config) or "set via env $NAME" - without ever printing the value.
+# `api_key` wins over `api_key_env`; $2 is the env default. The remaining
+# arguments are the sections to read, first hit wins ($1 = the label).
+key_state() {
+    direct="" custom="" envname=""
+    for sec in "${@:3}"; do
+        [ -n "$direct" ] || direct="$(section_value "$sec" api_key)"
+        [ -n "$custom" ] || custom="$(section_value "$sec" api_key_env)"
+    done
+    envname="${custom:-$2}"
+    if [ -n "$direct" ]; then
+        ok "$1 api key: set via api_key"
+    elif [ -n "${!envname:-}" ]; then
+        ok "$1 api key: set via env $envname"
+    else
+        warn "$1 api key: not set (no auth header) - the endpoint must allow anonymous requests"
+    fi
+}
+
 # --- layer 1: config ------------------------------------------------------
 section "1 config ($CONFIG)"
 if [ ! -f "$CONFIG" ]; then
-    fail "config missing - engine falls back to defaults (hotkey ctrl+grave)"
-    warn "template: copy from README or docs/VOICE-VERIFY.md, then restart fcitx5"
+    fail "config missing - engine falls back to defaults (hotkey ctrl+grave, polish hotkey ctrl+1)"
+    warn "template: copy from README or docs/NODE04-DEPLOY.md, then restart fcitx5"
 else
     ok "config present"
-    grep -q '^hotkey' "$CONFIG" 2>/dev/null \
-        || grep -q 'hotkey *= *"' "$CONFIG" \
+    grep -Eq '^[ \t]*hotkey *= *"' "$CONFIG" 2>/dev/null \
         && ok "hotkey configured" \
-        || warn "no hotkey line - default ctrl+grave applies"
+        || warn "no [voice] hotkey line - default ctrl+grave applies"
+    # ASR service: top-level [asr]; [llm.asr] is the deprecated alias.
+    ASR_ENDPOINT="$(section_endpoint 'asr')"
+    if [ -z "$ASR_ENDPOINT" ] && [ -n "$(section_endpoint 'llm\.asr')" ]; then
+        ASR_ENDPOINT="$(section_endpoint 'llm\.asr')"
+        warn "[llm.asr] is deprecated - move its keys to a top-level [asr] table"
+    fi
     if grep -q 'endpoint *= *"https://' "$CONFIG"; then
         fail "https endpoint: the builtin client speaks http:// only"
+    elif [ -n "$ASR_ENDPOINT" ]; then
+        ok "ASR endpoint is http:// ($ASR_ENDPOINT)"
     else
-        grep -q 'endpoint *= *"http://' "$CONFIG" \
-            && ok "endpoint is http://" \
-            || warn "no [llm.asr] endpoint line - default node02 applies"
+        warn "no [asr] endpoint line - default node02 applies"
     fi
-    grep -Eq 'model *= *"auto"' "$CONFIG" \
-        && ok "model = auto (probes /v1/models at startup)" \
-        || warn "model not auto - a renamed server model needs a manual edit"
-    mode="$(sed -n 's/.*hotkey_mode *= *"\([^"]*\)".*/\1/p' "$CONFIG" | head -1)"
-    case "$mode" in
-        hold)   ok "hotkey_mode = hold (release applies release_action)" ;;
-        toggle) ok "hotkey_mode = toggle (second press stops + transcribes)" ;;
-        "")     warn "no hotkey_mode line - default toggle applies" ;;
-        *)      fail "unknown hotkey_mode '$mode' - expected hold or toggle" ;;
-    esac
-    action="$(sed -n 's/.*release_action *= *"\([^"]*\)".*/\1/p' "$CONFIG" | head -1)"
-    case "$action" in
-        transcribe|cancel) ok "release_action = $action" ;;
-        "") warn "no release_action line - default transcribe applies" ;;
-        *)  fail "unknown release_action '$action' - expected transcribe or cancel" ;;
-    esac
+    asr_model="$(section_value asr model)"
+    asr_model="${asr_model:-$(section_value 'llm\.asr' model)}"
+    if [ -z "$asr_model" ] || [ "$asr_model" = auto ]; then
+        ok "asr model = auto (probes /v1/models at startup)"
+    else
+        warn "asr model = $asr_model (not auto) - a renamed server model needs a manual edit"
+    fi
+    if grep -Eq '^ *(hotkey_mode|release_action) *=' "$CONFIG" 2>/dev/null; then
+        warn "hotkey_mode/release_action are no longer read - the hotkey is a \
+toggle (press = start, press again = finish, Esc = cancel); remove the stale keys"
+    else
+        ok "no stale hold/toggle keys (hotkey is a toggle)"
+    fi
+    if [ -n "$(section_value llm live)" ] || [ -n "$(section_value llm surrounding_chars)" ]; then
+        warn "llm.live / llm.surrounding_chars are no longer read - polish is \
+switched with voice.polish_hotkey while recording; the cursor context \
+never enters the prompt; remove the stale keys"
+    else
+        ok "no stale llm.live / llm.surrounding_chars keys"
+    fi
+    polish_hotkey="$(section_value voice polish_hotkey)"
+    polish_hotkey="${polish_hotkey:-ctrl+1}"
+    if [ "$polish_hotkey" = none ]; then
+        ok "polish hotkey = none (raw transcripts; the LLM is never called)"
+    else
+        ok "polish hotkey: $polish_hotkey (press while recording to arm/disarm polish)"
+    fi
+    llm_enabled="$(section_value llm enabled)"
+    if [ "$llm_enabled" = false ]; then
+        warn "[llm] enabled = false - raw transcripts are committed; polish hotkey ($polish_hotkey) is inert"
+    else
+        ok "[llm] polish enabled (default; one round per recording, only when armed)"
+        key_state llm IOR_LLM_API_KEY llm
+    fi
+    key_state asr IOR_ASR_API_KEY asr 'llm\.asr'
     CONTEXT_CHARS="$(sed -n 's/.*context_chars *= *\([0-9][0-9]*\).*/\1/p' "$CONFIG" | head -1)"
     CONTEXT_CHARS="${CONTEXT_CHARS:-0}"
     if [ "$CONTEXT_CHARS" -gt 0 ]; then
@@ -102,9 +170,10 @@ else
     [ "${rec:-}" = found ] || fail "no pw-record/parecord/arecord - set voice.capture_command"
 fi
 
+
 # --- layer 3: asr endpoint ------------------------------------------------
 section "3 asr-net"
-ASR_ENDPOINT="$(sed -n 's/.*endpoint *= *"\(http:\/\/[^"]*\)".*/\1/p' "$CONFIG" 2>/dev/null | head -1)"
+# Layer 1 resolved the endpoint ([asr], or the deprecated [llm.asr]).
 ASR_ENDPOINT="${ASR_ENDPOINT:-http://node02:8000/v1/audio/transcriptions}"
 endpoint="$(printf '%s\n' "$ASR_ENDPOINT" | sed -n 's#\(http://[^/]*\).*#\1#p')"
 endpoint="${endpoint:-http://node02:8000}"
@@ -130,6 +199,23 @@ else
     fail "$endpoint/v1/models unreachable - check host, service, firewall"
 fi
 
+# The LLM chat endpoint drives the polish rounds (one per recording,
+# only when armed with the polish hotkey). Its failure never blocks voice
+# input (the raw transcript is committed), so this is a warning, not a FAIL.
+LLM_ENDPOINT="$(section_endpoint 'llm')"
+LLM_ENDPOINT="${LLM_ENDPOINT:-http://node02:8001/v1/chat/completions}"
+LLM_MODEL="$(section_value llm model)"
+LLM_MODEL="${LLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+LLM_NO_THINK="$(section_value llm disable_thinking)"
+LLM_USABLE=0
+llm_base="$(printf '%s\n' "$LLM_ENDPOINT" | sed -n 's#\(http://[^/]*\).*#\1#p')"
+if [ -n "$llm_base" ] && curl -sf -m 4 "$llm_base/v1/models" >/dev/null 2>&1; then
+    ok "$llm_base/v1/models answers (llm polish rounds)"
+    LLM_USABLE=1
+else
+    warn "$llm_base unreachable - voice still commits raw transcripts"
+fi
+
 # --- layer 4: install -----------------------------------------------------
 section "4 install"
 if [ -f "$BUILT" ]; then
@@ -141,8 +227,22 @@ if [ -f "$BUILT" ]; then
             warn "installed $INSTALLED differs from build - sudo cmake --install build (workspace root), then restart fcitx5"
         fi
         n="$(nm -D --defined-only "$INSTALLED" 2>/dev/null | grep -c ior_engine_voice)"
-        [ "$n" -ge 12 ] && ok "$n voice symbols exported (error channel included)" \
-            || fail "only $n voice symbols - installed lib predates the 2026-11-07 fix"
+        [ "$n" -ge 17 ] && ok "$n voice symbols exported (17 = ABI v3 + polish hotkey)" \
+            || fail "only $n voice symbols - installed lib predates the polish hotkey (17 expected)"
+        if nm -D --defined-only "$INSTALLED" 2>/dev/null \
+            | grep -q 'ior_engine_voice_start\>'; then
+            ok "ABI v3 toggle session symbols present (voice_start/voice_finish)"
+        else
+            fail "ior_engine_voice_start missing - installed lib predates ABI v3"
+        fi
+        if nm -D --defined-only "$INSTALLED" 2>/dev/null \
+            | grep -qw ior_engine_voice_polish \
+            && nm -D --defined-only "$INSTALLED" 2>/dev/null \
+            | grep -qw ior_engine_voice_polish_armed; then
+            ok "polish hotkey ABI symbols present (voice_polish/voice_polish_armed)"
+        else
+            fail "ior_engine_voice_polish/_armed missing - install the current build, then restart fcitx5"
+        fi
     else
         fail "nothing installed at $INSTALLED"
     fi
@@ -167,11 +267,11 @@ if pid="$(pgrep -x fcitx5 | head -1)" && [ -n "$pid" ]; then
     fi
     if journalctl --user -u fcitx5 --since '-2h' --no-pager 2>/dev/null \
         | grep -q 'voice: hotkey press'; then
-        ok "hotkey hop journal anchor seen (X11 -> fcitx5 -> addon)"
+        ok "hotkey press journal anchor seen (X11 -> fcitx5 -> addon)"
     else
-        warn "no hotkey journal line yet - press $(
-            sed -n 's/.*hotkey *= *"\([^"]*\)".*/\1/p' "$CONFIG" 2>/dev/null | head -1
-        ) in a focused window and re-run"
+        warn "no hotkey journal line yet - tap $(
+            sed -n 's/^[ \t]*hotkey *= *"\([^"]*\)".*/\1/p' "$CONFIG" 2>/dev/null | head -1
+        ) in a focused window (start, then finish) and re-run"
     fi
     if journalctl --user -u fcitx5 --since '-2h' --no-pager 2>/dev/null \
         | grep -q 'all ASR engines failed'; then
@@ -186,13 +286,16 @@ if [ "${1:-}" = "--full" ]; then
     section "6 cabi (host-direct driver, real transcription)"
     if [ ! -f "$CDYLIB" ]; then
         say "building release cdylib..."
-        cargo build --release -p fcitx5-ior >/dev/null 2>&1 \
+        (cd "$ROOT" && cargo build --release -p fcitx5-ior) >/dev/null 2>&1 \
             || { fail "cargo build --release -p fcitx5-ior"; exit "$FAILS"; }
     fi
     if command -v python3 >/dev/null 2>&1; then
-        "$ROOT/scripts/voice_cabi_driver.py" --engine "$CDYLIB" \
-            --endpoint "$ASR_ENDPOINT" \
-            || FAILS=$((FAILS + 1))
+        set -- --engine "$CDYLIB" --endpoint "$ASR_ENDPOINT"
+        if [ "$LLM_USABLE" = 1 ]; then
+            set -- "$@" --llm-endpoint "$LLM_ENDPOINT" --llm-model "$LLM_MODEL"
+            [ "$LLM_NO_THINK" = true ] && set -- "$@" --llm-disable-thinking
+        fi
+        "$ROOT/scripts/voice_cabi_driver.py" "$@" || FAILS=$((FAILS + 1))
     else
         fail "python3 required for the C ABI driver"
     fi

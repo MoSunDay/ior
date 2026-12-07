@@ -25,7 +25,7 @@ add_custom_target(
   COMMENT "Building ior Rust engine (libior_engine.a)"
   VERBATIM)
 
-add_library(ior MODULE ioraddon.cpp)
+add_library(ior MODULE ioraddon.cpp voice_keys.cpp)
 add_dependencies(ior ior_rust)
 target_link_libraries(
   ior PRIVATE Fcitx5::Core Fcitx5::Utils

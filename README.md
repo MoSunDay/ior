@@ -18,8 +18,9 @@
                   ior_engine (Rust cdylib/staticlib)
                   └─ engine-core  纯函数引擎：切分 / 词库 / 解码 / 自学习
                           │
-                          ├── voice  语音输入: 热键采集→本地 SenseVoice / node02 ASR
-                          └── llm    (可选)转写润色: node02 chat 服务
+                          ├── voice  语音输入: ctrl+` 一按开始、再按结束→本地 SenseVoice / node04 远端 ASR
+                          ├── llm    润色: 录音中 ctrl+1 开关，未开启不调用
+                          └── net    零依赖 http/multipart/json + bearer 认证（api_key / api_key_env）
 ```
 
 ## crates 一览
@@ -31,8 +32,9 @@
 | `ior-config` | 零依赖极简 TOML 子集 + 配置 schema/default/patch/校验（addon 启动加载） |
 | `bench` | 自研计时的性能与端到端互锁基准（编译/加载/查询/整句解码） |
 | `fcitx5-ior` (fcitx5-addon) | C ABI 桥（Rust，staticlib/cdylib）+ ≤800 行 C++ 薄壳接入 fcitx5 |
-| `voice` | 语音输入：热键解析、录音采集（pw-record/parec/arecord）、WAV 封装、本地 SenseVoice（shell out sherpa-onnx-offline）、零依赖 http/multipart/json、OpenAI 兼容远端转写（Qwen3-ASR）、多引擎降级链 |
-| `llm` | 润色辅助（V1 远端可选）：延迟预算/降级策略/prompt 模板；转写润色经 node02 chat 服务 |
+| `voice` | 语音输入：热键解析、录音采集（pw-record/parec/arecord）、WAV 封装、本地 SenseVoice（shell out sherpa-onnx-offline）、OpenAI 兼容远端转写（Qwen3-ASR）、多引擎降级链 |
+| `llm` | 润色：chat 消息模型（一条 system prompt + 当前转写，无历史、无光标上下文）、内置润色提示词、OpenAI 兼容 chat-completions 客户端（超时/max_tokens、api_key 鉴权）；失败降级为原文转写 |
+| `net` | 零依赖网络底座：http 客户端、multipart、极简 JSON 抽取、bearer 认证（`api_key` 优先于 `api_key_env` 环境变量；仅 http://） |
 
 ## 快速开始
 
@@ -58,8 +60,8 @@ scripts/download_models.sh --sensevoice
 # 查看其余 V2+ 模型清单（VAD/流式/批处理）
 scripts/download_models.sh --list
 
-# node02 语音服务一键部署（ASR 8000 + 可选润色 8001，见 docs/NODE02-DEPLOY.md）
-scripts/deploy-asr-node02.sh m@node02 --with-llm
+# node04 语音服务一键部署（vLLM + Qwen3-ASR-1.7B，ASR 18000，见 docs/NODE04-DEPLOY.md）
+scripts/deploy-asr-node04.sh root@node04
 ```
 
 `dict-tools` 退出码：`0` 成功，`1` 用法错误，`2` IO 错误，`3` 格式错误。
@@ -73,7 +75,7 @@ scripts/deploy-asr-node02.sh m@node02 --with-llm
   `target/release/libior_engine.a`（staticlib，链入薄壳）与
   `libior_engine.so`（cdylib，供独立宿主复用）。
 - 构建 + 系统安装（fcitx5 5.1.7 实测通过，详见
-  `crates/fcitx5-addon/cpp/README.md` 与 `docs/M0-FRONTEND-TEST.md`）：
+  `crates/fcitx5-addon/cpp/README.md`）：
 
   ```sh
   cd crates/fcitx5-addon/cpp
@@ -86,7 +88,7 @@ scripts/deploy-asr-node02.sh m@node02 --with-llm
   注意：`fcitx5-remote -s ior` 只能切到**当前 profile 组内**的输入法——组内
   没有 ior 时该命令静默不生效。需在 `~/.config/fcitx5/profile` 的
   `[Groups/0/Items/*]` 段补一条 `Name=ior` 并重启 fcitx5（`fcitx5-remote -r`
-  不重载 profile）。真机回归记录见 `docs/M1-VERIFY.md`。
+  不重载 profile）；`fcitx5-remote -n` 报 `ior` 即切换成功。
 
 ## 配置
 
@@ -115,20 +117,22 @@ enter_action = "raw"       # raw（回车上屏拼音原码）| candidate（同�
 z_zh = true
 an_ang = true
 
-# 语音输入：ctrl+` 按住说话、松开转写
-# 示例走 node04:vLLM Qwen3-ASR-1.7B；装好本地 SenseVoice 后可用 engine="auto" 本地优先
+# 语音输入（开关式）：第一次按 ctrl+` 开始录音，再按一次结束并上屏；录音中
+# ctrl+1 开关 LLM 润色（未开启则全程不调用 LLM）；Esc / 失焦取消，不上屏、
+# 不落盘。示例走 node04:vLLM Qwen3-ASR-1.7B；装好本地 SenseVoice 后可用
+# engine="auto" 本地优先
 [voice]
 enabled = true            # false 时热键完全透传
-hotkey = "ctrl+grave"     # 热键可配；"none" 关闭热键
-hotkey_mode = "hold"      # hold=按住说话、松开转写 | toggle=按一次开、再按停
-release_action = "transcribe"  # hold 松开：transcribe | cancel（丢弃本次录音）
-context_chars = 200       # 最近 200 字上屏文本作为远端 ASR prompt（0=关）
+hotkey = "ctrl+grave"     # 第一次按开始，第二次按结束并上屏；"none" 关闭热键
+polish_hotkey = "ctrl+1"  # 录音中切换润色开关；"none" 关闭；与 hotkey 同键视为 "none"（非录音态原样透传给应用）
+context_chars = 200       # 仅作 ASR decoder prompt（会话内累计转写尾部），不给 LLM（0=关）
 capture_command = "auto"  # auto 探测 pw-record → parec → arecord
-max_duration_ms = 60000   # 单次上限，到点自动停并转写
-live = true               # 录音期间面板实时预览（默认开；链上无远端引擎则回退纯提示）
+sample_rate = 16000
+max_duration_ms = 60000   # 单次上限，到点自动结束并进入最终轮
+live = true               # 实时预览转写（润色开启时含润色结果），默认开
 live_interval_ms = 2000   # live 预览节奏，500..=10000 ms
 
-[voice.asr]               # ASR 引擎选择：auto = 本地 SenseVoice → 远端兜底
+[voice.asr]               # 本地引擎链：auto = 本地 SenseVoice → 远端兜底
 engine = "remote"         # auto | sensevoice | remote（node04 固定走远端）
 fallback = true           # 首选引擎失败后尝试下一个
 sensevoice_command = "auto"        # auto 探测 sherpa-onnx-offline；也可写显式 argv
@@ -136,28 +140,61 @@ sensevoice_model_dir = "auto"      # auto 探测 $XDG_DATA_HOME/ior/models/sense
 sensevoice_threads = 2
 timeout_ms = 20000
 
-[llm.asr]                 # 远端转写服务（OpenAI 兼容 /v1/audio/transcriptions）
-endpoint = "http://node04:18000/v1/audio/transcriptions"
+[asr]                     # 远端转写（OpenAI 兼容 /v1/audio/transcriptions；原 [llm.asr] 已弃用）
+protocol = "openai"       # 目前仅支持 openai
+endpoint = "http://node04:18000/v1/audio/transcriptions"  # 完整 URL，仅 http://
 model = "Qwen/Qwen3-ASR-1.7B"  # 也可 "auto"；4B 型号不存在，只有 0.6B/1.7B
+api_key = ""              # 可直接写密钥（空 = 不用）；非空时优先于 api_key_env，只放本地文件
+api_key_env = "IOR_ASR_API_KEY"  # 密钥环境变量名；无鉴权内网则不设该变量
 # node02 现有服务则用 http://node02:8000/v1/audio/transcriptions
 
-[llm]                     # 可选润色（chat 服务），默认关
-enabled = false
-endpoint = "http://node02:8001/v1/chat/completions"
+[llm]                     # 润色（OpenAI 兼容 chat/completions），默认开；失败降级为原文转写
+enabled = true            # false 时 ctrl+1 无效、面板无润色提示
+protocol = "openai"       # 目前仅支持 openai
+endpoint = "http://node02:8081/v1/chat/completions"   # node02 Ollama（OpenAI 兼容）
+model = "/data/llm/models/Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf"  # Ollama 全路径 id
+api_key = ""              # 可直接写密钥（空 = 不用）；非空时优先于 api_key_env，只放本地文件
+api_key_env = "IOR_LLM_API_KEY"  # 无鉴权内网则不设该环境变量
+timeout_ms = 30000        # 润色超时，100..=600000
+max_tokens = 512          # 润色上限，16..=8192
+disable_thinking = true   # 思考模型：加 chat_template_kwargs.enable_thinking=false
+system_prompt = ""        # 留空用内置润色提示词（纯润色：不作答、不臆造、只输出文本）
 ```
 
 本地模型是可选的：未安装时 `engine = "auto"` 仍只走远端，现有用户行为
-不变。安装 `sherpa-onnx-offline`（版本钉死）与模型、配置矩阵、降级 journal
-和真机验证清单见 `docs/SENSEVOICE-LOCAL.md`。远端部署、安全模型、密钥经
-环境变量 `IOR_ASR_API_KEY` / `IOR_LLM_API_KEY` 而非配置文件，见
-`docs/NODE02-DEPLOY.md`、`docs/NODE04-DEPLOY.md`；验证清单见 `docs/VOICE-VERIFY.md`。
+不变。安装 `sherpa-onnx-offline`（版本钉死）与模型用
+`scripts/download_models.sh --sensevoice`，配置键见上方 `[voice.asr]`。远端
+部署与安全模型见 `docs/NODE04-DEPLOY.md`；鉴权见下文「鉴权与安全」；配置在
+引擎创建时冻结，改动需重启 fcitx5。回归入口：
+`scripts/voice-doctor.sh --full`（六层体检 + 宿主直驱 C ABI）与
+`scripts/voice_gui_driver.py`（真机按键 E2E；`--with-terminator` 另起私有
+terminator-rust 实例验 XIM 链），清单见 `docs/VOICE-E2E-V3.md`。远端 ASR 选型
+评估（Qwen3-ASR-1.7B 对比 Fun-ASR-Nano / GLM-ASR-Nano：CER、延迟、显存、
+`prompt` / `hotwords` 行为）见 `docs/ASR-MODEL-EVAL.md`，基准脚本
+`scripts/asr_cer_bench.py`。
 
-`voice.live` 是**客户端合成的预览**，不是原生流式 ASR：当前转写端点只接受
-完整 WAV。录音期间 ior 每 `live_interval_ms` 用链上第一个远端引擎重转写
-最近 30 s 音频，同一时刻最多一个 partial 请求，返回文本整体替换面板预览
-（可能回改，不保证单调增长）；本地 SenseVoice 每次调用都要重载模型，不参
-与 partials。二按/松开/max 到点仍对完整录音走既有引擎链、润色与一次性
-上屏，预览文本本身不会上屏。
+语音热键是开关式（toggle）：第一次按 `` ctrl+` `` 开始录音（错误态下同一键清错
+并重新开始），录音期间 ior 每 `live_interval_ms` 用链上第一个远端引擎重转写
+最近 30 s 音频做实时预览（客户端合成预览，非原生流式 ASR；同一时刻最多一个
+live 请求）；若已用 `ctrl+1` 开启润色，每个 live 轮额外发**一次**
+chat-completions（一条 system prompt + 当前转写，无历史、无光标上下文，失败只
+记 journal、保留上一条润色），面板 preedit 显示润色结果（未润色则显示转写），
+aux 行显示「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 · Esc 取消」。再按一次
+`` ctrl+` `` 结束录音：对**完整**录音重新转写（live 只看尾部 30 s，长录音不丢
+开头）→（已开启润色则）一轮润色 → 上屏；润色失败则上屏原文转写。松开热键
+不再结束录音（50 ms 宽限只用来吞 X11 自动重复的 release+press 对）。不按
+`ctrl+1` 就全程不调用 LLM，原文直接上屏；润色是持续模式，开启后直到再按一次
+或会话结束。Esc、失焦取消整个会话，不上屏；`max_duration_ms` 到点自动结束并
+上屏（安全阀）。本地 SenseVoice 每次调用都要重载模型，不参与 live 轮；
+`voice.live = false` 时无预览，`ctrl+1` 只为最终轮预置润色。任何路径都不
+落盘。
+
+**鉴权与安全**：`[asr]` / `[llm]` 的鉴权优先级为 `api_key`（去空白后非空）
+优先于 `api_key_env` 指向的环境变量，两者都没有则不带 `Authorization` 头。
+`api_key` 只应写在用户本地的 `$XDG_CONFIG_HOME/fcitx5/ior/config.toml`
+（建议 `chmod 600`），绝不提交入库；运行时 Debug 输出与 `voice-doctor.sh`
+只报已设/未设、从不回显。能用环境变量就优先用环境变量。端点仅支持
+`http://`（无 TLS，`net` 零依赖），直连 `https://api.openai.com` 本批不支持。
 
 `[switches]` / `[punct]` 已被解析保留，但尚未驱动会话（P4 收尾项）。
 
@@ -165,17 +202,19 @@ endpoint = "http://node02:8001/v1/chat/completions"
 
 | 阶段 | 内容 |
 |------|------|
-| **M0 ✅ 完成** | 骨架 + 薄壳 + 词级转换打通，GTK/Qt/XIM 三前端实测通过（2026-10-31，见 `docs/M0-FRONTEND-TEST.md`） |
-| **M1 ✅ 完成** | `.ior` v2 + engine-core 加载/多词典叠加；luna + essay preset 经 OpenCC t2s 后 427,661 简体词条 / 9.4 MB，真机验证（`docs/M2-VERIFY.md`） |
+| **M0 ✅ 完成** | 骨架 + 薄壳 + 词级转换打通，GTK/Qt/XIM 三前端实测通过（2026-10-31） |
+| **M1 ✅ 完成** | `.ior` v2 + engine-core 加载/多词典叠加；luna + essay preset 经 OpenCC t2s 后 427,661 简体词条 / 9.4 MB，真机验证通过 |
 | **M2a ✅ 完成** | 查询侧模糊音/简拼 + 自然碼/小鶴/微軟三套内置双拼，`config.toml` 可选 |
 | M2b 🟡 词表模型可用 | `.gram` trigram + beam + bench/互锁 ✅；安装脚本训练/安装 `core.gram`，addon 启动加载，整句真机通过；真实语料模型与准确率基线待做 |
 | M3 🟡 部分 | 用户词典持久化（append-log+snapshot、时间衰减、TSV 备份）✅ 真机实测；选词即学习即落盘（键盘/点选四路）；候选窗 🗑 删除自造词 ✅；整句自动造词待实现 |
 | M3.5 🟡 部分 | `ior-config` TOML/schema/patch + 启动映射 ✅；switches/punct 生效、热重载、配置 UI 待做 |
 | M4 🟡 部分 | 分页/标点/Shift 中英/FFI v2 ✅ 真机实测；以词定字/符号面板/per-IC/状态区/联想待做 |
 | M4+/M5 | 编译期简体（OpenCC t2s）✅、评测体系（CI 门禁）✅；运行时简繁切换、反查与码表方案为 backlog |
-| 二期 V1 ✅ 远端先行 | 按键说话→采集→node02 Qwen3-ASR 转写（+可选润色）：voice crate、FFI v2 语音符号（现 12 个）、C++ 热键/轮询/上屏；部署脚本与文档见 `docs/NODE02-DEPLOY.md` |
-| 二期 V1.5 ✅ 本地可选 | SenseVoice-Small 经 shell out `sherpa-onnx-offline` 接入；`auto` 本地优先、远端兜底，模型可选用 `scripts/download_models.sh --sensevoice` 下载（`docs/SENSEVOICE-LOCAL.md`） |
-| 二期 V1.6 ✅ 实时预览（默认开） | 录音期间用远端 trailing-window 重转写合成实时字幕（本地引擎不参与 partials，`voice.live = false` 关闭）；二按/松开仍走全量引擎链并一次性上屏 |
+| 二期 V1 ✅ 远端先行 | 按键说话→采集→远端 Qwen3-ASR 转写：voice crate、FFI 语音符号、C++ 热键/轮询/上屏；现网部署见 `docs/NODE04-DEPLOY.md` |
+| 二期 V1.5 ✅ 本地可选 | SenseVoice-Small 经 shell out `sherpa-onnx-offline` 接入；`auto` 本地优先、远端兜底，模型可选用 `scripts/download_models.sh --sensevoice` 下载 |
+| 二期 V1.6 ✅ 实时预览（默认开） | 录音期间用远端 trailing-window 重转写合成实时字幕（本地引擎不参与 partials，`voice.live = false` 关闭）；结束录音仍走全量引擎链并一次性上屏 |
+| 二期 V1.7 ✅ 按住=LLM 会话（交互已被 V1.8 取代） | C ABI v2→v3：一次按住 = 一个 chat 会话（`voice_start`/`voice_finish`/`voice_transcript_text` 替换 toggle/stop/hotkey_mode）；live 转写+回答预览、松开最终 ASR+LLM 上屏、Esc/失焦取消、零持久化；新增 `net` crate，`llm` 重写为 chat 客户端；真机 E2E 20 项 + 宿主直驱 30 项通过（`docs/VOICE-E2E-V3.md`） |
+| 二期 V1.8 🟡 toggle + ctrl+1 润色开关 + 顶层 `[asr]` | `` ctrl+` `` 第一次按开始、再按结束并上屏（松开不再结束录音，50 ms 宽限只吞自动重复）；录音中 `ctrl+1` 开关润色（`voice.polish_hotkey`，`none` 关闭；未开启不调用 LLM，光标上下文不再进 prompt）；最终轮全量重转写；`[llm.asr]` → 顶层 `[asr]`（旧键弃用告警、顶层优先），`llm.live` / `llm.surrounding_chars` 移除；`[asr]` / `[llm]` 新增 `protocol` / `api_key`（优先于 `api_key_env`）；C ABI 仍 v3 纯追加 5 个润色符号（34 → 39）；单测与 cmake 构建见 `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`，**真机 E2E 待跑** |
 | 二期 V2~V4 | 语音：V2 本地 VAD+流式 ASR → V3 批量精解码 → V4 常驻 GPU 引擎槽位与模型管理 |
 
 ## 数据版权注意

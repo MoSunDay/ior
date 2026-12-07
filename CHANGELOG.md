@@ -1,8 +1,146 @@
 # Changelog
 
-本项目所有显著变更记录于此。格式参考 Keep a Changelog，版本遵循 SemVer。
+本项目所有显著变更记录于此，已发布版本归档在 `docs/changelog/`（当前 [`0.1.0-m0`](docs/changelog/0.1.0-m0.md)）。格式参考 Keep a Changelog，版本遵循 SemVer。
 
 ## [Unreleased]
+
+### feat(voice)!：语音热键改为开关式 + ctrl+1 润色开关；ASR 升为顶层 [asr]、api_key 直写鉴权
+
+- **交互重构**：语音热键从「按住说话」改为**开关式（toggle）**——状态机仍是
+  0 idle / 1 recording / 2 finalizing / 3 error，只有触发方式变化：
+  `ctrl+grave`（可配）在 0/3 态按下开始录音（3 态同时清错），1 态再按一次
+  **结束**并跑最终轮（全量最终 ASR → 已开启润色则一轮润色 → 上屏），2 态
+  按下取消；**松开不再结束录音**，50ms release 宽限只剩一个用途：吞掉 X11
+  自动重复的 release+press 对，到期只清「热键物理按下」标志。录音中
+  `ctrl+1`（`voice.polish_hotkey`，`"none"` 关闭）开关润色：开启后每个 live
+  轮在实时转写之外**额外发一次**润色请求（一条 system prompt + 当前转写，
+  无历史、无上下文），再按一次关闭并清润色预览；润色是持续模式，直到再按
+  一次或会话结束。**不按 ctrl+1 就绝不调用 LLM**，原文直接上屏；`ctrl+1`
+  在 1 态之外原样透传给应用（不抢应用快捷键）；`llm.enabled = false` 时
+  ctrl+1 无效、面板无润色提示。Esc / 失焦取消不上屏；`max_duration_ms` 到点
+  仍自动结束并上屏（安全阀）。最终轮对**完整**录音重转写（live 只看尾部
+  30s，长录音不丢开头），2 态面板显示「整理中…」。`voice.live = false` 时
+  无预览，ctrl+1 只为最终轮预置润色。journal 锚点（stderr，前缀
+  `ior: voice: `）：`hotkey press (state 0 -> 1)` / `(1 -> 2)` / `(2 -> 0)` /
+  `(3 -> 1)`、`polish (state 1 -> armed=1|0)`、`poll (state 2 -> 0)` /
+  `(1 -> 0)`；旧锚点 `hotkey release (state 1 -> 2)` 不再存在。
+- **破坏性配置迁移**：
+  - `[llm.asr]` **弃用** → 顶层 `[asr]`（`protocol` / `endpoint` / `model` /
+    `api_key` / `api_key_env` / `language` / `timeout_ms`）。旧表仍解析并
+    合并进 `[asr]`，告警 `llm.asr is deprecated; use [asr] (top-level [asr]
+    wins)`，顶层键优先；旧表值非法会丢弃整个 `[llm]`（按节恢复以首段路径
+    为键），顶层 `[asr]` 坏了只丢 `[asr]`。
+  - `llm.live`、`llm.surrounding_chars` **移除**（残留只告警）：自动 live
+    润色由 ctrl+1 取代；光标上下文**完全不再进 prompt**（`voice_start`
+    ABI 仍收 surrounding/cursor 但忽略，C++ 壳传 nullptr/0）。
+  - `voice.context_chars` 只喂 ASR decoder prompt，不再给 LLM。
+  - `[asr]` / `[llm]` 新增 `protocol`（目前仅 `openai`，非法值报
+    `expected one of "openai"`）与 `api_key`（去空白后非空即用，优先于
+    `api_key_env`；只放用户本地 config.toml，建议 chmod 600，不入库、不
+    回显——Debug 输出脱敏，`voice-doctor.sh` 只报已设/未设）。鉴权优先级
+    `api_key` > `api_key_env` > 无 Authorization 头。端点仅 `http://`
+    （无 TLS，`net` 零依赖），直连 `https://api.openai.com` 本批不支持。
+    配置在引擎创建时冻结，改完需重启 fcitx5。
+  - `[voice]` 新增 `polish_hotkey`（默认 `"ctrl+1"`）；`[llm]` 的 endpoint /
+    model / `timeout_ms`（15000）/ `max_tokens`（1024）默认值不变；
+    `system_prompt` 留空用内置**润色**提示词（去口语词/重复、理顺标点、
+    不作答、不臆造、只输出文本）。
+- **C ABI v3（纯追加，符号 34 → 39，语音族 12 → 17）**：
+  `ior_engine_voice_polish_hotkey_keysym` / `_mods` / `_name`（润色不可用时
+  keysym/mods 返回 0：llm 关、voice 关或 `polish_hotkey = "none"`）、
+  `ior_engine_voice_polish(engine)`（切换，返回新的 armed 标志 0/1；1 态之外
+  为空操作、返回当前标志）、`ior_engine_voice_polish_armed(engine)`。
+  `ior_engine_voice_start(engine, surrounding, cursor)` 签名不变但忽略后两个
+  参数。
+- **C++ 薄壳**：语音按键处理拆到新源文件 `voice_keys.cpp`（`handleVoiceHotkey`
+  / `handleVoicePolishKey` / release 宽限到期），`ioraddon.cpp` 保留 poll/UI/
+  定时器，`CMakeLists.txt` 列入新文件；`voiceHotkeyDown_` 跨 `reset()` 保留
+  （吞掉被中止按住的自动重复）；`voicePolishKeyDown_` + release 后 50ms 窗口
+  吞掉 ctrl+1 自动重复（按住不会切两次）。面板：录音态 preedit = 润色结果
+  （已开启且有）否则原文转写，aux =「再按 `` ctrl+` `` 上屏 · ctrl+1 润色 ·
+  Esc 取消」（润色可用时）/「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 ·
+  Esc 取消」（已开启）/「再按 `` ctrl+` `` 上屏 · Esc 取消」（无润色热键）；
+  整理态 preedit/aux「整理中…」（流式润色到达后替换 preedit）。
+- 测试：`ior-config`（ApiProtocol 往返、api_key 空/优先级、protocol 非法、
+  顶层 `[asr]`、`[llm.asr]` 弃用告警、移除键告警、to_table 键数 voice 10 /
+  asr 7 / llm 10、known-sections 串）、`net` bearer 优先级、`llm` prompt、
+  addon settings/session/worker/live/`ffi_voice_polish`；验证记录（fmt/clippy/
+  test、行数门禁、cmake 构建、voice-doctor、真机 E2E）见批次记录
+  `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`，
+  **真机 E2E 待跑**。
+
+### docs(voice)：ASR 选型评估——保留 Qwen3-ASR-1.7B，Fun-ASR-Nano 备选；新增 CER 基准脚本
+
+- `docs/ASR-MODEL-EVAL.md`：node04（RTX 2080 Ti，vLLM 0.24.0+cu129）上用
+  AISHELL-1 test 200 条对比 Qwen3-ASR-1.7B / Fun-ASR-Nano-2512 /
+  GLM-ASR-Nano-2512：CER 1.29% / 2.75%（去数字 1.16% / 1.42%）/ 5.67%，
+  avg 延迟 0.117 / 0.315 / 0.223 s；Qwen 以 `GPU_UTIL=0.5` +
+  `--max-model-len 8192` 可从 18.8 GB 降到 11.0 GB 且转写逐条相同。Fun-ASR
+  只认 `hotwords`（Turing 必须 fp32，fp16 请求不终止），GLM 两者皆忽略。
+- `scripts/asr_cer_bench.py`：对 OpenAI 兼容转写端点跑 manifest 并输出
+  raw / 去数字 CER（仅标准库，zhconv 可选）。
+- 客户端已知问题（未改）：Qwen3-ASR 的 `prompt` 是「已解码文本」语义——
+  prompt 多出的文本会被原样输出；按住 >30 s 时最终 prompt 只是尾部 30 s
+  假设，最终转写退化（67 s 拼接 CER 2.38% → 8.33%）。
+- 现网配置未改动。
+
+### feat(voice)!: 按住热键 = 一个 LLM 会话；C ABI v2→v3；新增 net crate
+
+- **交互重构**：语音输入只保留「按住说话」——按住 `ctrl+grave`（可配）即一个
+  LLM 会话：按下开始采集，录音期间实时预览**累计转写 + 当前最佳回答**
+  （live 轮：trailing 30s 远端重转写 → 累计转写 → 一轮 chat-completions，
+  同一时刻最多一个 live 请求，超时 `min(timeout_ms, max(live_interval_ms*3,
+  2000))`，失败只记 journal 并保留上一条回答）；松开跑最终 ASR + 最终 LLM
+  轮并把最佳文本一次性上屏（最终 LLM 失败降级为原文转写）；Esc、失焦、
+  `reset()` 或 finalizing 期间再按热键都取消整个会话。**零持久化**：无转写
+  历史、不写用户词典、不落文件（`context::remember` 与跨会话历史一并删除）。
+- **C ABI v3（破坏性，仅语音族）**：新增 `ior_engine_voice_start(engine,
+  surrounding, cursor)`、`ior_engine_voice_finish`、
+  `ior_engine_voice_transcript_text`；删除 `voice_toggle` / `voice_stop` /
+  `voice_hotkey_mode`；`ior_engine_abi_version()` → 3（符号总数仍 34）。
+  `partial_text` 改为当前最佳回答（面板 preedit），`transcript_text` 为原始
+  转写（面板 aux），均仅显示、不上屏。状态码 0 idle / 1 recording /
+  2 finalizing / 3 error。
+- **配置**：`[voice]` 删除 `hotkey_mode` / `release_action`（残留改为
+  unknown-key 告警），`context_chars` 默认 200（会话内累计转写尾部作远端
+  ASR prompt）；`[llm]` 默认开启并新增 `timeout_ms`（100..=600000）、
+  `max_tokens`（16..=8192）、`live`、`surrounding_chars`（0..=2000）、
+  `system_prompt`、`disable_thinking`（思考模型：请求体加
+  `chat_template_kwargs.enable_thinking=false`）；密钥只经 `api_key_env`
+  指向的环境变量，不写配置文件。
+- **C++ 薄壳**：按下（精确修饰位）→ `voice_start`（带 `surroundingText()`
+  与字符光标进 system prompt），热键键物理按下期间的所有 press 在修饰位
+  匹配之前吞掉（X11 自动重复只送 press；Ctrl 先松开后重复变成裸 "`"）、
+  release 经 50ms 宽限确认后 `voice_finish`，`reset()` 取消会话但保留
+  「热键仍按着」标志（否则新焦点窗口里的自动重复会开新会话误上屏）；面板 recording 时 preedit=回答（无则转写）、
+  aux=转写 +「松开上屏 · Esc 取消」，finalizing 显示「生成回答中…」，error
+  显示原因（8s 自消）。
+- **新增 `net` crate**：零依赖 http/multipart/json（自 `voice` 迁出）+
+  `auth::bearer_headers`；`voice` 与新的 `llm` 共用，workspace 成员 9 个。
+- **`llm` 重写**：`ChatMessage`/`ChatSession`（`[system, user(完整转写)]`
+  单轮）、内置输入助手 system prompt + 光标上下文窗口（`split_surrounding`）、
+  chat-completions 请求/响应解析与 `ChatClient`（超时/max_tokens/live 预算）。
+- **工具与文档**：`voice_cabi_driver.py` 改驱 v3 符号（start/finish/poll/
+  take_text/transcript，新增取消与一次性 take 检查；`--wav` 目录 = 语料
+  模式 + `.keywords` 命中率）+ `voice_cabi_stubs.py`（线程 HTTP 桩）+
+  `voice_cabi_media.py`（夹具 / 重采样 / 直连 ASR）；新增
+  真机按键 E2E `voice_gui_driver.py` / `voice_gui_checks.py` /
+  `voice_gui_client.py`（xdotool + zenity + journal 锚点，C01–C18 +
+  D01/D02；`--with-terminator` 另起私有 terminator-rust 实例走 XIM 验
+  T0–T2，`voice_gui_term.py`），清单见 `docs/VOICE-E2E-V3.md`；`voice-doctor.sh`
+  校验 ABI v3 符号（`voice_start`）、`[llm]` 端点/密钥环境变量、旧键残留
+  告警；README、`cpp/README.md`、`docs/NODE04-DEPLOY.md`、`repo-memory.md`
+  同步；批次记录见 `features/changelog/2026-12-06/voice-llm-session-refactor.md`。
+- **兼容性**：v2 壳与 v3 引擎不兼容，需同批升级；`voice.live = false` 退化
+  为纯录音 + 最终轮；`llm.enabled = false` 时上屏原文转写。上屏仍绕过拼音
+  会话（ASR/LLM 文本是最终文本，不学习）。
+- 测试：会话级状态行走、一次性 `take_text`、live busy 门与「回答先于最终」、
+  最终 LLM 失败回退、取消跳过上传、12 个 voice 符号 null 安全、配置新键
+  范围与旧键告警；workspace fmt/clippy/test、行数门禁、cmake 壳构建全绿；
+  E2E（node04 ASR + node02 Ollama 真机）：宿主直驱 30 项、桌面按键 20 项
+  全部通过，node04 ASR 停启实测错误态不上屏、恢复后正常，`voice-doctor.sh
+  --full` 0 failing（E2E 暴露并修复上述两条热键 bug）。
+
 
 ### feat(voice)：ctrl+grave 改为按住说话；release_action / context_chars；node04 + 1.7B 部署
 
@@ -706,33 +844,7 @@
   `jntm/vsgo/nihk` 首选 今天/中国/你好；不完整 `nih` → 你会、`n` → 你；
   整句 `jintiantianqibucuo` → 今天天气不错。记录见 `docs/M2-VERIFY.md`。
   M1 批次的翻页/标点/Shift/userdb 四路落盘见 `docs/M1-VERIFY.md`。
-## [0.1.0-m0] - 2026-10-31
 
-M0 里程碑：引擎骨架 + fcitx5 薄壳 + 词级转换全链路打通，GTK/Qt/XIM 三前端
-实测通过（Ubuntu noble / X11 / fcitx5 5.1.7）。
-
-### 新增
-- `engine-core`：403 音节表、后缀 DP 全切分、模糊音（8 组）、内置 93 词条
-  词库、词级解码（整词→用户词→组合）、用户词典自学习、会话状态机
-  （字母/空格/数字选词/退格/ESC/非法拼音 ASCII 透传）。
-- `fcitx5-ior`：C ABI 桥（9 个 `ior_engine_*` 符号，X11 keysym 映射、
-  空指针安全、`ior_engine_abi_version`）+ fcitx5 5.1.7 C++ 薄壳
-  （`filterAndAccept` 拦截回传、可点选 `CandidateWord`）+ CMake 安装布局。
-- `dict-tools`：TSV ↔ `.ior` 二进制（build/inspect/export/merge）。
-- `voice` / `llm`：二期规划面（管线清单、延迟预算与降级策略、prompt 模板）。
-- `data/`：样例词库、格式与数据版权说明（搜狗 scel/ssf 不可分发）。
-- `docs/M0-FRONTEND-TEST.md`：三前端验收记录与证据截图。
-
-### 修复（实测过程中发现）
-- 薄壳 `keyEvent` 仅 `filter()` 不足以阻止按键回传应用，导致「原文+上屏」
-  双重投递；改用 `filterAndAccept()`。
-- addon 命名/布局：模块需为 `libior.so`（`Library=libior`），元数据装
-  `<datadir>/fcitx5/addon`，而非与 .so 同目录。
-- 非法拼音空格上屏时剔除用户敲入的 `'` 分隔符。
-
-### 验证
-- `cargo test --workspace`：78/78 通过；clippy `-D warnings`、fmt 全绿。
-- 三前端端到端：GTK `你好`、Qt `你好`、XIM `你好/先/vk`（选词与透传）。
 ### change(engine)：中英切换等同回车——带出未上屏内容，`shift_action` 配置退役
 
 - **行为变化（用户决策）**：中文模式输入半截拼音（含暂存选字）后切到

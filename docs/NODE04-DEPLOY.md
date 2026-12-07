@@ -2,13 +2,14 @@
 
 node04 没有 systemd，语音服务用独立账号 + venv + `start-stop-daemon` 常驻，
 监听 **18000**（8000 已被 docker 占用）。本文记录 `scripts/deploy-asr-node04.sh`
-的默认组合、客户端配置和排障入口；node02 的 systemd 部署见
-`docs/NODE02-DEPLOY.md`。
+的默认组合、客户端配置和排障入口。润色（`[llm]`）默认指向 node02 的
+Ollama（`http://node02:8081`，模型 id 为 gguf 全路径），本文只给出客户端侧
+配置；真机回归见 `docs/VOICE-E2E-V3.md`。
 
 ## 为什么固定 cu129 / vLLM 0.24
 
 - **vLLM ≥ 0.24** 才在 `/v1/audio/transcriptions` 消费 `prompt` 字段，
-  ior 的 `voice.context_chars` 依赖它做跨句上下文。
+  ior 的 `voice.context_chars` 依赖它做 ASR decoder prompt（只进 ASR，不进 LLM）。
 - PyPI 的 `vllm==0.24.0` 是 **cu13** 构建，需要 580+ 驱动；node04 为
   565.77，只能用官方 **cu129** wheel（`wheels.vllm.ai/0.24.0/cu129/`）。
 - 默认同时安装 CUDA 12.9 的 torch 2.11.0 / torchaudio / torchvision，
@@ -66,32 +67,60 @@ huggingface.co。`--model-source auto` 优先 ModelScope（有 `aria2c` 时）�
 
 ## 客户端（ior）配置
 
-node04 固定走远端引擎，推荐 hold 交互并开启上下文：
+node04 固定走远端引擎。语音热键是开关式：第一次按 `ctrl+grave` 开始录音并
+实时预览转写，再按一次结束 → 全量最终 ASR →（录音中用 `ctrl+1` 开启润色
+时）一轮润色 → 上屏；未开启润色不调用 LLM，原文直接上屏；Esc / 失焦取消，
+不上屏、不落盘。
 
 ```toml
 [voice]
 enabled = true
-hotkey = "ctrl+grave"
-hotkey_mode = "hold"            # 按住说话，松开转写
-release_action = "transcribe"   # hold 松手：transcribe | cancel
-context_chars = 200             # 最近上屏文本尾部作为 ASR prompt（0=关）
-live = true
+hotkey = "ctrl+grave"     # 第一次按开始，第二次按结束并上屏
+polish_hotkey = "ctrl+1"  # 录音中切换润色；"none" 关闭
+context_chars = 200       # 仅作 ASR decoder prompt（0=关），不给 LLM
+live = true               # 实时预览转写（润色开启时含润色结果）
 
 [voice.asr]
 engine = "remote"
 fallback = true
 
-[llm.asr]
+[asr]                     # 远端转写（原 [llm.asr] 已弃用，顶层 [asr] 优先）
+protocol = "openai"       # 目前仅支持 openai
 endpoint = "http://node04:18000/v1/audio/transcriptions"
 model = "Qwen/Qwen3-ASR-1.7B"    # 也可 "auto" 启动探测 /v1/models
 language = "zh"
 timeout_ms = 15000
-api_key_env = "IOR_ASR_API_KEY"  # 无鉴权内网可留空；密钥只放环境变量
+api_key = ""              # 可直接写密钥（空 = 不用），非空优先于 api_key_env；只放本地文件
+api_key_env = "IOR_ASR_API_KEY"  # 或经环境变量；无鉴权内网则不设该变量
+
+[llm]                     # 润色；失败时上屏原文转写
+enabled = true
+protocol = "openai"       # 目前仅支持 openai
+endpoint = "http://node02:8081/v1/chat/completions"   # Ollama OpenAI 兼容
+model = "/data/llm/models/Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf"  # Ollama 用全路径 id
+api_key = ""              # 同 [asr]：非空优先于 api_key_env
+api_key_env = "IOR_LLM_API_KEY"  # 无鉴权内网则不设该环境变量
+timeout_ms = 30000
+max_tokens = 512
+disable_thinking = true   # 思考模型（Qwen3-8B 等）：请求体加
+                          # chat_template_kwargs.enable_thinking=false
+system_prompt = ""        # 留空用内置润色提示词（纯润色，不作答）
 ```
 
-`context_chars` 只影响远端请求；本地 SenseVoice 忽略 `prompt`。空 prompt
-不会写进 multipart。`release_action = "cancel"` 时松手丢弃本次录音，
-不进入转写。
+`[voice]` / `[asr]` / `[llm]` 在引擎创建时冻结：改完配置必须
+`systemctl --user restart fcitx5`（或重登），没有 reload。`disable_thinking`
+（默认 false）只对会输出思维链的模型有意义：不开时润色可能为空或夹带推理
+文本；解析只取 `choices[0].message.content`，不读 `reasoning_content`。
+`context_chars` 只影响远端 ASR 请求的 `prompt`；本地 SenseVoice 忽略
+`prompt`。空 prompt 不会写进 multipart。`[llm] enabled = false` 时跳过润色
+轮、`ctrl+1` 无效且面板无润色提示，直接上屏原文转写；润色超时受
+`[llm] timeout_ms` 约束，失败只记 journal（live 轮保留上一条预览，最终轮
+上屏原文）。
+
+鉴权优先级：`api_key`（去空白后非空）> `api_key_env` 环境变量 > 不带
+`Authorization` 头；端点仅支持 `http://`。`api_key` 只写在本地
+`~/.config/fcitx5/ior/config.toml`（建议 `chmod 600`，绝不提交，运行时与
+`voice-doctor.sh` 都不回显），能用环境变量就优先环境变量。
 
 ## 冒烟验证
 
@@ -120,8 +149,12 @@ curl -fsS http://127.0.0.1:18000/v1/audio/transcriptions \
 scripts/voice-doctor.sh --full
 ```
 
-六层体检（config / capture / ASR 网络 / 安装 / 运行时 / 宿主直驱）应全绿；
-`--full` 会用 `voice_cabi_driver.py` 直驱 C ABI，包含真实端点转写。
+六层体检（config / capture / ASR+LLM 网络 / 安装 / 运行时 / 宿主直驱）应
+全绿；`--full` 会用 `voice_cabi_driver.py` 直驱 C ABI（v3），包含一次
+真实的开始→结束转写往返与错误通道检查。
+
+真机按键回归（面板、上屏、Esc / 失焦取消、自动重复、故障注入）用桌面驱动
+`scripts/voice_gui_driver.py`，清单与锚点见 `docs/VOICE-E2E-V3.md`。
 
 ## 运维
 
@@ -142,14 +175,21 @@ sudo /home/vllm/ior-asr-ctl logs     # tail -f
 - **模型下载失败**：指定 `--model-source hf` 走 `hf-mirror`，或预先把
   模型目录放到 `/home/vllm/models/` 后用 `--skip-model`。
 - **显存不足**：降低 `--gpu-util`，或通过 `--asr-args` 限制模型长度；
-  调整后 `ior-asr-ctl restart`。
+  调整后 `ior-asr-ctl restart`。实测 `GPU_UTIL=0.5` 且
+  `ASR_ARGS='--max-model-len 8192'` 时 18.8 GB → 11 GB、转写不变
+  （`docs/ASR-MODEL-EVAL.md`）；2026-12-07 现网 `ior-asr.env` 已写入该
+  组合，服务重启后生效。
 - **prompt 不生效**：`curl http://node04:18000/version` 确认 vLLM ≥ 0.24；
-  旧版会静默忽略该字段。
+  旧版会静默忽略该字段。注意 Qwen3-ASR 把 `prompt` 当「已解码文本」：
+  prompt 里多出当前音频的文本会被原样输出，长录音的最终转写会因尾部窗口
+  假设而退化（`docs/ASR-MODEL-EVAL.md`「上下文字段」）。
 
 ## 安全边界
 
 - 服务默认无鉴权，只应暴露在可信内网；不要直接映射公网。
-- 如必须跨网访问，在反向代理层加鉴权，并让客户端通过
-  `IOR_ASR_API_KEY` 环境变量提供密钥；配置文件中只写变量名。
+- 如必须跨网访问，在反向代理层加鉴权（ior 客户端只支持 `http://`，TLS
+  终止在代理层），客户端密钥优先经 `IOR_ASR_API_KEY` / `IOR_LLM_API_KEY`
+  环境变量提供；也可写在本地 `~/.config/fcitx5/ior/config.toml` 的
+  `api_key`（优先于环境变量），该文件建议 `chmod 600`、绝不提交，ior 不回显。
 - 服务账号 `vllm` 为 `nologin`，模型与日志均在其 home 下，避免使用 root
   运行推理进程。

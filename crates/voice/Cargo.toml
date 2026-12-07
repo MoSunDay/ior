@@ -6,3 +6,4 @@ license.workspace = true
 description = "ior voice pipeline: capture, local SenseVoice, remote Qwen ASR"
 
 [dependencies]
+net = { path = "../net" }

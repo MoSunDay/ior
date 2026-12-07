@@ -7,6 +7,7 @@ members = [
     "crates/ior-config",
     "crates/fcitx5-addon",
     "crates/voice",
+    "crates/net",
     "crates/llm",
     "crates/bench",
 ]

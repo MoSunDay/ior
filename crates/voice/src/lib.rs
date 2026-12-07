@@ -3,30 +3,28 @@
 //!
 //! Still zero third-party dependencies: capture shells out to the
 //! system recorder (pw-record / parec / arecord), local ASR shells out
-//! to `sherpa-onnx-offline`, HTTP is a hand-rolled client over
-//! `std::net`, and the remote engine talks to the OpenAI-compatible
-//! `/v1/audio/transcriptions` endpoint on node02.
+//! to `sherpa-onnx-offline`, and HTTP/JSON/bearer auth live in the
+//! shared `net` crate. The remote engine talks to the
+//! OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 //!
 //! - [`hotkey`]: `"ctrl+grave"` to keysym + fcitx5-aligned modifier bits.
 //! - [`capture`]: recorder process, raw-PCM read loop, WAV wrap/unwrap.
 //! - [`sensevoice`]: optional local SenseVoice-Small CLI process.
 //! - [`engine`]: frozen engine chain, fallback execution and GPU probe.
-//! - [`http`]: http://-only POST client (multipart and JSON bodies).
-//! - [`json`]: string escape/extract for the optional polish call.
 //! - [`asr`]: remote transcription request assembly and response handling.
-//! - [`context`]: recent-transcript tail sent as the remote ASR prompt.
+//! - [`context`]: in-session transcript tail sent as the remote ASR prompt.
 //!
 //! Remaining roadmap (V2-V4): silero VAD gating, streaming bilingual
 //! ASR (sherpa-onnx zipformer), batch re-decode (whisper-rs), and a
-//! resident GPU engine slot ahead of the local CPU engine.
+//! resident GPU engine slot ahead of the local CPU engine. Interaction
+//! is hold-to-talk only: one hold is one LLM session (see the addon's
+//! `voice` module); there is no toggle mode.
 
 pub mod asr;
 pub mod capture;
 pub mod context;
 pub mod engine;
 pub mod hotkey;
-pub mod http;
-pub mod json;
 pub mod sensevoice;
 mod temp_wav;
 
@@ -49,10 +47,6 @@ pub const STAGES: &[&str] = &[
     "asr-remote(qwen3-asr)",
     "asr-batch(whisper-rs)",
 ];
-
-/// Default voice hotkey; configurable via `voice.hotkey` in
-/// `fcitx5/ior/config.toml` (parsed by [`hotkey::parse_hotkey`]).
-pub const PUSH_TO_TALK_DEFAULT_KEY: &str = "ctrl+grave";
 
 /// Stage list joined with " -> " for docs and log lines.
 pub fn pipeline_summary() -> String {
@@ -124,11 +118,5 @@ mod tests {
         assert_eq!(roles.len(), total, "roles must be unique: {manifest:?}");
         assert!(manifest.iter().all(|spec| !spec.name.is_empty()));
         assert!(manifest.iter().all(|spec| spec.approx_size_mb > 0));
-    }
-
-    #[test]
-    fn push_to_talk_key_is_documented() {
-        assert_eq!(PUSH_TO_TALK_DEFAULT_KEY, "ctrl+grave");
-        assert!(hotkey::parse_hotkey(PUSH_TO_TALK_DEFAULT_KEY).is_some());
     }
 }

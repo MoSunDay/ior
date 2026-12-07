@@ -1,0 +1,8 @@
+[package]
+name = "net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ior zero-dependency HTTP/JSON/bearer-auth helpers shared by the voice and llm crates"
+
+[dependencies]
