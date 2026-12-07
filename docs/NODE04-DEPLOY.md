@@ -179,6 +179,13 @@ sudo /home/vllm/ior-asr-ctl logs     # tail -f
   `ASR_ARGS='--max-model-len 8192'` 时 18.8 GB → 11 GB、转写不变
   （`docs/ASR-MODEL-EVAL.md`）；2026-12-07 现网 `ior-asr.env` 已写入该
   组合，服务重启后生效。
+- **服务自己退出 / `status` 有 pid 但端口不通**：vLLM 0.24 收到无法解码的
+  音频会以 `ValueError: Invalid or unsupported audio file.` →
+  `EngineDeadError` 退出，`start-stop-daemon` 不会自动拉起，pidfile 可能
+  残留旧 pid。先 `ior-asr-ctl logs` 看原因，再 `nvidia-smi` 确认同卡没有
+  其它进程占满显存（node04 是共享 GPU；2026-12-07 曾被 `/root/llama.cpp-latest`
+  的 llama-server 占 15 GB，此时 `start` 预计因 KV cache 不足起不来），释放后
+  再 `ior-asr-ctl start`。
 - **prompt 不生效**：`curl http://node04:18000/version` 确认 vLLM ≥ 0.24；
   旧版会静默忽略该字段。注意 Qwen3-ASR 把 `prompt` 当「已解码文本」：
   prompt 里多出当前音频的文本会被原样输出，长录音的最终转写会因尾部窗口
