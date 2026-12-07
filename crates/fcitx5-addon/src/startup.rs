@@ -97,8 +97,9 @@ fn read_user_config(path: &Path) -> Option<user_config::Config> {
 }
 
 /// Top-level section named at the start of a dotted-path error
-/// (`"llm.asr.model: ..."` -> `llm`); `None` when the message carries no
-/// path (defensive: callers treat that as unrecoverable).
+/// (`"asr.model: ..."` -> `asr`, `"llm.asr.model: ..."` -> `llm` for the
+/// deprecated alias); `None` when the message carries no path (defensive:
+/// callers treat that as unrecoverable).
 fn failing_section(err: &str) -> Option<String> {
     let section = err.split(['.', ':']).next()?.trim();
     (!section.is_empty()).then(|| section.to_string())
@@ -281,13 +282,13 @@ mod tests {
 
     #[test]
     fn a_broken_section_only_resets_that_section() {
-        // [engine] carries a type error; [llm.asr] is fine. The engine
+        // [engine] carries a type error; [asr] is fine. The engine
         // section falls back to defaults while the ASR endpoint survives
         // — a config typo must never silently revert the hotkey/endpoint.
         let path = write_config(
             "section-drop.toml",
             "[engine]\npage_size = \"not a number\"\n\
-             [llm.asr]\nendpoint = \"http://node02:8000/v1/audio/transcriptions\"\n\
+             [asr]\nendpoint = \"http://node02:8000/v1/audio/transcriptions\"\n\
              model = \"pinned/model\"\n",
         );
         let config = read_user_config(&path).expect("salvaged config");
@@ -296,10 +297,30 @@ mod tests {
             user_config::Engine::default().page_size
         );
         assert_eq!(
-            config.llm.asr.endpoint,
+            config.asr.endpoint,
             "http://node02:8000/v1/audio/transcriptions"
         );
-        assert_eq!(config.llm.asr.model, "pinned/model");
+        assert_eq!(config.asr.model, "pinned/model");
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_broken_legacy_alias_only_resets_llm() {
+        // The deprecated [llm.asr] alias is validated under its own path:
+        // a type error there drops [llm] (defaults) while the top-level
+        // [asr] it is folded into survives untouched.
+        let path = write_config(
+            "legacy-drop.toml",
+            "[asr]\nendpoint = \"http://node02:8000/v1/audio/transcriptions\"\n\
+             [llm]\nendpoint = \"http://node02:8001/v1/chat/completions\"\n\
+             [llm.asr]\ntimeout_ms = \"soon\"\n",
+        );
+        let config = read_user_config(&path).expect("salvaged config");
+        assert_eq!(config.llm, user_config::Llm::default());
+        assert_eq!(
+            config.asr.endpoint,
+            "http://node02:8000/v1/audio/transcriptions"
+        );
         let _ = fs::remove_dir_all(path.parent().expect("parent"));
     }
 
@@ -307,7 +328,7 @@ mod tests {
     fn two_broken_sections_both_drop_independently() {
         let path = write_config(
             "double-drop.toml",
-            "[engine]\nmax_candidates = 0\n[voice]\nhotkey_mode = \"tap-dance\"\n",
+            "[engine]\nmax_candidates = 0\n[voice]\nlive = 1\n",
         );
         let config = read_user_config(&path).expect("salvaged config");
         assert_eq!(config.engine, user_config::Engine::default());
@@ -393,7 +414,9 @@ mod tests {
 
     #[test]
     fn failing_sections_parse_from_dotted_paths() {
+        assert_eq!(failing_section("asr.model: x"), Some("asr".into()));
         assert_eq!(failing_section("llm.asr.model: x"), Some("llm".into()));
+        assert_eq!(failing_section("llm.api_key_env: x"), Some("llm".into()));
         assert_eq!(failing_section("engine: x"), Some("engine".into()));
         assert_eq!(failing_section(""), None);
     }

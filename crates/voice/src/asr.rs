@@ -3,10 +3,11 @@
 //! `response_format=text` the response body IS the transcript, so no
 //! JSON parsing is needed on the happy path.
 
-use crate::http::{self, Post, Url};
+use net::http::{self, Post, Url};
+use net::{auth, json};
 
 /// Connection settings for one transcription endpoint; mirrors
-/// `ior_config::LlmAsr` (the voice crate stays dependency-free, so the
+/// `ior_config::Asr` (the voice crate stays dependency-free, so the
 /// addon copies the fields across).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsrSettings {
@@ -14,8 +15,12 @@ pub struct AsrSettings {
     pub endpoint: String,
     /// Model id, e.g. `Qwen/Qwen3-ASR-1.7B`.
     pub model: String,
-    /// Name of the environment variable holding the API key (unset or
-    /// empty variable = no Authorization header, for keyless LAN vLLM).
+    /// API key from the config (used first when non-blank). A `Secret`
+    /// so it never appears in `Debug` output.
+    pub api_key: auth::Secret,
+    /// Name of the environment variable holding the API key; consulted
+    /// only when `api_key` is blank. Unset or empty variable = no
+    /// Authorization header, for keyless LAN vLLM.
     pub api_key_env: String,
     /// Language hint, e.g. `zh`.
     pub language: String,
@@ -51,7 +56,7 @@ pub fn transcribe_with_prompt(
     let response = http::post(&Post {
         url,
         content_type: format!("multipart/form-data; boundary={boundary}"),
-        headers: auth_header(&settings.api_key_env),
+        headers: auth::bearer_headers_for(&settings.api_key, &settings.api_key_env),
         body,
         timeout_ms: settings.timeout_ms,
     })?;
@@ -67,7 +72,7 @@ pub fn transcribe_with_prompt(
     // envelope; fall back to pulling `text` out of it.
     let body = response.body.trim();
     let text = if body.starts_with('{') {
-        crate::json::extract_string_field(body, "text")
+        json::extract_string_field(body, "text")
             .unwrap_or_default()
             .trim()
             .to_string()
@@ -78,21 +83,6 @@ pub fn transcribe_with_prompt(
         return Err("asr returned an empty transcript".to_string());
     }
     Ok(text)
-}
-
-/// `Authorization: Bearer <key>` from the variable named by
-/// `api_key_env`, or nothing when unset/empty (keys never enter the
-/// config file).
-pub fn auth_header(api_key_env: &str) -> Vec<(String, String)> {
-    match std::env::var(api_key_env) {
-        Ok(key) if !key.trim().is_empty() => {
-            vec![(
-                "Authorization".to_string(),
-                format!("Bearer {}", key.trim()),
-            )]
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// Sentinel model id meaning "ask the service": `resolve_auto_model`
@@ -128,7 +118,11 @@ pub fn models_url(endpoint: &str) -> Result<Url, String> {
 pub fn resolve_auto_model(remote: &AsrSettings) -> Result<String, String> {
     let url = models_url(&remote.endpoint)?;
     let timeout = MODEL_PROBE_TIMEOUT_MS.min(remote.timeout_ms.max(1));
-    let response = http::get(&url, &auth_header(&remote.api_key_env), timeout)?;
+    let response = http::get(
+        &url,
+        &auth::bearer_headers_for(&remote.api_key, &remote.api_key_env),
+        timeout,
+    )?;
     if response.status != 200 {
         return Err(format!(
             "asr models http {}: {}",
@@ -136,7 +130,7 @@ pub fn resolve_auto_model(remote: &AsrSettings) -> Result<String, String> {
             response.body.trim()
         ));
     }
-    let ids = crate::json::extract_string_fields(&response.body, "id");
+    let ids = json::extract_string_fields(&response.body, "id");
     pick_audio_model(&ids).ok_or_else(|| "asr models response had no model ids".to_string())
 }
 
@@ -295,6 +289,7 @@ mod tests {
         AsrSettings {
             endpoint: endpoint.to_string(),
             model: "Qwen/Qwen3-ASR-1.7B".to_string(),
+            api_key: auth::Secret::default(),
             api_key_env: "IOR_ASR_TEST_KEY".to_string(),
             language: "zh".to_string(),
             timeout_ms: 500,
@@ -392,6 +387,29 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_sends_the_configured_key_over_the_environment() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut got = vec![0u8; 65536];
+            let n = sock.read(&mut got).expect("read");
+            let text = String::from_utf8_lossy(&got[..n]).to_string();
+            assert!(text.contains("Authorization: Bearer from-config"), "{text}");
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            sock.write_all(response.as_bytes()).expect("write");
+        });
+        let mut remote = settings(&format!("http://127.0.0.1:{port}/v1/audio/transcriptions"));
+        remote.api_key = auth::Secret::new(" from-config ");
+        std::env::set_var("IOR_ASR_TEST_KEY", "from-env");
+        assert_eq!(transcribe(&remote, b"RIFF").unwrap(), "ok");
+        std::env::remove_var("IOR_ASR_TEST_KEY");
+        server.join().expect("server thread");
+    }
+
+    #[test]
     fn transcribe_maps_endpoint_and_http_errors() {
         let err = transcribe(
             &settings("http://127.0.0.1:1/v1/audio/transcriptions"),
@@ -403,17 +421,5 @@ mod tests {
         let err =
             transcribe(&settings("https://node02/v1/audio/transcriptions"), b"RIFF").unwrap_err();
         assert!(err.contains("http:// only"), "{err}");
-    }
-
-    #[test]
-    fn auth_header_follows_the_environment() {
-        std::env::set_var("IOR_ASR_TEST_KEY", " sekret ");
-        assert_eq!(
-            auth_header("IOR_ASR_TEST_KEY"),
-            vec![("Authorization".to_string(), "Bearer sekret".to_string())]
-        );
-        std::env::remove_var("IOR_ASR_TEST_KEY");
-        assert!(auth_header("IOR_ASR_TEST_KEY").is_empty());
-        assert!(auth_header("IOR_ASR_NEVER_SET").is_empty());
     }
 }

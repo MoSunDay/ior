@@ -14,7 +14,7 @@
 // The C-side opaque type is named IorEngineC because the fcitx5 engine
 // class below already uses the name IorEngine.
 //
-// ABI version: 2 (check ior_engine_abi_version() after loading).
+// ABI version: 3 (check ior_engine_abi_version() after loading).
 //
 // Contract:
 //  - ior_engine_new returns nullptr only on allocation failure; all other
@@ -81,31 +81,50 @@ int32_t ior_engine_userdb_save(IorEngineC* engine, const char* path);
 int32_t ior_engine_userdb_load(IorEngineC* engine, const char* path);
 int32_t ior_engine_userdb_decay(IorEngineC* engine, uint32_t elapsed_secs,
                                 uint32_t half_life_secs);
-// Voice input (additive, still ABI v2). State codes: 0 idle, 1
-// recording, 2 transcribing, 3 error (last utterance failed;
-// last_error carries the one-line reason until the next utterance
-// starts or cancel dismisses it). hotkey_keysym returns 0 while voice
-// input is disabled (a keysym of 0 never matches a real key). mods uses the
-// fcitx KeyState bits (Ctrl = 1<<2); mode: 0 toggle, 1 hold (0 while
-// disabled). toggle: idle -> recording; toggle-mode recording -> stop +
-// transcribe; transcribing -> cancel; hold-mode recording press is a
-// no-op. stop: hold-mode release, recording -> transcribing. poll returns
-// 1 exactly once per finished transcript -> take_text. With voice.live,
-// partial_text exposes the latest provisional transcript for display
-// only (never committed; empty when null/idle). Strings follow the
-// shared lifetime rule (until the next ior_* call).
+// Voice input (ABI v3: toggle sessions). State codes: 0 idle,
+// 1 recording, 2 finalizing, 3 error (last session failed;
+// last_error carries the one-line reason until the next session starts
+// or cancel dismisses it). hotkey_keysym returns 0 while voice input is
+// disabled (a keysym of 0 never matches a real key; the shell drops
+// NoSymbol events). mods uses the fcitx KeyState bits (Ctrl = 1<<2).
+// start: first hotkey press, idle or error -> recording (capture + live
+// transcript/answer preview);
+// surrounding/cursor are kept for ABI compatibility and ignored (the
+// prompt carries no cursor context). finish: second hotkey press,
+// recording -> finalizing (final ASR on the full audio, then one polish
+// round only while polish is armed). cancel: Esc/focus loss, aborts
+// without committing. poll returns 1 exactly once per finished session
+// -> take_text. While recording, partial_text is the current best
+// answer (panel preedit; empty while polish is unarmed) and
+// transcript_text the raw transcript (aux line), both display-only.
+// Polish hotkey (voice.polish_hotkey, ctrl+1 by default):
+// polish_hotkey_keysym/mods/name report (0, 0) / "" while unusable
+// (voice disabled, llm.enabled = false or a dead hotkey spec). polish is
+// the key press during a recording: it flips the armed flag and returns
+// the new value (1 = every live round and the final round run one
+// stateless LLM polish request, 0 = raw transcripts and the model is
+// never called); outside recording it is a no-op returning 0 (the shell
+// forwards the key there). polish_armed reads the flag.
+// Strings follow the shared lifetime rule (until the next ior_* call).
 uint32_t ior_engine_voice_hotkey_keysym(const IorEngineC* engine);
 uint32_t ior_engine_voice_hotkey_mods(const IorEngineC* engine);
-uint32_t ior_engine_voice_hotkey_mode(const IorEngineC* engine);
 const char* ior_engine_voice_hotkey_name(const IorEngineC* engine);
 uint32_t ior_engine_voice_state(const IorEngineC* engine);
-uint32_t ior_engine_voice_toggle(IorEngineC* engine);
-uint32_t ior_engine_voice_stop(IorEngineC* engine);
+uint32_t ior_engine_voice_start(IorEngineC* engine, const char* surrounding,
+                                uint32_t cursor);
+uint32_t ior_engine_voice_finish(IorEngineC* engine);
 uint32_t ior_engine_voice_cancel(IorEngineC* engine);
 uint32_t ior_engine_voice_poll(IorEngineC* engine);
 const char* ior_engine_voice_partial_text(const IorEngineC* engine);
+const char* ior_engine_voice_transcript_text(const IorEngineC* engine);
 const char* ior_engine_voice_take_text(IorEngineC* engine);
 const char* ior_engine_voice_last_error(const IorEngineC* engine);
+// Polish toggle (ABI v3, additive): see the voice block above.
+uint32_t ior_engine_voice_polish_hotkey_keysym(const IorEngineC* engine);
+uint32_t ior_engine_voice_polish_hotkey_mods(const IorEngineC* engine);
+const char* ior_engine_voice_polish_hotkey_name(const IorEngineC* engine);
+uint32_t ior_engine_voice_polish(IorEngineC* engine);
+uint32_t ior_engine_voice_polish_armed(const IorEngineC* engine);
 uint32_t ior_engine_abi_version(void);
 } // extern "C"
 
@@ -123,6 +142,11 @@ class Instance;
 // Panel-hint durations: 1s for mode toggles, 8s for voice errors.
 constexpr uint64_t kModeHintUsec = 1'000'000;
 constexpr uint64_t kVoiceErrorUsec = 8'000'000;
+// Voice state codes of ior_engine_voice_state (shared by ioraddon.cpp
+// and voice_keys.cpp).
+constexpr uint32_t kVoiceRecordingState = 1;
+constexpr uint32_t kVoiceFinalizingState = 2;
+constexpr uint32_t kVoiceErrorState = 3;
 
 namespace fcitx {
 class InputContext;
@@ -132,7 +156,7 @@ class EventSourceTime;
 } // namespace fcitx
 
 // One shared engine instance across all input contexts is an accepted M0
-// simplification; per-IC state lands in M1 (see docs/M0-FRONTEND-TEST.md).
+// simplification; per-IC state lands in M1.
 class IorEngine final : public fcitx::InputMethodEngine {
 public:
     // instance registers the status-area action (tray / candidate
@@ -184,13 +208,22 @@ public:
 
 private:
     IorEngineC* raw_;
-    // Voice hotkey handling: compare key sym + modifier bits against the
+    // Voice hotkey (voice_keys.cpp), toggle semantics: a press in idle/
+    // error starts a recording, in recording finishes it, in finalizing
+    // cancels; a release only ends the press/release pairing (X11
+    // auto-repeat). Compares key sym + exact modifier bits against the
     // configured [voice] hotkey (default ctrl+grave). Returns true when
     // the event was consumed.
     bool handleVoiceHotkey(fcitx::InputContext* ic, fcitx::KeyEvent& keyEvent);
-    // Confirmed hold-mode key-up: stops capture and transcribes. Runs
-    // from the release timer, or immediately when there is no event loop.
-    void finishVoiceRelease();
+    // Polish toggle (voice_keys.cpp): the configured [voice]
+    // polish_hotkey (default ctrl+1), consumed only while recording —
+    // it flips ior_engine_voice_polish. Everywhere else the key stays
+    // the application's own shortcut. Returns true when consumed.
+    bool handleVoicePolishKey(fcitx::InputContext* ic, fcitx::KeyEvent& keyEvent);
+    // Recording-state aux hint naming the configured keys: "再按 ctrl+`
+    // 上屏 · ctrl+1 润色 · Esc 取消" (the polish part follows the armed
+    // flag and is omitted while the polish hotkey is unusable).
+    std::string recordingHint() const;
     // Status-area callback: flips the engine's full-width flag and
     // refreshes the action's check state + panel hint.
     void toggleWidth(fcitx::InputContext* ic);
@@ -202,9 +235,10 @@ private:
     // (never a raw pointer): the poll timer outlives input contexts, and
     // a destroyed IC must not be dereferenced from the timer callback.
     fcitx::TrackableObjectReference<fcitx::InputContext> lastIc_;
-    // Last live-transcript rendered by pollVoice; only a changed partial
-    // repaints the panel (the poll timer runs every 50ms).
-    std::string voicePartial_;
+    // Last live answer/transcript rendered by pollVoice; only a changed
+    // pair repaints the panel (the poll timer runs every 50ms).
+    std::string voiceAnswer_;
+    std::string voiceTranscript_;
     // Last voice state rendered by updateUI: entering state 3 (error)
     // arms the dismiss timer exactly once per failure.
     uint32_t voiceStateSeen_ = 0;
@@ -213,20 +247,28 @@ private:
     // 50ms timer polling ior_engine_voice_poll so transcripts land even
     // without further key events.
     std::unique_ptr<fcitx::EventSourceTime> voicePollEvent_;
-    // Deferred key-up: X11 auto-repeat emits release+press pairs, so a
-    // release only stops capture after this short grace window. A press
-    // arriving first cancels it and is swallowed as a repeat.
-    std::unique_ptr<fcitx::EventSourceTime> voiceReleaseEvent_;
-    // True while voiceReleaseEvent_ is armed. The one-shot source stays
-    // owned after it fires, so the callback cannot reset its own pointer;
-    // this flag is what marks a pending release instead.
-    bool voiceReleasePending_ = false;
-    // Voice-hotkey press/release pairing: a press while one is already
-    // held is an auto-repeat and must be swallowed — otherwise a held
-    // toggle hotkey advances the voice phase once per repeat (stop then
-    // cancel) and ends on a random phase. Cleared on release and on
-    // reset() in case a release is lost to a focus change.
+    // X11 auto-repeat emits release+press pairs: a press of the same key
+    // within the repeat window after a release we consumed is a repeat
+    // and is swallowed (no state transition). Monotonic usec of that
+    // release, 0 = no window; one per voice key, so a ctrl+1 release
+    // never swallows a ctrl+` press and both keys may repeat at once.
+    uint64_t voiceHotkeyReleasedAtUsec_ = 0;
+    uint64_t voicePolishReleasedAtUsec_ = 0;
+    // Voice-hotkey press/release pairing: a press while the key is
+    // physically down is an auto-repeat (input methods repeating
+    // press-only, e.g. Wayland) and must be swallowed — with toggle
+    // semantics every repeat would otherwise finish the recording at
+    // once. Cleared by a release of the hotkey key only; reset() (focus
+    // change) cancels the session but keeps the flag, so the repeats of
+    // the aborted hold stay swallowed in the new window. Accepted cost:
+    // a release lost to the focus change leaves the flag set and the
+    // next real press is swallowed once.
     bool voiceHotkeyDown_ = false;
+    // Same pairing for the polish key, set only by an accepted press
+    // (recording): a held ctrl+1 must not flip polish twice. Cleared by
+    // any release of that key and by reset() (outside a recording the
+    // key is not ours to hold).
+    bool voicePolishKeyDown_ = false;
     // The fcitx5 event loop (null in tests): drives the voice poll and
     // the mode-hint timers.
     fcitx::EventLoop* eventLoop_ = nullptr;

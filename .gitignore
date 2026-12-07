@@ -9,3 +9,4 @@ data/models/
 !data/dicts/*.ior
 !data/dicts/*.gram
 /build/
+__pycache__/

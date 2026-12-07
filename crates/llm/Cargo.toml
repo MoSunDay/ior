@@ -6,3 +6,4 @@ license.workspace = true
 description = "ior local-LLM polish pipeline (phase 2): prompts, punctuation, degradation policy"
 
 [dependencies]
+net = { path = "../net" }

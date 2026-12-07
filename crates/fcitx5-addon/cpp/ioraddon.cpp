@@ -92,13 +92,6 @@ std::filesystem::path userdbPath() {
 // Voice poll cadence: 50ms is far below human perception of commit
 // latency while staying negligible on the event loop.
 constexpr uint64_t kVoicePollUsec = 50'000;
-// X11 auto-repeat delivers a release immediately followed by a press. A
-// hold-mode release is only real when no matching press arrives in this
-// window; 50ms is above normal repeat intervals and imperceptible as
-// release-to-transcribe latency.
-constexpr uint64_t kVoiceReleaseGraceUsec = 50'000;
-// Voice error state (mirror of the C ABI's STATE_ERROR).
-constexpr uint32_t kVoiceErrorState = 3;
 
 IorEngine::IorEngine(fcitx::Instance* instance, fcitx::EventLoop* eventLoop)
     : raw_(ior_engine_new()), eventLoop_(eventLoop), instance_(instance) {
@@ -190,6 +183,22 @@ void IorEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
     // ctrl+` (default) drives voice input before anything else, so it
     // works mid-composition and never leaks the grave key to the app.
     if (handleVoiceHotkey(ic, keyEvent)) {
+        return;
+    }
+    // ctrl+1 (default) toggles LLM polish while recording; everywhere
+    // else it stays the application's own shortcut.
+    if (handleVoicePolishKey(ic, keyEvent)) {
+        return;
+    }
+
+    // Escape aborts a voice session (recording or finalizing): nothing
+    // is committed and the panel returns to the pinyin state.
+    if (sym == FcitxKey_Escape && !keyEvent.isRelease() &&
+        ior_engine_voice_state(raw_) != 0) {
+        ior_engine_voice_cancel(raw_);
+        keyEvent.filterAndAccept();
+        pollVoice();
+        updateUI(*ic);
         return;
     }
 
@@ -360,17 +369,24 @@ void IorEngine::toggleDeleteMode(fcitx::InputContext* ic) {
 void IorEngine::reset(const fcitx::InputMethodEntry& /*entry*/,
                       fcitx::InputContextEvent& event) {
     exitDeleteMode();
-    // A focus change can swallow the key-up. Finish a live hold here
-    // (honouring voice.release_action) instead of leaving the microphone
-    // recording and letting a later release fire against another IC.
-    voiceReleasePending_ = false;
-    voiceReleaseEvent_.reset();
-    voiceHotkeyDown_ = false;
-    voicePartial_.clear(); // a stale live preedit must not survive refocus
+    // A focus change can swallow key events. Cancel the session here
+    // (nothing is committed) instead of leaving the microphone recording
+    // into the newly focused window. The key may still be down, though:
+    // `voiceHotkeyDown_` stays set so the X11 repeats
+    // of the aborted hold are swallowed in the newly focused window
+    // instead of starting a second session there (seen in the e2e run:
+    // a stray commit landed in the window the user had clicked into).
+    // The next release of the hotkey key clears it. The polish key is
+    // not ours outside a recording, so its pairing and both repeat
+    // windows are dropped here.
+    voicePolishKeyDown_ = false;
+    voiceHotkeyReleasedAtUsec_ = 0;
+    voicePolishReleasedAtUsec_ = 0;
+    // A stale live preview must not survive the refocus.
+    voiceAnswer_.clear();
+    voiceTranscript_.clear();
     if (raw_ != nullptr) {
-        if (ior_engine_voice_state(raw_) == 1) {
-            ior_engine_voice_stop(raw_);
-        }
+        ior_engine_voice_cancel(raw_);
         ior_engine_reset(raw_);
     }
     updateUI(*event.inputContext());
@@ -384,39 +400,39 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
     const uint32_t voiceState = ior_engine_voice_state(raw_);
     // Copy FFI strings before other ior_* calls (lifetime rule).
     const std::string preedit = ior_engine_preedit(raw_);
-    const std::string partial = ior_engine_voice_partial_text(raw_);
-    if (preedit.empty() && partial.empty() && voiceState == 0) {
+    const std::string answer = ior_engine_voice_partial_text(raw_);
+    const std::string transcript = ior_engine_voice_transcript_text(raw_);
+    if (preedit.empty() && answer.empty() && transcript.empty() &&
+        voiceState == 0) {
         panel.reset();
+        voiceStateSeen_ = voiceState; // an idle paint counts as seen
     } else {
         std::string line = preedit;
         if (voiceState != 0) {
-            // While listening/transcribing the panel shows a status hint;
-            // live mode replaces the preedit with the growing provisional
-            // transcript and moves that hint to the aux line. Copy the
-            // hotkey label before any other ior_* call (FFI lifetime rule).
-            const std::string hotkey = ior_engine_voice_hotkey_name(raw_);
-            const uint32_t hotkeyMode = ior_engine_voice_hotkey_mode(raw_);
-            std::string hint;
+            std::string aux;
             if (voiceState == kVoiceErrorState) {
                 // Copy before any other ior_* call (FFI lifetime rule).
                 const std::string error = ior_engine_voice_last_error(raw_);
-                hint = error.empty() ? "[voice] failed"
-                                     : "[voice] " + error;
-            } else if (voiceState != 1) {
-                hint = "[voice] transcribing... press " + hotkey + " to cancel";
-            } else if (hotkeyMode != 0) {
-                // hold mode ignores recording presses; release stops and
-                // applies voice.release_action (transcribe or cancel).
-                hint = "[voice] listening... release to stop";
+                line = error.empty() ? "[voice] failed" : "[voice] " + error;
+            } else if (voiceState == kVoiceRecordingState) {
+                // Live preview: the preedit is the polished answer while
+                // polish is armed (the raw transcript until it arrives,
+                // and always while unarmed); the aux line repeats the raw
+                // transcript under a shown answer and names the keys
+                // (press the hotkey again to commit).
+                line = !answer.empty() ? answer : transcript;
+                aux = recordingHint();
+                if (!answer.empty() && !transcript.empty()) {
+                    aux = transcript + " · " + aux;
+                }
             } else {
-                hint = "[voice] listening... press " + hotkey +
-                       " again to stop and transcribe";
+                // Finalizing: keep the last preview visible while the
+                // final ASR round (plus one polish round if armed) runs.
+                line = !answer.empty() ? answer : std::string("整理中…");
+                aux = "整理中…";
             }
-            if (!partial.empty()) {
-                panel.setAuxUp(fcitx::Text(hint));
-                line = partial;
-            } else {
-                line = hint;
+            if (!aux.empty()) {
+                panel.setAuxUp(fcitx::Text(aux));
             }
         }
         panel.setPreedit(
@@ -534,119 +550,6 @@ void IorEngine::showHint(fcitx::InputContext& ic, const std::string& text,
         });
 }
 
-// The deferred key-up: stop capture only after the auto-repeat grace
-// window, then repaint the panel (a cancelled partial must disappear).
-void IorEngine::finishVoiceRelease() {
-    voiceReleasePending_ = false;
-    if (raw_ == nullptr) {
-        return;
-    }
-    const uint32_t before = ior_engine_voice_state(raw_);
-    if (before == 1) {
-        ior_engine_voice_stop(raw_); // release_action decides commit/cancel
-    }
-    pollVoice(); // commit a fast final, or clear a cancelled partial
-    if (auto* ic = lastIc_.get()) {
-        updateUI(*ic);
-    }
-    if (before == 1) {
-        fprintf(stderr, "ior: voice: hotkey release (state %u -> %u)\n",
-                before, ior_engine_voice_state(raw_));
-    }
-}
-
-// True when the key event is the configured voice hotkey (sym + exact
-// modifier bits over Shift/Ctrl/Alt/Super; NumLock etc. are ignored).
-bool IorEngine::handleVoiceHotkey(fcitx::InputContext* ic,
-                                  fcitx::KeyEvent& keyEvent) {
-    const auto sym = static_cast<uint32_t>(keyEvent.key().sym());
-    const uint32_t hotkeySym = ior_engine_voice_hotkey_keysym(raw_);
-    if (hotkeySym == 0 || sym != hotkeySym) {
-        return false;
-    }
-    const bool hold = ior_engine_voice_hotkey_mode(raw_) != 0;
-    if (keyEvent.isRelease()) {
-        // Any release of this key re-arms the press/release pairing,
-        // including one whose modifiers no longer match (rolling off
-        // Ctrl first must not leave the flag set). In hold mode the
-        // release is what ends capture: match the key sym alone so a
-        // modifier already released before the key still stops and
-        // applies voice.release_action. Toggle releases remain unclaimed.
-        const bool wasDown = voiceHotkeyDown_;
-        voiceHotkeyDown_ = false;
-        // Only a release paired with a hotkey press (or one that ends a
-        // still-recorded utterance after a lost press) is ours.
-        if (!hold || (!wasDown && ior_engine_voice_state(raw_) != 1)) {
-            return false;
-        }
-        if (eventLoop_ == nullptr) {
-            finishVoiceRelease();
-        } else {
-            // Defer: X11 auto-repeat sends release+press pairs while the
-            // key is genuinely held. A press in the grace window cancels
-            // this timer below; a real key-up lets it finish. Arming this
-            // after a cancel-press is what keeps the auto-repeat stream
-            // from starting a fresh recording mid-hold.
-            voiceReleaseEvent_.reset(); // drop a previously fired one-shot
-            voiceReleasePending_ = true;
-            voiceReleaseEvent_ = eventLoop_->addTimeEvent(
-                CLOCK_MONOTONIC,
-                fcitx::now(CLOCK_MONOTONIC) + kVoiceReleaseGraceUsec,
-                kVoiceReleaseGraceUsec / 5,
-                [this](fcitx::EventSourceTime* /*source*/, uint64_t) {
-                    finishVoiceRelease();
-                    return false; // one-shot
-                });
-        }
-        keyEvent.filterAndAccept();
-        return true;
-    }
-    constexpr uint32_t kModMask = (1u << 0) /*Shift*/ | (1u << 2) /*Ctrl*/ |
-                                  (1u << 3) /*Alt*/ | (1u << 6) /*Super*/;
-    const uint32_t states = keyEvent.key().states().toInteger();
-    if ((states & kModMask) != ior_engine_voice_hotkey_mods(raw_)) {
-        return false; // e.g. plain ` or ctrl+shift+`: not the hotkey
-    }
-    if (voiceReleasePending_) {
-        // Auto-repeat press (the pair's release armed a deferred stop):
-        // keep the current utterance alive and swallow the press.
-        voiceReleasePending_ = false;
-        voiceReleaseEvent_.reset();
-        voiceHotkeyDown_ = true;
-        keyEvent.filterAndAccept();
-        return true;
-    }
-    if (voiceHotkeyDown_) {
-        // Auto-repeat press (no release in between): swallow it or a
-        // held toggle hotkey advances the phase once per repeat and
-        // ends on a random phase (stop, then cancel).
-        keyEvent.filterAndAccept();
-        return true;
-    }
-    voiceHotkeyDown_ = true;
-    // toggle: idle -> recording, second press stops + transcribes;
-    // a press while transcribing cancels. hold: start when idle; a
-    // press while transcribing cancels; the release path stops and
-    // applies release_action, so recording presses are ignored.
-    // a press in the error state dismisses the failure (the
-    // engine restarts from idle on the next toggle).
-    const uint32_t voiceState = ior_engine_voice_state(raw_);
-    if (!hold || voiceState == 0 || voiceState == kVoiceErrorState) {
-        ior_engine_voice_toggle(raw_);
-    } else if (voiceState == 2) {
-        ior_engine_voice_cancel(raw_);
-    }
-    keyEvent.filterAndAccept();
-    pollVoice(); // pick up an immediate stop/cancel transition
-    // Journal anchor for the hotkey hop (X11 -> fcitx5 -> addon): every
-    // accepted press/release pair leaves one traceable line. Without
-    // this, a hotkey that never arrives looks identical to a dead one.
-    fprintf(stderr, "ior: voice: hotkey press (state %u -> %u)\n", voiceState,
-            ior_engine_voice_state(raw_));
-    updateUI(*ic);
-    return true;
-}
-
 // Drains the worker: commits a finished transcript to lastIc_ (bypassing
 // the pinyin session — ASR output is final Hanzi) and refreshes the UI.
 void IorEngine::pollVoice() {
@@ -657,14 +560,18 @@ void IorEngine::pollVoice() {
     // yields null once that IC is gone, so repaints/commits are skipped
     // instead of dereferencing freed memory.
     auto* const voiceIc = lastIc_.get();
-    // Copy before poll: a Final event clears the partial in the runtime.
+    // Copy before poll: a Final event clears the preview in the runtime.
     const uint32_t state = ior_engine_voice_state(raw_);
-    const std::string partial = ior_engine_voice_partial_text(raw_);
-    const bool partialChanged = partial != voicePartial_;
+    const std::string answer = ior_engine_voice_partial_text(raw_);
+    const std::string transcript = ior_engine_voice_transcript_text(raw_);
+    const bool partialChanged =
+        answer != voiceAnswer_ || transcript != voiceTranscript_;
     if (state == 0) {
-        voicePartial_.clear();
+        voiceAnswer_.clear();
+        voiceTranscript_.clear();
     } else {
-        voicePartial_ = partial;
+        voiceAnswer_ = answer;
+        voiceTranscript_ = transcript;
     }
     const uint32_t polled = ior_engine_voice_poll(raw_);
     const uint32_t afterPoll = ior_engine_voice_state(raw_);
@@ -674,15 +581,11 @@ void IorEngine::pollVoice() {
     }
     if (polled != 1) {
         // Repaint on a real change: a new live partial, or the runtime
-        // folding back to idle (worker error or cancel) — otherwise the
-        // last "[voice] ..." status line, painted as the preedit, would
-        // linger on the panel until an unrelated key event.
-        const uint32_t now = afterPoll;
-        // Repaint on a real change: a new live partial, or the runtime
         // leaving the listening/transcribing states (idle, cancel, or
         // the error state) — otherwise the last "[voice] ..." status
         // line, painted as the preedit, would linger until an unrelated
         // key event.
+        const uint32_t now = afterPoll;
         if (voiceIc != nullptr && (partialChanged || (state != 0 && state != now) ||
                                    (state == 0 && now != 0))) {
             updateUI(*voiceIc);

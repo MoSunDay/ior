@@ -4,10 +4,11 @@
 //! collected as warnings instead of failing the load.
 
 use crate::model::{
-    default_switches, Config, DoublePinyin, Engine, EnterAction, Fuzzy, Llm, LlmAsr, PunctValue,
+    default_switches, Config, DoublePinyin, Engine, EnterAction, Fuzzy, PunctValue,
 };
 use crate::value::{kind, Table, Value};
 
+mod llm;
 mod voice;
 
 /// A successfully extracted config plus non-fatal warnings.
@@ -24,10 +25,19 @@ pub struct Loaded {
 /// `Err` messages prefixed with the dotted key path.
 pub fn from_table(table: &Table) -> Result<Loaded, String> {
     let mut warnings = Vec::new();
+    // `[llm.asr]` (deprecated alias of `[asr]`) is validated first and
+    // under its own path, so a bad value there makes section recovery
+    // drop `[llm]` instead of the innocent top-level section it folds
+    // into (the patch layer did the folding; top-level keys win).
+    if let Some(legacy) = table.get_table("llm").and_then(|llm| llm.get("asr")) {
+        warnings.push(llm::DEPRECATED_ASR.to_string());
+        llm::parse_asr(legacy, "llm.asr", &mut warnings)?;
+    }
     let mut engine = Engine::default();
     let mut switches = None;
     let mut punct = None;
     let mut voice = None;
+    let mut asr = None;
     let mut llm = None;
     for (key, value) in table.iter() {
         match key {
@@ -35,9 +45,10 @@ pub fn from_table(table: &Table) -> Result<Loaded, String> {
             "switches" => switches = Some(parse_switches(value)?),
             "punct" => punct = Some(parse_punct(value)?),
             "voice" => voice = Some(voice::parse_voice(value, &mut warnings)?),
-            "llm" => llm = Some(parse_llm(value, &mut warnings)?),
+            "asr" => asr = Some(llm::parse_asr(value, "asr", &mut warnings)?),
+            "llm" => llm = Some(llm::parse_llm(value, &mut warnings)?),
             other => warnings.push(format!(
-                "unknown key '{other}' (known sections: engine, switches, punct, voice, llm)"
+                "unknown key '{other}' (known sections: engine, switches, punct, voice, asr, llm)"
             )),
         }
     }
@@ -47,6 +58,7 @@ pub fn from_table(table: &Table) -> Result<Loaded, String> {
             switches: switches.unwrap_or_else(default_switches),
             punct: punct.unwrap_or_default(),
             voice: voice.unwrap_or_default(),
+            asr: asr.unwrap_or_default(),
             llm: llm.unwrap_or_default(),
         },
         warnings,
@@ -164,51 +176,6 @@ fn parse_punct(value: &Value) -> Result<Vec<(String, PunctValue)>, String> {
     Ok(out)
 }
 
-/// Parses the `[voice]` section (defaults for missing keys).
-/// Parses the `[llm]` section with its nested `[llm.asr]`.
-fn parse_llm(value: &Value, warnings: &mut Vec<String>) -> Result<Llm, String> {
-    let table = expect_table(value, "llm")?;
-    let mut llm = Llm::default();
-    for (key, value) in table.iter() {
-        match key {
-            "enabled" => llm.enabled = expect_bool(value, "llm.enabled")?,
-            "endpoint" => llm.endpoint = expect_url(value, "llm.endpoint")?.to_string(),
-            "model" => llm.model = expect_nonempty_str(value, "llm.model")?.to_string(),
-            "api_key_env" => {
-                llm.api_key_env = expect_nonempty_str(value, "llm.api_key_env")?.to_string()
-            }
-            "asr" => llm.asr = parse_llm_asr(value, warnings)?,
-            other => warnings.push(format!("unknown key 'llm.{other}'")),
-        }
-    }
-    Ok(llm)
-}
-
-/// Parses the `[llm.asr]` transcription-service section.
-fn parse_llm_asr(value: &Value, warnings: &mut Vec<String>) -> Result<LlmAsr, String> {
-    let table = expect_table(value, "llm.asr")?;
-    let mut asr = LlmAsr::default();
-    for (key, value) in table.iter() {
-        match key {
-            "endpoint" => asr.endpoint = expect_url(value, "llm.asr.endpoint")?.to_string(),
-            "model" => asr.model = expect_nonempty_str(value, "llm.asr.model")?.to_string(),
-            "api_key_env" => {
-                asr.api_key_env = expect_nonempty_str(value, "llm.asr.api_key_env")?.to_string()
-            }
-            "language" => {
-                asr.language = expect_nonempty_str(value, "llm.asr.language")?.to_string()
-            }
-            "timeout_ms" => {
-                asr.timeout_ms =
-                    u32::try_from(expect_int_in(value, "llm.asr.timeout_ms", 100, 600_000)?)
-                        .expect("range checked")
-            }
-            other => warnings.push(format!("unknown key 'llm.asr.{other}'")),
-        }
-    }
-    Ok(asr)
-}
-
 /// Parses a string enum with a precise "expected one of ..." error.
 pub(super) fn parse_enum<T>(
     value: &Value,
@@ -295,7 +262,7 @@ pub(super) fn expect_nonempty_str<'v>(value: &'v Value, path: &str) -> Result<&'
 /// An `http://` URL; the voice HTTP client speaks plain HTTP only, so
 /// anything else is a deployment error caught at load time, not at record
 /// time.
-fn expect_url<'v>(value: &'v Value, path: &str) -> Result<&'v str, String> {
+pub(super) fn expect_url<'v>(value: &'v Value, path: &str) -> Result<&'v str, String> {
     let text = expect_nonempty_str(value, path)?;
     if !text.starts_with("http://") {
         return Err(format!("{path}: expected an http:// URL, got \"{text}\""));
@@ -498,7 +465,7 @@ mod tests {
             vec![
                 "unknown key 'engine.fuzzy.typo'".to_string(),
                 "unknown key 'engine.whats_this'".to_string(),
-                "unknown key 'mystery' (known sections: engine, switches, punct, voice, llm)"
+                "unknown key 'mystery' (known sections: engine, switches, punct, voice, asr, llm)"
                     .to_string(),
             ]
         );
@@ -565,51 +532,49 @@ mod tests {
     }
 
     #[test]
-    fn llm_sections_nest_and_validate() {
+    fn llm_and_asr_sections_validate() {
         let mut t = default_table();
         let llm = t.get_table_mut("llm").unwrap();
         llm.insert("enabled".into(), Value::Bool(true));
-        let asr = llm.get_table_mut("asr").unwrap();
+        llm.insert("disable_thinking".into(), Value::Bool(true));
+        let asr = t.get_table_mut("asr").unwrap();
         asr.insert(
             "endpoint".into(),
             Value::Str("http://10.0.0.2:9000/v1/audio/transcriptions".into()),
         );
         asr.insert("model".into(), Value::Str("Qwen/Qwen3-ASR-8B".into()));
         asr.insert("timeout_ms".into(), Value::Int(2_000));
-        let loaded = from_table(&t).expect("llm section");
+        let loaded = from_table(&t).expect("asr + llm sections");
         assert!(loaded.config.llm.enabled);
+        assert!(loaded.config.llm.disable_thinking);
         assert_eq!(
-            loaded.config.llm.asr.endpoint,
+            loaded.config.asr.endpoint,
             "http://10.0.0.2:9000/v1/audio/transcriptions"
         );
-        assert_eq!(loaded.config.llm.asr.model, "Qwen/Qwen3-ASR-8B");
-        assert_eq!(loaded.config.llm.asr.timeout_ms, 2_000);
-        assert_eq!(loaded.config.llm.asr.language, "zh");
+        assert_eq!(loaded.config.asr.model, "Qwen/Qwen3-ASR-8B");
+        assert_eq!(loaded.config.asr.timeout_ms, 2_000);
+        assert_eq!(loaded.config.asr.language, "zh");
         assert_eq!(
             loaded.config.llm.endpoint,
             "http://node02:8001/v1/chat/completions"
         );
 
-        // [llm] present without [llm.asr]: nested defaults survive.
+        // A bare [llm] leaves every other section at its defaults.
         let mut t = default_table();
         *t.get_table_mut("llm").unwrap() =
             Table::from_pairs(vec![("enabled".to_string(), Value::Bool(false))]);
-        let loaded = from_table(&t).expect("llm without asr");
-        assert_eq!(loaded.config.llm.asr, LlmAsr::default());
+        let loaded = from_table(&t).expect("llm alone");
+        assert_eq!(loaded.config.asr, crate::Asr::default());
+        assert!(!loaded.config.llm.enabled);
 
-        for endpoint in ["node02:8000", "https://node02:8000"] {
-            let mut t = default_table();
-            t.get_table_mut("llm")
-                .unwrap()
-                .get_table_mut("asr")
-                .unwrap()
-                .insert("endpoint".into(), Value::Str(endpoint.into()));
-            let err = from_table(&t).unwrap_err();
-            assert_eq!(
-                err,
-                format!("llm.asr.endpoint: expected an http:// URL, got \"{endpoint}\"")
-            );
-        }
+        let mut t = default_table();
+        t.get_table_mut("llm")
+            .unwrap()
+            .insert("endpoint".into(), Value::Str("https://node02:8001".into()));
+        assert_eq!(
+            from_table(&t).unwrap_err(),
+            "llm.endpoint: expected an http:// URL, got \"https://node02:8001\""
+        );
     }
     #[test]
     fn unknown_top_level_sections_still_warn() {
@@ -618,7 +583,7 @@ mod tests {
         let loaded = from_table(&t).expect("typo is a warning");
         assert_eq!(
             loaded.warnings,
-            vec!["unknown key 'voise' (known sections: engine, switches, punct, voice, llm)"]
+            vec!["unknown key 'voise' (known sections: engine, switches, punct, voice, asr, llm)"]
         );
     }
 }

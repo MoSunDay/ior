@@ -45,18 +45,25 @@
 //!   booleans, same names as engine-core `FuzzyConfig`
 //! - `switches.<name>` — dynamic boolean switch table (any name)
 //! - `punct.<name>` — string or array-of-strings mapping placeholder
-//! - `voice.{enabled,hotkey,hotkey_mode,release_action,capture_command,
-//!   sample_rate,max_duration_ms,context_chars}` — voice-input controls
-//!   (`hotkey_mode` is `"toggle"` | `"hold"`, `release_action` is
-//!   `"transcribe"` | `"cancel"`; rates/durations/ranges are checked)
+//! - `voice.{enabled,hotkey,polish_hotkey,capture_command,sample_rate,
+//!   max_duration_ms,context_chars,live,live_interval_ms}` — toggle
+//!   voice-input controls (`hotkey`: first press starts, second press
+//!   ends and commits; `polish_hotkey`: switches LLM polish while
+//!   recording; both are specs such as `"ctrl+grave"` / `"ctrl+1"`, or
+//!   `"none"`; rates/durations/ranges are checked)
 //! - `voice.asr.{engine,fallback,sensevoice_command,sensevoice_model_dir,
 //!   sensevoice_threads,timeout_ms}` — ASR engine chain (`engine` is
 //!   `"auto"` | `"sensevoice"` | `"remote"`)
-//! - `llm.{enabled,endpoint,model,api_key_env}` and
-//!   `llm.asr.{endpoint,model,api_key_env,language,timeout_ms}` —
-//!   remote Qwen ASR (node02) plus optional transcript polish; API keys
-//!   live in environment variables named by `api_key_env`, never in the
-//!   config file
+//! - `asr.{protocol,endpoint,model,api_key,api_key_env,language,
+//!   timeout_ms}` — the remote OpenAI-compatible transcription service
+//!   (`protocol` is `"openai"`; the deprecated `[llm.asr]` alias still
+//!   parses, top-level `[asr]` wins)
+//! - `llm.{enabled,protocol,endpoint,model,api_key,api_key_env,
+//!   timeout_ms,max_tokens,system_prompt,disable_thinking}` — the polish
+//!   chat endpoint, used only when polish was switched on while
+//!   recording. Auth priority: `api_key` (written in the user-local
+//!   config, trimmed; empty = unused) > the `api_key_env` environment
+//!   variable > no Authorization header. Keys are never logged.
 //!
 //! ```
 //! use ior_config::{apply, default_table, parse};
@@ -77,8 +84,8 @@ mod lex;
 
 pub use error::ParseError;
 pub use model::{
-    default_switches, default_table, to_table, AsrEngineMode, Config, DoublePinyin, Engine,
-    EnterAction, Fuzzy, HotkeyMode, Llm, LlmAsr, PunctValue, ReleaseAction, Voice, VoiceAsr,
+    default_switches, default_table, to_table, ApiProtocol, Asr, AsrEngineMode, Config,
+    DoublePinyin, Engine, EnterAction, Fuzzy, Llm, PunctValue, Voice, VoiceAsr,
 };
 pub use parser::{is_bare_key, parse};
 pub use patch::{apply, apply_with_warnings, merge_tables, serialize_config, serialize_table};

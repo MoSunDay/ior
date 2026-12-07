@@ -40,14 +40,20 @@
 //!   composition survives) and reports deleted / not-a-learned-word /
 //!   out-of-range; the host persists via `userdb_save` right after.
 //!
-//! - The `voice_*` family (see [`ffi_voice`], additive ABI v2) drives
-//!   speech input: a configurable hotkey (`ctrl+\`` by default, from
-//!   `[voice]` in the user config), capture on a worker thread
-//!   ([`voice_worker`]), transcription through the remote Qwen ASR
-//!   service on node02, and commit of the finished transcript via the
-//!   shell's `poll`/`take_text`. The engine stays single-threaded; only
-//!   the worker thread touches capture/HTTP and it reports back through
-//!   a channel drained by `ior_engine_voice_poll`.
+//! - The `voice_*` family (see [`ffi_voice`], ABI v3) implements
+//!   toggle voice input: the first press of the hotkey (`ctrl+\`` by
+//!   default, from `[voice]` in the user config) starts a recording,
+//!   the next press finishes it. [`voice::start`] begins capture and
+//!   live transcription on a worker thread ([`voice::worker`]), the
+//!   shell previews the growing transcript through
+//!   `poll`/`partial_text`/`transcript_text`, and [`voice::finish`]
+//!   runs the final ASR round whose text is committed via `take_text`.
+//!   LLM polish is opt-in per recording through `voice.polish_hotkey`
+//!   ([`ffi_voice_polish`], default `ctrl+1`): while armed, every live
+//!   round and the final round run one stateless polish request; unarmed
+//!   the model is never called. Escape, focus loss or a press while
+//!   finalizing cancel the session ([`voice::cancel`]) without
+//!   committing anything. Nothing is persisted.
 //!
 //! Stability rules: the `ior_*` C ABI is versioned with the addon version;
 //! additive changes only. Anything not `#[no_mangle] extern "C"` here is
@@ -57,10 +63,8 @@ pub mod engine_state;
 pub mod ffi;
 pub mod ffi_userdict;
 pub mod ffi_voice;
+pub mod ffi_voice_polish;
 pub mod ffi_width;
 mod keysym;
 pub mod startup;
-pub mod voice_live;
-mod voice_settings;
-mod voice_state;
-pub mod voice_worker;
+pub mod voice;

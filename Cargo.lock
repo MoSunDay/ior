@@ -20,6 +20,7 @@ dependencies = [
  "engine-core",
  "ior-config",
  "llm",
+ "net",
  "t2s",
  "voice",
 ]
@@ -39,6 +40,13 @@ version = "0.1.0"
 [[package]]
 name = "llm"
 version = "0.1.0"
+dependencies = [
+ "net",
+]
+
+[[package]]
+name = "net"
+version = "0.1.0"
 
 [[package]]
 name = "t2s"
@@ -47,3 +55,6 @@ version = "0.1.0"
 [[package]]
 name = "voice"
 version = "0.1.0"
+dependencies = [
+ "net",
+]

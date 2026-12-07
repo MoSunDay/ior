@@ -10,8 +10,8 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::capture;
-use crate::json;
 use crate::temp_wav;
+use net::json;
 
 /// The int8 model file expected directly inside the model directory.
 pub const MODEL_FILE: &str = "model.int8.onnx";

@@ -4,8 +4,13 @@
 再把 preedit / 候选 / 上屏文本刷回输入面板。全部输入法逻辑在
 `crates/fcitx5-addon/src`（crate `ior_engine`）。
 
-已在 fcitx5 **5.1.7**（Ubuntu noble）编译并三前端实测通过，
-见 `docs/M0-FRONTEND-TEST.md`。
+源文件（`CMakeLists.txt` 的 `add_library(ior MODULE ...)`）：
+`ioraddon.h`（C ABI 声明 + 引擎类）、`ioraddon.cpp`（引擎类、按键分发、
+poll / 面板 UI / 定时器、`reset()`）、`voice_keys.cpp`（语音按键处理：
+`handleVoiceHotkey`、`handleVoicePolishKey`、release 后的自动重复窗口）。
+
+已在 fcitx5 **5.1.7**（Ubuntu noble）编译并三前端实测通过；语音热键的真机
+回归见 `docs/VOICE-E2E-V3.md`（开关式 + ctrl+1 润色的真机 E2E 待跑）。
 
 ## 前置依赖
 
@@ -53,14 +58,40 @@ fcitx5-remote -s ior           # 切到 ior（也可用 fcitx5-configtool）
 #   Page_Down / Page_Up 或 - / = → 候选翻页（编码激活时；键可配）
 ```
 
-## C ABI（v2）
+## C ABI（v3）
 
-`ior_engine_abi_version()` 返回 **2**；共 **34 个** `ior_` 符号
+`ior_engine_abi_version()` 返回 **3**；共 **39 个** `ior_` 符号
 （19 个核心/查询，其中含 `ior_engine_new`、`abi_version` 与翻页键查询
-`page_key_direction`；另有 12 个 voice 增补、2 个全角
+`page_key_direction`；另有 17 个 voice 增补、2 个全角
 `full_width`/`set_full_width`、1 个删除自造词 `candidate_delete`）
 （声明见 `ioraddon.h`，Rust 侧源 `crates/fcitx5-addon/src/ffi.rs` 等
 `ffi_*.rs`）。
+v3 相对 v2 的变化（破坏性，仅语音族）：
+
+- **开关式语音输入**：`ior_engine_voice_start(engine, surrounding, cursor)`
+  （热键在 idle / error 态按下）开始采集；签名保留 surrounding / cursor
+  但**忽略**（薄壳传 nullptr / 0），光标上下文不进任何 prompt。录音期间
+  `partial_text` 返回面板 preedit 文本（润色开启且有结果 = 润色结果，否则
+  原始转写）、`transcript_text` 返回原始转写，均仅用于显示；热键再按一次
+  → `ior_engine_voice_finish` 进入 finalizing 并跑最终轮（全量 ASR →
+  已开启润色则一轮 LLM → 上屏），`poll` 返回 1 后 `take_text` 取文本上屏；
+  `cancel`（Esc / 失焦 / finalizing 期间再按）整体丢弃。**零持久化**：
+  无转写历史、不写词典、不落文件。
+- **润色开关（纯追加，ABI 仍为 3）**：
+  `ior_engine_voice_polish_hotkey_keysym` /
+  `ior_engine_voice_polish_hotkey_mods` /
+  `ior_engine_voice_polish_hotkey_name`（均 `const IorEngineC*`；润色不可用
+  时 keysym / mods 返回 0：llm 关、voice 关、`polish_hotkey = "none"` 或与
+  `voice.hotkey` 同键）；
+  `ior_engine_voice_polish(IorEngineC*)` 在 recording 态切换润色开关并返回
+  新标志 0/1（其他状态空操作、返回当前标志）；
+  `ior_engine_voice_polish_armed(const IorEngineC*)` 读当前标志 0/1。
+  不按润色键绝不调用 LLM，原文直接上屏。
+- **删除符号**：`ior_engine_voice_toggle`、`ior_engine_voice_stop`、
+  `ior_engine_voice_hotkey_mode`（连同 `[voice] hotkey_mode /
+  release_action` 语义一并移除；配置里残留只告警）。状态码：
+  0 idle / 1 recording / 2 finalizing / 3 error。
+
 v2 相对 v1 的变化：
 
 - **候选只暴露当前页**：`ior_engine_candidate_count` / `candidate`
@@ -140,6 +171,27 @@ v2 相对 v1 的变化：
 
 ## 薄壳实现要点（防止回归）
 
+- 语音热键是**开关式**（`voice_keys.cpp` 的 `handleVoiceHotkey`）：press 在
+  idle / error 态开始录音（error 态顺带清错），recording 态结束并进最终轮，
+  finalizing 态取消；**release 不再结束录音**。X11 自动重复只把 press 交给
+  引擎，且 Ctrl 先松开后重复会变成不带修饰位的裸 `` "`" ``——热键键物理按下期间
+  的所有 press 必须在修饰位匹配**之前**吞掉；release 只记一个 50ms 的
+  自动重复窗口（按键各一个，`voiceHotkeyReleasedAtUsec_` /
+  `voicePolishReleasedAtUsec_`，无定时器），**只用于吞掉同键自动重复的
+  release+press 对**（窗口内的 press 不触发任何状态迁移，到期静默失效；
+  ctrl+1 的 release 不会吞 ctrl+` 的 press）。`reset()`（失焦）
+  取消会话但**保留** `voiceHotkeyDown_`，否则新焦点窗口里被中止按住的
+  自动重复会开一个新会话并误上屏（E2E 实测 bug）。
+- 润色键（`voice_keys.cpp` 的 `handleVoicePolishKey`）：只在 recording 态
+  消费 `ctrl+1`（`voice.polish_hotkey`）并调 `ior_engine_voice_polish`，
+  其他状态原样透传、绝不抢应用快捷键；`voicePolishKeyDown_` + release 后
+  50ms 窗口一起吞掉 ctrl+1 的自动重复，按住它不会切换两次。与
+  `voice.hotkey` 同键的配置在 settings 阶段按 `none` 处理（journal 一行
+  提示），面板不会显示一个按不出来的润色提示。
+- sym 为 0 的按键事件（xkb 未映射键的 NoSymbol）在两个处理器开头直接放行：
+  0 同时是 voice 关 / llm 关时引擎报告的 keysym，不能只靠 `sym != keysym`
+  兜底（否则录音态按一个无映射键：LLM 开 + `polish_hotkey = "none"` 时会
+  翻转润色；voice 关时会触发一次失败的开始）。
 - 消费按键必须 `keyEvent.filterAndAccept()`：仅 `filter()` 会让原文
   回传应用，造成「原文+上屏」双重投递（实测踩过）。
 - preedit 必须用 `panel.setPreedit(...)`，不要用 `setClientPreedit(...)`：

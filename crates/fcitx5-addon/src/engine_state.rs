@@ -25,8 +25,7 @@ use engine_core::user_dict::{self, UserDict};
 use ior_config as user_config;
 
 use crate::startup::{startup_dictionary, startup_lm, startup_user_config, to_engine_config};
-use crate::voice_settings;
-use crate::voice_state;
+use crate::voice;
 
 /// Opaque engine handed to C. Boxed by [`crate::ffi::ior_engine_new`] and
 /// freed by [`crate::ffi::ior_engine_free`]; C never touches its layout.
@@ -45,7 +44,7 @@ pub struct IorEngine {
     /// Resolved paging keysyms (prev/next) for the C++ shell.
     pub page_keys: crate::keysym::PageKeys,
     /// Voice-input runtime (hotkey state machine + worker handle).
-    pub voice: voice_state::VoiceRuntime,
+    pub voice: voice::VoiceRuntime,
 }
 
 /// Builds an engine at client start: user config (`$XDG_CONFIG_HOME/
@@ -60,7 +59,7 @@ pub fn new_engine() -> IorEngine {
         to_engine_config(&user),
         startup_dictionary(),
         startup_lm(),
-        voice_settings::settings_from_config(&user),
+        voice::settings::settings_from_config(&user),
     )
 }
 
@@ -83,7 +82,7 @@ pub fn new_engine_with_lm(
         engine_config,
         dict,
         lm_model,
-        voice_settings::settings_from_config(&user_config::Config::default()),
+        voice::settings::settings_from_config(&user_config::Config::default()),
     )
 }
 
@@ -92,7 +91,7 @@ pub fn new_engine_with_voice(
     engine_config: EngineConfig,
     dict: Dictionary,
     lm_model: Option<GramModel>,
-    voice_settings: voice_settings::VoiceSettings,
+    voice_settings: voice::VoiceSettings,
 ) -> IorEngine {
     let page_keys = crate::keysym::resolve(&engine_config);
     let mut session = session::new_session_with(engine_config, dict);
@@ -104,7 +103,7 @@ pub fn new_engine_with_voice(
         commit_taken: false,
         candidates_buf: Vec::new(),
         page_keys,
-        voice: voice_state::new_runtime(voice_settings),
+        voice: voice::new_runtime(voice_settings),
     };
     refresh(&mut engine);
     engine
@@ -361,7 +360,7 @@ mod tests {
             commit_taken: false,
             candidates_buf: Vec::new(),
             page_keys,
-            voice: voice_state::new_runtime(voice_settings::settings_from_config(
+            voice: voice::new_runtime(voice::settings::settings_from_config(
                 &user_config::Config::default(),
             )),
         };
