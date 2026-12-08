@@ -262,3 +262,65 @@ fn busy_gate_keeps_at_most_one_live_round_in_flight() {
     );
     let _ = std::fs::remove_dir_all(script.parent().expect("parent"));
 }
+
+#[test]
+fn failed_live_asr_round_never_calls_the_model() {
+    use std::sync::atomic::AtomicUsize;
+    let script = slow_capture_script();
+    let asr = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let llm = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let asr_port = asr.local_addr().unwrap().port();
+    let llm_port = llm.local_addr().unwrap().port();
+    let llm_served = Arc::new(AtomicUsize::new(0));
+    let llm_counter = Arc::clone(&llm_served);
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = asr.accept() {
+            let mut got = vec![0u8; 65_536];
+            let _ = sock.read(&mut got);
+            let _ =
+                sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = llm.accept() {
+            let mut got = vec![0u8; 65_536];
+            let _ = sock.read(&mut got);
+            let body =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"润色\"}}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes());
+            llm_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut config = Config::default();
+    config.voice.capture_command = format!("sh {}", script.display());
+    config.voice.live = true;
+    config.voice.live_interval_ms = 200;
+    config.voice.max_duration_ms = 60_000;
+    config.asr.endpoint = format!("http://127.0.0.1:{asr_port}/v1/audio/transcriptions");
+    config.asr.timeout_ms = 1_000;
+    config.asr.model = "stub-model".to_string();
+    config.voice.asr.engine = AsrEngineMode::Remote;
+    config.llm.endpoint = format!("http://127.0.0.1:{llm_port}/v1/chat/completions");
+    config.llm.timeout_ms = 1_000;
+    let settings = settings_from_config(&config);
+    let signals = Arc::new(WorkerSignals::new());
+    signals.set_polish(true); // armed: a failed ASR round still must not polish
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let stop = Arc::clone(&signals);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        stop.stop_recording();
+    });
+    let _ = run(&settings, &signals, "sys", &tx);
+    assert_eq!(
+        llm_served.load(Ordering::SeqCst),
+        0,
+        "no live round may reach the model when its ASR failed"
+    );
+    let _ = std::fs::remove_dir_all(script.parent().expect("parent"));
+}

@@ -99,10 +99,12 @@ impl ChatClient {
     /// One streaming chat round: the same wire contract as
     /// [`Self::complete`] with `"stream":true`, but every
     /// `choices[0].delta.content` chunk is passed to `on_delta` as soon as
-    /// it arrives. `should_stop` is checked between body chunks; true
-    /// drops the connection and returns the text received so far. The
-    /// returned string is the full answer (or the partial answer when
-    /// stopped). Errors use the same `llm` prefix as [`Self::complete`].
+    /// it arrives. `should_stop` is checked between reads (a stalled
+    /// server cannot outlive the timeout, and a cancel interrupts it);
+    /// true drops the connection and returns the partial text. A stream
+    /// that ends without the `[DONE]` sentinel is an error, so a truncated
+    /// answer is never mistaken for a complete one. Errors use the same
+    /// `llm` prefix as [`Self::complete`].
     pub fn complete_stream<F, S>(
         &self,
         session: &ChatSession,
@@ -125,6 +127,7 @@ impl ChatClient {
         request.stream = true;
         let mut text = String::new();
         let mut line: Vec<u8> = Vec::new();
+        let mut done = false;
         {
             let mut on_body = |chunk: &[u8]| -> bool {
                 line.extend_from_slice(chunk);
@@ -133,14 +136,16 @@ impl ChatClient {
                     let Ok(event) = std::str::from_utf8(&raw) else {
                         continue;
                     };
-                    if let Some(delta) = request::parse_delta(event) {
+                    if request::is_done(event) {
+                        done = true;
+                    } else if let Some(delta) = request::parse_delta(event) {
                         text.push_str(&delta);
                         on_delta(&delta);
                     }
                 }
                 !should_stop()
             };
-            let response = http::post_stream(
+            let response = http::post_stream_until(
                 &Post {
                     url,
                     content_type: "application/json".to_string(),
@@ -149,6 +154,7 @@ impl ChatClient {
                     timeout_ms,
                 },
                 &mut on_body,
+                &mut || should_stop(),
             )?;
             if response.status != 200 {
                 return Err(format!(
@@ -162,11 +168,18 @@ impl ChatClient {
         // one last complete event.
         if !line.is_empty() {
             if let Ok(event) = std::str::from_utf8(&line) {
-                if let Some(delta) = request::parse_delta(event) {
+                if request::is_done(event) {
+                    done = true;
+                } else if let Some(delta) = request::parse_delta(event) {
                     text.push_str(&delta);
                     on_delta(&delta);
                 }
             }
+        }
+        // A caller-requested stop returns the partial text by contract;
+        // anything else that ends before [DONE] is a truncated stream.
+        if !should_stop() && !done {
+            return Err("llm stream ended before [DONE]".to_string());
         }
         if text.trim().is_empty() {
             return Err("llm response had no content".to_string());

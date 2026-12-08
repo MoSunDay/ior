@@ -71,7 +71,7 @@ VOICE_SYMBOLS = (
     "ior_engine_voice_last_error",
 )
 STATE_IDLE, STATE_RECORDING, STATE_FINALIZING, STATE_ERROR = 0, 1, 2, 3
-DEFAULT_LLM_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+DEFAULT_LLM_MODEL = "Qwen3.8-27B"  # live network: node04 llama-server ignores the id
 ASR_KEY_ENV = "IOR_ASR_API_KEY"  # default api_key_env written by config_tree
 LLM_KEY_ENV = "IOR_LLM_API_KEY"
 POLISH_HOTKEY = "ctrl+1"  # voice.polish_hotkey; "none" disables the toggle
@@ -746,7 +746,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument("--engine", default=os.path.join(root, "target", "release", "libior_engine.so"))
-    ap.add_argument("--endpoint", default="http://node04:18000/v1/audio/transcriptions")
+    ap.add_argument("--endpoint", default="http://node02:8000/v1/audio/transcriptions")
     ap.add_argument("--llm-endpoint", default="",
                     help="chat completions URL; omitted = the real-LLM round is skipped with WARN")
     ap.add_argument("--llm-model", default=DEFAULT_LLM_MODEL)

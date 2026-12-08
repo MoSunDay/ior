@@ -40,6 +40,9 @@ pub struct VoiceRuntime {
     phase: u32,
     /// Final text backing store (set by a `Final` event).
     text_buf: CString,
+    /// Text handed out by the last [`take_text`]; keeps the C pointer
+    /// valid until the next call while making the hand-out one-shot.
+    taken_buf: CString,
     /// True between `Final` and the matching `take_text`.
     has_text: bool,
     /// Latest live best answer (preview only).
@@ -54,6 +57,11 @@ pub struct VoiceRuntime {
     rx: Option<Receiver<VoiceEvent>>,
     /// Worker handle, reaped lazily by `poll` and joined on `Drop`.
     handle: Option<JoinHandle<()>>,
+    /// Handles of cancelled workers that were still blocked in a request
+    /// when the next session started. They are never detached: `Drop`
+    /// joins every one of them (a live thread in an unloaded library
+    /// aborts the process).
+    zombies: Vec<JoinHandle<()>>,
 }
 
 /// A runtime that never starts a worker (tests, `voice.enabled = false`).
@@ -62,6 +70,7 @@ pub fn new_runtime(settings: VoiceSettings) -> VoiceRuntime {
         settings,
         phase: STATE_IDLE,
         text_buf: empty_cstring(),
+        taken_buf: empty_cstring(),
         has_text: false,
         answer_buf: empty_cstring(),
         transcript_buf: empty_cstring(),
@@ -69,6 +78,7 @@ pub fn new_runtime(settings: VoiceSettings) -> VoiceRuntime {
         signals: None,
         rx: None,
         handle: None,
+        zombies: Vec::new(),
     }
 }
 
@@ -117,6 +127,13 @@ pub fn start(runtime: &mut VoiceRuntime, surrounding: Option<&str>, cursor: u32)
         return runtime.phase;
     }
     reap_finished(runtime);
+    // A cancelled worker may still be blocked in its in-flight request
+    // (ASR up to its timeout, LLM up to the final timeout). Keep its
+    // handle: overwriting it would detach the thread, and a detached
+    // thread in an unloaded library aborts the process. `Drop` joins it.
+    if let Some(old) = runtime.handle.take() {
+        runtime.zombies.push(old);
+    }
     runtime.answer_buf = empty_cstring();
     runtime.transcript_buf = empty_cstring();
     runtime.last_error_buf = empty_cstring();
@@ -155,6 +172,11 @@ pub fn finish(runtime: &mut VoiceRuntime) -> u32 {
     if let Some(signals) = &runtime.signals {
         signals.stop_recording();
     }
+    // The live answer belongs to the recording preview; while the final
+    // round runs the panel shows "整理中…" until the final polish round
+    // streams its first delta (a late live delta must not replace it —
+    // poll ignores `Answer` events outside `Recording`).
+    runtime.answer_buf = empty_cstring();
     runtime.phase = STATE_FINALIZING;
     runtime.phase
 }
@@ -174,12 +196,14 @@ pub fn polish_hotkey(runtime: &VoiceRuntime) -> (u32, u32) {
 /// Polish hotkey press (`ctrl+1` by default): toggles LLM polish for the
 /// running recording — every live ASR round and the final round then run
 /// one stateless polish request, unarmed the model is never called.
-/// Returns the new armed flag (0/1); outside `Recording`, or without an
-/// LLM client, it is a no-op returning 0. Disarming drops the live
-/// answer at once so the panel falls back to the raw transcript.
+/// Returns the new armed flag (0/1). Outside `Recording`, or without an
+/// LLM client, it is a no-op returning the *current* armed value (always
+/// 0 while idle; the running session's flag while finalizing). Disarming
+/// drops the live answer at once so the panel falls back to the raw
+/// transcript.
 pub fn polish(runtime: &mut VoiceRuntime) -> u32 {
     if runtime.phase != STATE_RECORDING || runtime.settings.llm.is_none() {
-        return 0;
+        return polish_armed(runtime);
     }
     let Some(signals) = runtime.signals.as_ref() else {
         return 0;
@@ -224,25 +248,43 @@ pub fn cancel(runtime: &mut VoiceRuntime) -> u32 {
     STATE_IDLE
 }
 
-/// Drains the worker. `Answer` events refresh [`answer_text`] /
-/// [`transcript_text`] while recording; the one `Final` event returns 1
-/// exactly once and leaves the committed text in [`take_text`]. Errors
-/// are logged to the journal and enter `STATE_ERROR`.
+/// Drains the worker. Live `Answer` events refresh [`answer_text`] /
+/// [`transcript_text`] while recording, the final round's `FinalAnswer`
+/// deltas refresh them while finalizing (replacing the「整理中…」
+/// preedit); the one `Final` event returns 1 exactly once and leaves the
+/// committed text in [`take_text`]. Errors are logged to the journal and
+/// enter `STATE_ERROR`.
 pub fn poll(runtime: &mut VoiceRuntime) -> u32 {
     reap_finished(runtime);
     while let Some(rx) = runtime.rx.as_ref() {
         match rx.try_recv() {
             Ok(VoiceEvent::Answer { transcript, answer }) => {
-                runtime.transcript_buf = to_cstring(&transcript);
-                // A live answer only counts while polish is armed: a
-                // stream that started before the user disarmed must not
-                // bring the model's text back.
+                // Live answers belong to the recording preview only.
+                // While finalizing the panel shows "整理中…", so a late
+                // delta from the stopped live round is dropped here.
+                if runtime.phase == STATE_RECORDING {
+                    runtime.transcript_buf = to_cstring(&transcript);
+                    // A live answer only counts while polish is armed: a
+                    // stream that started before the user disarmed must
+                    // not bring the model's text back.
+                    let armed = runtime.signals.as_ref().is_some_and(|s| s.polish());
+                    runtime.answer_buf = if armed {
+                        to_cstring(&answer)
+                    } else {
+                        empty_cstring()
+                    };
+                }
+            }
+            Ok(VoiceEvent::FinalAnswer { transcript, answer }) => {
+                // The final polish round streams while the panel shows
+                // "整理中…": every delta replaces it. The round only runs
+                // armed and disarm is impossible outside recording, so an
+                // unarmed runtime never shows this text.
                 let armed = runtime.signals.as_ref().is_some_and(|s| s.polish());
-                runtime.answer_buf = if armed {
-                    to_cstring(&answer)
-                } else {
-                    empty_cstring()
-                };
+                if armed {
+                    runtime.transcript_buf = to_cstring(&transcript);
+                    runtime.answer_buf = to_cstring(&answer);
+                }
             }
             Ok(VoiceEvent::Final(result)) => {
                 let mut failed = None;
@@ -265,7 +307,16 @@ pub fn poll(runtime: &mut VoiceRuntime) -> u32 {
                 break;
             }
             Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => cleanup(runtime),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // The worker only exits without a `Final` when it panicked
+                // (a cancelled runtime has already dropped `rx` and never
+                // reaches this branch). Say so instead of silently going
+                // idle.
+                let context = "voice worker exited unexpectedly";
+                eprintln!("ior: voice: {context}");
+                cleanup(runtime);
+                note_error(runtime, context);
+            }
         }
     }
     u32::from(runtime.has_text)
@@ -289,10 +340,22 @@ pub fn last_error(runtime: &VoiceRuntime) -> &str {
 }
 
 /// The finished text; call only after `poll` returned 1. One-shot: the
-/// ready flag is cleared, the buffer stays until the next result.
+/// ready flag is cleared and the text moves to a hand-out buffer, so a
+/// second call returns "" until the next `Final`. The pointer returned
+/// through the C ABI stays valid until the next `ior_*` call, in the
+/// not-ready case too: it is the engine-owned empty buffer, never a
+/// literal or a dangling pointer.
 pub fn take_text(runtime: &mut VoiceRuntime) -> &str {
+    if !runtime.has_text {
+        // Same ownership and lifetime as a real result: the engine-owned
+        // empty CString (the shell copies before the next `ior_*` call).
+        runtime.text_buf = empty_cstring();
+        return runtime.text_buf.to_str().unwrap_or("");
+    }
     runtime.has_text = false;
-    runtime.text_buf.to_str().unwrap_or("")
+    std::mem::swap(&mut runtime.text_buf, &mut runtime.taken_buf);
+    runtime.text_buf = empty_cstring();
+    runtime.taken_buf.to_str().unwrap_or("")
 }
 
 /// The polish system prompt: the configured override or the built-in
@@ -304,6 +367,9 @@ fn build_system_prompt(settings: &VoiceSettings) -> String {
 /// Reaps a worker whose channel is gone (cancelled). Non-blocking: a
 /// live worker is checked again on the next poll.
 fn reap_finished(runtime: &mut VoiceRuntime) {
+    // Cancelled workers that exited since the last look are released
+    // here, so a cancel/restart loop does not pile handles up to `Drop`.
+    runtime.zombies.retain(|handle| !handle.is_finished());
     if runtime.rx.is_none() && runtime.handle.is_some() {
         let finished = runtime
             .handle
@@ -360,6 +426,9 @@ impl Drop for VoiceRuntime {
         // cancelled; worst case one in-flight HTTP request times out.
         cancel(self);
         if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        for handle in self.zombies.drain(..) {
             let _ = handle.join();
         }
     }

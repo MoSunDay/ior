@@ -11,6 +11,7 @@ use super::worker::{self, VoiceEvent, WorkerSignals};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use voice::asr::{self, AsrSettings};
 use voice::capture;
 use voice::context;
@@ -33,6 +34,53 @@ struct LiveShared {
     busy: AtomicBool,
     fails: AtomicU32,
     degraded: AtomicBool,
+}
+
+/// Handles of the live-round threads. Dropping joins every one: a live
+/// round blocked in HTTP must not outlive the worker (or the library).
+struct LiveThreads(Mutex<Vec<JoinHandle<()>>>);
+
+impl LiveThreads {
+    fn new() -> Self {
+        LiveThreads(Mutex::new(Vec::new()))
+    }
+
+    fn push(&self, handle: JoinHandle<()>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(handle);
+    }
+
+    fn join_all(&self) {
+        for handle in self
+            .0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .drain(..)
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LiveThreads {
+    fn drop(&mut self) {
+        self.join_all();
+    }
+}
+
+/// Everything a live round needs from the capture thread: the
+/// partial-window engine, the preview state, the worker signals, the
+/// registry that joins the rounds before the worker returns, the system
+/// prompt and the event sender.
+struct LiveRounds {
+    remote: Arc<AsrSettings>,
+    shared: Arc<LiveShared>,
+    signals: Arc<WorkerSignals>,
+    threads: LiveThreads,
+    system: String,
+    tx: Sender<VoiceEvent>,
 }
 
 /// Live worker body. Returns the final committed text; `tx` receives
@@ -59,14 +107,21 @@ pub(crate) fn run(
         return worker::transcribe_stream(settings, &stream, signals, "", system, Some(tx));
     };
     remote.timeout_ms = partial_timeout_ms(remote.timeout_ms, settings.live_interval_ms);
-    let remote = Arc::new(remote);
-    let shared = Arc::new(LiveShared::default());
+    let rounds = LiveRounds {
+        remote: Arc::new(remote),
+        shared: Arc::new(LiveShared::default()),
+        signals: Arc::clone(signals),
+        threads: LiveThreads::new(),
+        system: system.to_string(),
+        tx: tx.clone(),
+    };
     let stream = capture::read_live(
         &mut recorder,
         worker::max_capture_bytes(settings),
         interval_bytes(settings),
         Some(&|| signals.stopped()),
         |stream| {
+            let shared = &rounds.shared;
             if signals.cancelled()
                 || shared.degraded.load(Ordering::Relaxed)
                 || shared.busy.swap(true, Ordering::Relaxed)
@@ -74,7 +129,7 @@ pub(crate) fn run(
                 return;
             }
             let spawn = match stream_to_wav(stream, settings.sample_rate) {
-                Some(wav) => spawn_live_round(settings, system, &remote, &shared, signals, wav, tx),
+                Some(wav) => spawn_live_round(&rounds, settings, wav),
                 None => {
                     shared.busy.store(false, Ordering::Relaxed);
                     Ok(())
@@ -89,12 +144,20 @@ pub(crate) fn run(
     .map_err(|err| format!("capture read: {err}"))?;
     drop(recorder); // kill + reap even on error paths
     let prompt = final_prompt(
-        &shared.transcript.lock().unwrap_or_else(|e| e.into_inner()),
+        &rounds
+            .shared
+            .transcript
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
         &stream,
         settings.sample_rate,
         settings.context_chars as usize,
     );
-    worker::transcribe_stream(settings, &stream, signals, &prompt, system, Some(tx))
+    let result = worker::transcribe_stream(settings, &stream, signals, &prompt, system, Some(tx));
+    // Join the live rounds before the worker returns: they are the only
+    // threads this module spawns, and none may survive the library.
+    rounds.threads.join_all();
+    result
 }
 
 /// One background live round: trailing-window ASR -> shared transcript
@@ -102,23 +165,19 @@ pub(crate) fn run(
 /// released on every path, so a panic inside the thread would only cost
 /// the gate (the session still finalizes normally).
 fn spawn_live_round(
+    rounds: &LiveRounds,
     settings: &VoiceSettings,
-    system: &str,
-    remote: &Arc<AsrSettings>,
-    shared: &Arc<LiveShared>,
-    signals: &Arc<WorkerSignals>,
     wav: Vec<u8>,
-    tx: &Sender<VoiceEvent>,
 ) -> std::io::Result<()> {
-    let remote = Arc::clone(remote);
-    let shared = Arc::clone(shared);
-    let signals = Arc::clone(signals);
-    let tx = tx.clone();
-    let system = system.to_string();
+    let remote = Arc::clone(&rounds.remote);
+    let shared = Arc::clone(&rounds.shared);
+    let signals = Arc::clone(&rounds.signals);
+    let tx = rounds.tx.clone();
+    let system = rounds.system.clone();
     let llm = settings.llm.clone();
     let context_chars = settings.context_chars as usize;
     let interval_ms = settings.live_interval_ms;
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("ior-voice-live".to_string())
         .spawn(move || {
             let LiveShared {
@@ -132,6 +191,7 @@ fn spawn_live_round(
                 &transcript.lock().unwrap_or_else(|e| e.into_inner()),
                 context_chars,
             );
+            let mut asr_ok = true;
             let heard = match asr::transcribe_with_prompt(&remote, &wav, &prompt) {
                 Ok(text) => {
                     let text = worker::simplify_transcript(&text);
@@ -140,6 +200,7 @@ fn spawn_live_round(
                     text
                 }
                 Err(err) => {
+                    asr_ok = false;
                     // Two consecutive failures = the live endpoint is
                     // down: say so once, stop hammering it, and keep the
                     // last transcript for the final decode.
@@ -154,8 +215,10 @@ fn spawn_live_round(
                 }
             };
             // One stateless polish request per live round (system prompt
-            // + current transcript, no history) — only while armed.
-            if signals.polish() && !heard.is_empty() {
+            // + current transcript, no history) — only while armed and
+            // only when this round's ASR produced the transcript: a
+            // failed round must not polish stale audio.
+            if asr_ok && signals.polish() && !heard.is_empty() {
                 if let Some(client) = &llm {
                     let session =
                         llm::session::with_transcript(&llm::session::new(&system), &heard);
@@ -191,8 +254,9 @@ fn spawn_live_round(
                 answer: shown.clone(),
             });
             busy.store(false, Ordering::Relaxed);
-        })
-        .map(|_| ())
+        })?;
+    rounds.threads.push(handle);
+    Ok(())
 }
 
 /// The first remote engine on the chain, or `None` when the chain is

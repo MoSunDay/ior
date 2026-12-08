@@ -33,8 +33,9 @@
 //! `ior_engine_voice_polish` armed it — leaves the text for
 //! `take_text`. `cancel` (Escape, focus loss) aborts the session
 //! without committing. `poll` returns 1 exactly once per finished
-//! session, then `take_text` hands out the text (UTF-8,
-//! NUL-terminated, valid until the next `ior_*` call). While recording,
+//! session, then `take_text` hands out the text one-shot (a second call
+//! returns ""; UTF-8, NUL-terminated, valid until the next `ior_*`
+//! call). While recording,
 //! `partial_text` is the current best answer (empty unless polish is
 //! armed; the panel preedit) and
 //! `transcript_text` the raw transcript (the aux line); both are
@@ -164,7 +165,9 @@ pub unsafe extern "C" fn ior_engine_voice_poll(engine: *mut IorEngine) -> u32 {
     as_mut(engine).map_or(0, |e| voice::poll(&mut e.voice))
 }
 
-/// Takes the finished text ("" when none; never null).
+/// Takes the finished text, one-shot: the first call after `poll`
+/// returned 1 hands it out, later calls return "" until the next final
+/// result (never null).
 ///
 /// # Safety
 ///

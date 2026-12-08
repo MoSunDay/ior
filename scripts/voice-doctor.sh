@@ -203,9 +203,9 @@ fi
 # only when armed with the polish hotkey). Its failure never blocks voice
 # input (the raw transcript is committed), so this is a warning, not a FAIL.
 LLM_ENDPOINT="$(section_endpoint 'llm')"
-LLM_ENDPOINT="${LLM_ENDPOINT:-http://node02:8001/v1/chat/completions}"
+LLM_ENDPOINT="${LLM_ENDPOINT:-http://node04:8081/v1/chat/completions}"
 LLM_MODEL="$(section_value llm model)"
-LLM_MODEL="${LLM_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+LLM_MODEL="${LLM_MODEL:-Qwen3.8-27B}"
 LLM_NO_THINK="$(section_value llm disable_thinking)"
 LLM_USABLE=0
 llm_base="$(printf '%s\n' "$LLM_ENDPOINT" | sed -n 's#\(http://[^/]*\).*#\1#p')"

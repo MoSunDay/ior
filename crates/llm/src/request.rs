@@ -78,6 +78,15 @@ impl ChatRequest {
     }
 }
 
+/// True for the server-sent-event `[DONE]` sentinel line. A stream that
+/// ends without it was cut short (server crash, proxy timeout) and its
+/// text must not be treated as a complete answer.
+pub fn is_done(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("data:")
+        .is_some_and(|payload| payload.trim() == "[DONE]")
+}
+
 /// Extracts `choices[0].delta.content` from one server-sent-event
 /// `data:` line. `None` for the `[DONE]` sentinel, non-content events and
 /// empty deltas; `reasoning_content` never matches.
@@ -258,6 +267,9 @@ mod tests {
         let line = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"...\",\"content\":\"你好\"}}]}";
         assert_eq!(parse_delta(line).unwrap(), "你好");
         assert_eq!(parse_delta("data: [DONE]"), None);
+        assert!(is_done("data: [DONE]"));
+        assert!(is_done("data: [DONE]\n"));
+        assert!(!is_done("data: {\"choices\":[]}"));
         assert_eq!(
             parse_delta("data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}"),
             None

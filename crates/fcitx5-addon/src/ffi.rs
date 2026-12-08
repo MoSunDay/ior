@@ -29,10 +29,10 @@
 //! uint32_t   ior_engine_abi_version(void);
 //! ```
 //!
-//! 19 exported symbols in total, plus the 12 `ior_engine_voice_*`
-//! symbols in [`crate::ffi_voice`], the 2 full-width symbols in
-//! [`crate::ffi_width`] and the 1 deletion symbol in
-//! [`crate::ffi_userdict`] (34 overall; ABI is at version 3).
+//! 19 exported symbols in total, plus the 17 `ior_engine_voice_*` symbols
+//! (12 in [`crate::ffi_voice`], 5 in [`crate::ffi_voice_polish`]), the 2
+//! full-width symbols in [`crate::ffi_width`] and the 1 deletion symbol
+//! in [`crate::ffi_userdict`] (39 overall; ABI is at version 3).
 //!
 //! # Contract
 //!
@@ -201,7 +201,7 @@ fn bytes_to_path(bytes: &[u8]) -> PathBuf {
 /// mode pair (`ascii_mode`/`set_ascii_mode`), page-scoped candidate
 /// exposure and the Shift/Page keysyms; the `userdb_save`/`userdb_load`/
 /// `userdb_decay` trio and `candidate_delete` were additive v2 changes.
-/// v3 breaks the voice family: hold-to-talk sessions replace
+/// v3 breaks the voice family: toggle sessions replace
 /// `voice_toggle`/`voice_stop`/`voice_hotkey_mode` with
 /// `voice_start`/`voice_finish`, and `voice_transcript_text` is new.
 #[no_mangle]

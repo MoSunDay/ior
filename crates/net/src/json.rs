@@ -75,6 +75,45 @@ pub fn extract_string_fields(text: &str, key: &str) -> Vec<String> {
     out
 }
 
+/// True when the document has an entry named `key`, whatever its value
+/// type (`"error": {...}` is an entry although it holds no string). Key
+/// mentions inside other strings never match.
+pub fn has_key(text: &str, key: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = format!("\"{key}\"");
+    let needle = needle.as_bytes();
+    let mut idx = 0;
+    let mut in_string = false;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        if in_string {
+            if byte == b'\\' {
+                idx += 2; // skip escaped char
+                continue;
+            }
+            if byte == b'"' {
+                in_string = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if byte == b'"' {
+            if bytes[idx..].starts_with(needle) && opens_object_entry(bytes, idx) {
+                let mut after = idx + needle.len();
+                while after < bytes.len() && matches!(bytes[after], b' ' | b'\t' | b'\n' | b'\r') {
+                    after += 1;
+                }
+                if after < bytes.len() && bytes[after] == b':' {
+                    return true;
+                }
+            }
+            in_string = true;
+        }
+        idx += 1;
+    }
+    false
+}
+
 /// The needle must open an object entry, i.e. the previous non-whitespace
 /// byte is `{`, `,` or `[` — rejects accidental substrings of longer
 /// names (`reasoning_content` for a `content` lookup).
@@ -221,6 +260,19 @@ mod tests {
         );
         assert_eq!(extract_string_fields(body, "object"), vec!["list", "model"]);
         assert!(extract_string_fields(body, "missing").is_empty());
+    }
+
+    #[test]
+    fn has_key_sees_entries_of_any_value_type() {
+        let nested = r#"{"error":{"message":"audio too short","type":"invalid"}}"#;
+        assert!(has_key(nested, "error"));
+        assert!(!has_key(nested, "text"));
+        assert!(has_key(r#"{"error" : "nope"}"#, "error"));
+        // A key named inside a string value, a longer name sharing the
+        // prefix, or a bare literal without a colon is not an entry.
+        assert!(!has_key(r#"{"text":"say \"error\" loudly"}"#, "error"));
+        assert!(!has_key(r#"{"error_code":1}"#, "error"));
+        assert!(!has_key(r#"{"error" }"#, "error"));
     }
 
     #[test]

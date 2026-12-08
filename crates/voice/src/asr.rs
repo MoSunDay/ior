@@ -34,6 +34,27 @@ pub fn transcribe(settings: &AsrSettings, wav: &[u8]) -> Result<String, String> 
     transcribe_with_prompt(settings, wav, "")
 }
 
+/// The detail of an error envelope sent under a 200 status: OpenAI's
+/// `{"error": "..."}` / `{"error": {"message": "..."}}` or vLLM's
+/// `{"object": "error", "message": "..."}`. `None` for anything else.
+///
+/// A heuristic by design: a dictated transcript that itself is such an
+/// error object is reported as a failure instead of being committed — a
+/// gateway error string reaching the screen is the worse outcome.
+/// `net::http` does not expose `Content-Type` yet.
+fn error_envelope(body: &str) -> Option<String> {
+    let is_error = json::has_key(body, "error")
+        || json::extract_string_field(body, "object").as_deref() == Some("error");
+    if !is_error {
+        return None;
+    }
+    Some(
+        json::extract_string_field(body, "error")
+            .or_else(|| json::extract_string_field(body, "message"))
+            .unwrap_or_else(|| body.to_string()),
+    )
+}
+
 /// Like [`transcribe`], with an optional recent-transcript `prompt`.
 /// vLLM >= 0.24 consumes it for decoder context; older compatible
 /// servers accept the field and ignore it. Empty prompts are omitted.
@@ -46,9 +67,14 @@ pub fn transcribe_with_prompt(
     let boundary = make_boundary();
     let mut fields = vec![
         ("model".to_string(), settings.model.clone()),
-        ("language".to_string(), settings.language.clone()),
         ("response_format".to_string(), "text".to_string()),
     ];
+    // `language = "auto"` is not an ISO code; vLLM answers 400. Omitting
+    // the field lets the server detect the language itself.
+    let language = settings.language.trim();
+    if !language.is_empty() && !language.eq_ignore_ascii_case("auto") {
+        fields.push(("language".to_string(), language.to_string()));
+    }
     if !prompt.trim().is_empty() {
         fields.push(("prompt".to_string(), prompt.trim().to_string()));
     }
@@ -72,10 +98,17 @@ pub fn transcribe_with_prompt(
     // envelope; fall back to pulling `text` out of it.
     let body = response.body.trim();
     let text = if body.starts_with('{') {
+        // Only a real envelope with a "text" field is JSON; a transcript
+        // that merely starts with `{` must survive as plain text. An
+        // `error` envelope some gateways answer with under 200 is a
+        // failure: returned as text it would win the chain ("first
+        // non-empty transcript") and be committed.
+        if let Some(envelope) = error_envelope(body) {
+            return Err(format!("asr http 200 error envelope: {envelope}"));
+        }
         json::extract_string_field(body, "text")
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+            .map(|text| text.trim().to_string())
+            .unwrap_or_else(|| body.to_string())
     } else {
         body.to_string()
     };
@@ -406,6 +439,92 @@ mod tests {
         std::env::set_var("IOR_ASR_TEST_KEY", "from-env");
         assert_eq!(transcribe(&remote, b"RIFF").unwrap(), "ok");
         std::env::remove_var("IOR_ASR_TEST_KEY");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn transcribe_omits_the_auto_language_hint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut got = vec![0u8; 65_536];
+            let n = sock.read(&mut got).expect("read");
+            let text = String::from_utf8_lossy(&got[..n]).to_string();
+            assert!(
+                !text.contains("name=\"language\""),
+                "auto must not be forwarded: {text}"
+            );
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            sock.write_all(response.as_bytes()).expect("write");
+        });
+        let mut remote = settings(&format!("http://127.0.0.1:{port}/v1/audio/transcriptions"));
+        remote.language = "auto".to_string();
+        assert_eq!(transcribe(&remote, b"RIFF").unwrap(), "ok");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn an_error_envelope_under_200_is_a_failure() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for body in [
+                r#"{"error":{"message":"audio too short","type":"invalid_request_error"}}"#,
+                r#"{"object":"error","message":"audio could not be decoded","code":400}"#,
+            ] {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut got = vec![0u8; 65_536];
+                let _ = sock.read(&mut got);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(response.as_bytes()).expect("write");
+            }
+        });
+        for detail in ["audio too short", "audio could not be decoded"] {
+            let err = transcribe(
+                &settings(&format!("http://127.0.0.1:{port}/v1/audio/transcriptions")),
+                b"RIFF",
+            )
+            .unwrap_err();
+            assert!(err.contains("error envelope"), "{err}");
+            assert!(err.contains(detail), "{err}");
+        }
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn a_transcript_starting_with_a_brace_is_plain_text() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut got = vec![0u8; 65_536];
+            let _ = sock.read(&mut got);
+            let body = "{代码}开始";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(response.as_bytes()).expect("write");
+        });
+        let result = transcribe(
+            &settings(&format!("http://127.0.0.1:{port}/v1/audio/transcriptions")),
+            b"RIFF",
+        );
+        assert_eq!(result.unwrap(), "{代码}开始");
         server.join().expect("server thread");
     }
 
