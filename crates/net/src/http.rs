@@ -4,9 +4,10 @@
 //! byte builders and response parsing is a pure function, so both are
 //! unit-testable without a server.
 
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Parsed `http://host[:port]/path` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +53,7 @@ pub fn parse_url(url: &str) -> Result<Url, String> {
 }
 
 /// One POST request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Post {
     /// Target URL (http:// only).
     pub url: Url,
@@ -62,8 +63,31 @@ pub struct Post {
     pub headers: Vec<(String, String)>,
     /// Body bytes.
     pub body: Vec<u8>,
-    /// Connect/read/write timeout per operation, in milliseconds.
+    /// Whole-exchange budget in milliseconds: connect, headers and body
+    /// together (single reads wait at most 200 ms so callers can poll
+    /// `should_stop` between chunks).
     pub timeout_ms: u64,
+}
+
+/// Manual `Debug`: header values (e.g. `Authorization: Bearer ...`) and
+/// the body never reach the output — only header names and a body length.
+impl fmt::Debug for Post {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Post")
+            .field("url", &self.url)
+            .field("content_type", &self.content_type)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("body_len", &self.body.len())
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 /// An HTTP response: status code plus decoded body (UTF-8, lossy).
@@ -88,13 +112,70 @@ pub fn post(req: &Post) -> Result<Response, String> {
 /// status and the body received so far; errors carry a short `what failed`
 /// prefix for the journal.
 pub fn post_stream(req: &Post, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result<Response, String> {
+    post_stream_until(req, on_body, &mut || false)
+}
+
+/// Longest single read wait. The deadline is re-checked between reads, so
+/// a stalled server costs at most this much beyond the budget and
+/// `should_stop` is honored even when no bytes arrive.
+const READ_POLL: Duration = Duration::from_millis(200);
+
+/// Absolute end of one request's budget.
+fn deadline_after(timeout_ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(timeout_ms.max(1))
+}
+
+/// Budget left for one request; errors once it is spent.
+fn budget_left(deadline: Instant, timeout_ms: u64) -> Result<Duration, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(timed_out(timeout_ms));
+    }
+    Ok(remaining)
+}
+
+/// Read timeout for the next read: the remaining budget capped at
+/// [`READ_POLL`]; the deadline is re-checked between reads.
+fn read_wait(deadline: Instant, timeout_ms: u64) -> Result<Duration, String> {
+    Ok(budget_left(deadline, timeout_ms)?.min(READ_POLL))
+}
+
+fn timed_out(timeout_ms: u64) -> String {
+    format!("asr recv: timed out after {timeout_ms} ms")
+}
+
+fn is_would_block(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Streams a POST response: `on_body` receives each decoded body chunk as
+/// it arrives (chunked transfer coding or `Content-Length`), and returning
+/// `false` stops reading early (the connection is dropped). `should_stop`
+/// is polled between reads, so cancellation interrupts a stalled server
+/// instead of waiting for the read timeout. The whole exchange is bounded
+/// by `timeout_ms` (connect + headers + body). A body that ends before its
+/// declared length, or a malformed chunked body, is an error — a truncated
+/// answer must never be mistaken for a complete one. Returns the status
+/// and the body received so far; errors carry a short `what failed`
+/// prefix for the journal.
+pub fn post_stream_until(
+    req: &Post,
+    on_body: &mut dyn FnMut(&[u8]) -> bool,
+    should_stop: &mut dyn FnMut() -> bool,
+) -> Result<Response, String> {
     let request = build_request_bytes(&req.url, &req.content_type, &req.headers, &req.body);
+    let deadline = deadline_after(req.timeout_ms);
     let addr = (req.url.host.as_str(), req.url.port)
         .to_socket_addrs()
         .map_err(|err| format!("asr dns {}: {err}", req.url.host))?
         .next()
         .ok_or_else(|| format!("asr host {} resolved to nothing", req.url.host))?;
-    let timeout = Duration::from_millis(req.timeout_ms);
+    // Connect within what is left of the budget; DNS resolution above
+    // is the one step outside it.
+    let timeout = budget_left(deadline, req.timeout_ms)?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|err| format!("asr connect {addr}: {err}"))?;
     stream
@@ -113,10 +194,23 @@ pub fn post_stream(req: &Post, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result
         if let Some(idx) = find_subslice(&raw, b"\r\n\r\n") {
             break idx + 4;
         }
+        if should_stop() {
+            return Err("asr recv: stopped before headers".to_string());
+        }
+        let wait = read_wait(deadline, req.timeout_ms)?;
+        stream
+            .set_read_timeout(Some(wait))
+            .map_err(|err| format!("asr socket: {err}"))?;
         match stream.read(&mut chunk) {
             Ok(0) => return Err("asr recv: closed before headers".to_string()),
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if is_would_block(&err) => {
+                if Instant::now() >= deadline {
+                    return Err(timed_out(req.timeout_ms));
+                }
+                continue;
+            }
             Err(err) => return Err(format!("asr recv: {err}")),
         }
     };
@@ -125,26 +219,73 @@ pub fn post_stream(req: &Post, on_body: &mut dyn FnMut(&[u8]) -> bool) -> Result
     let (status, content_length, chunked) = parse_head(head)?;
     let mut decoder = BodyDecoder::new(chunked, content_length);
     let mut body = Vec::new();
-    let rest = &raw[header_end..];
-    if !rest.is_empty() && !decoder.feed(rest, on_body, &mut body) {
-        return Ok(finish_body(status, body));
-    }
-    if !decoder.is_complete() {
-        loop {
+    let callback_stopped = std::cell::Cell::new(false);
+    let mut stopped = false;
+    {
+        let mut wrapped = |bytes: &[u8]| -> bool {
+            let keep_going = on_body(bytes);
+            if !keep_going {
+                callback_stopped.set(true);
+            }
+            keep_going
+        };
+        let rest = &raw[header_end..];
+        let mut read_more = true;
+        if !rest.is_empty() && !decoder.feed(rest, &mut wrapped, &mut body) {
+            read_more = false;
+        }
+        while read_more && !decoder.is_complete() && !callback_stopped.get() {
+            if should_stop() {
+                stopped = true;
+                break;
+            }
+            let wait = read_wait(deadline, req.timeout_ms)?;
+            stream
+                .set_read_timeout(Some(wait))
+                .map_err(|err| format!("asr socket: {err}"))?;
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if !decoder.feed(&chunk[..n], on_body, &mut body) {
-                        break;
-                    }
-                    if decoder.is_complete() {
+                    if !decoder.feed(&chunk[..n], &mut wrapped, &mut body) {
                         break;
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if is_would_block(&err) => {
+                    if Instant::now() >= deadline {
+                        return Err(timed_out(req.timeout_ms));
+                    }
+                    continue;
+                }
                 Err(err) => return Err(format!("asr recv: {err}")),
             }
         }
+    }
+    if decoder.is_malformed() {
+        return Err("asr recv: malformed chunked body".to_string());
+    }
+    // A caller-requested stop is not a truncation: the partial body is
+    // exactly what the caller asked for.
+    if stopped || callback_stopped.get() {
+        return Ok(finish_body(status, body));
+    }
+    if !decoder.is_complete() {
+        if chunked {
+            return Err(format!(
+                "asr recv: closed mid-chunked-body ({} bytes)",
+                body.len()
+            ));
+        }
+        if let Some(len) = content_length {
+            if body.len() < len {
+                return Err(format!(
+                    "asr recv: closed before content-length ({} of {len})",
+                    body.len()
+                ));
+            }
+        }
+        // Neither chunked nor a length: EOF is the body delimiter, so the
+        // body is complete by definition.
     }
     Ok(finish_body(status, body))
 }
@@ -194,6 +335,9 @@ struct BodyDecoder {
     remaining: usize,
     buf: Vec<u8>,
     done: bool,
+    /// A chunk-size line failed to parse: the body is corrupt, not
+    /// merely incomplete.
+    malformed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,11 +356,16 @@ impl BodyDecoder {
             remaining: 0,
             buf: Vec::new(),
             done: false,
+            malformed: false,
         }
     }
 
     fn is_complete(&self) -> bool {
         self.done
+    }
+
+    fn is_malformed(&self) -> bool {
+        self.malformed
     }
 
     /// Feeds raw body bytes; returns `false` to stop reading.
@@ -263,6 +412,7 @@ impl BodyDecoder {
                         .trim();
                     let Ok(size) = usize::from_str_radix(size_text, 16) else {
                         self.done = true;
+                        self.malformed = true;
                         return false;
                     };
                     self.buf.drain(..line_end + 2);
@@ -339,12 +489,13 @@ pub fn get(url: &Url, headers: &[(String, String)], timeout_ms: u64) -> Result<R
 
 /// Connects, writes `request`, reads until a complete response parses.
 fn exchange(url: &Url, request: &[u8], timeout_ms: u64) -> Result<Response, String> {
+    let deadline = deadline_after(timeout_ms);
     let addr = (url.host.as_str(), url.port)
         .to_socket_addrs()
         .map_err(|err| format!("asr dns {}: {err}", url.host))?
         .next()
         .ok_or_else(|| format!("asr host {} resolved to nothing", url.host))?;
-    let timeout = Duration::from_millis(timeout_ms);
+    let timeout = budget_left(deadline, timeout_ms)?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|err| format!("asr connect {addr}: {err}"))?;
     stream
@@ -358,17 +509,27 @@ fn exchange(url: &Url, request: &[u8], timeout_ms: u64) -> Result<Response, Stri
         .map_err(|err| format!("asr send: {err}"))?;
     // Read to EOF (we always send Connection: close) but also stop as
     // soon as a complete response is parsable, so keep-alive servers
-    // cannot stall us until the timeout.
+    // cannot stall us until the deadline.
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         if let Ok(response) = parse_response(&raw) {
             return Ok(response);
         }
+        let wait = read_wait(deadline, timeout_ms)?;
+        stream
+            .set_read_timeout(Some(wait))
+            .map_err(|err| format!("asr socket: {err}"))?;
         match stream.read(&mut chunk) {
             Ok(0) => return parse_response(&raw),
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if is_would_block(&err) => {
+                if Instant::now() >= deadline {
+                    return Err(timed_out(timeout_ms));
+                }
+                continue;
+            }
             Err(err) => return Err(format!("asr recv: {err}")),
         }
     }
@@ -482,220 +643,5 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn get_hits_the_target_and_reads_the_response() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().expect("accept");
-            let mut got = vec![0u8; 4096];
-            let n = sock.read(&mut got).expect("read");
-            let text = String::from_utf8_lossy(&got[..n]).to_string();
-            assert!(
-                text.starts_with("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:"),
-                "{text}"
-            );
-            assert!(text.contains("Connection: close"));
-            let body = r#"{"object":"list","data":[{"id":"m"}]}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            sock.write_all(response.as_bytes()).expect("write");
-        });
-        let url = parse_url(&format!("http://127.0.0.1:{port}/v1/models")).unwrap();
-        let response = get(&url, &[], 2_000).expect("get");
-        assert_eq!(response.status, 200);
-        assert!(response.body.contains("\"id\":\"m\""));
-        server.join().expect("server thread");
-    }
-
-    #[test]
-    fn parses_urls_with_and_without_ports() {
-        assert_eq!(
-            parse_url("http://node02:8000/v1/audio/transcriptions").unwrap(),
-            Url {
-                host: "node02".into(),
-                port: 8000,
-                path: "/v1/audio/transcriptions".into()
-            }
-        );
-        assert_eq!(
-            parse_url("http://10.0.0.2/asr").unwrap(),
-            Url {
-                host: "10.0.0.2".into(),
-                port: 80,
-                path: "/asr".into()
-            }
-        );
-        assert_eq!(
-            parse_url("http://node02").unwrap().path,
-            "/",
-            "missing path defaults to /"
-        );
-        assert!(parse_url("https://node02:8000/v1").is_err());
-        assert!(parse_url("node02:8000").is_err());
-        assert!(parse_url("http://node02:notaport/").is_err());
-        assert!(parse_url("http://:8000/").is_err());
-    }
-
-    #[test]
-    fn builds_a_well_formed_post_request() {
-        let url = parse_url("http://node02:8000/v1/audio/transcriptions").unwrap();
-        let headers = vec![("Authorization".to_string(), "Bearer k".to_string())];
-        let request = build_request_bytes(&url, "audio/wav", &headers, b"RIFF");
-        let text = String::from_utf8(request.clone()).unwrap();
-        assert!(text.starts_with(
-            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: node02:8000\r\n\
-             Content-Type: audio/wav\r\nContent-Length: 4\r\nConnection: close\r\n\
-             Authorization: Bearer k\r\n\r\n"
-        ));
-        assert_eq!(&request[request.len() - 4..], b"RIFF");
-    }
-
-    #[test]
-    fn parses_content_length_and_chunked_responses() {
-        let direct = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello!!";
-        assert_eq!(
-            parse_response(direct).unwrap(),
-            Response {
-                status: 200,
-                body: "hello".into()
-            }
-        );
-
-        let chunked = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n\
-                       3\r\nabc\r\n5\r\n def!\r\n0\r\n\r\n";
-        assert_eq!(
-            parse_response(chunked).unwrap(),
-            Response {
-                status: 201,
-                body: "abc def!".into()
-            }
-        );
-    }
-
-    #[test]
-    fn partial_responses_error_until_complete() {
-        let partial = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nshort";
-        assert!(parse_response(partial).is_err());
-        assert!(parse_response(b"HTTP/1.1 200 OK\r\n").is_err());
-        assert!(parse_response(b"garbage\r\n\r\n").is_err());
-    }
-
-    #[test]
-    fn post_to_a_refused_port_fails_fast_with_context() {
-        // Port 1 on loopback: connection refused -> Err, not a panic.
-        let req = Post {
-            url: parse_url("http://127.0.0.1:1/v1/audio/transcriptions").unwrap(),
-            content_type: "audio/wav".into(),
-            headers: Vec::new(),
-            body: Vec::new(),
-            timeout_ms: 500,
-        };
-        let err = post(&req).unwrap_err();
-        assert!(err.contains("connect"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn body_decoder_streams_chunked_data_across_arbitrary_splits() {
-        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let mut decoder = BodyDecoder::new(true, None);
-        let mut body = Vec::new();
-        let mut seen = Vec::new();
-        {
-            let mut on_body = |chunk: &[u8]| {
-                seen.push(String::from_utf8_lossy(chunk).to_string());
-                true
-            };
-            // One byte at a time: the state machine must not assume a whole
-            // chunk-size line or chunk arrives together. Feeding the last
-            // byte of the terminating 0-chunk closes the body.
-            for byte in raw {
-                if !decoder.feed(&[*byte], &mut on_body, &mut body) {
-                    break;
-                }
-            }
-            assert!(decoder.is_complete());
-            // Further feeds are ignored after the terminating 0-chunk.
-            assert!(!decoder.feed(b"garbage", &mut on_body, &mut body));
-        }
-        assert_eq!(String::from_utf8_lossy(&body), "hello world");
-        let joined: String = seen.concat();
-        assert_eq!(joined, "hello world");
-        assert!(decoder.is_complete());
-    }
-
-    #[test]
-    fn body_decoder_stops_when_the_callback_says_so() {
-        let mut decoder = BodyDecoder::new(true, None);
-        let mut body = Vec::new();
-        let mut calls = 0;
-        let mut on_body = |_chunk: &[u8]| {
-            calls += 1;
-            false
-        };
-        assert!(!decoder.feed(b"3\r\nabc\r\n", &mut on_body, &mut body));
-        assert_eq!(calls, 1);
-        assert!(decoder.is_complete());
-    }
-
-    #[test]
-    fn body_decoder_handles_content_length_and_eof_bodies() {
-        let mut decoder = BodyDecoder::new(false, Some(5));
-        let mut body = Vec::new();
-        let mut on_body = |_: &[u8]| true;
-        assert!(decoder.feed(b"ab", &mut on_body, &mut body));
-        assert!(!decoder.feed(b"cde", &mut on_body, &mut body));
-        assert_eq!(body, b"abcde");
-
-        let mut decoder = BodyDecoder::new(false, None);
-        let mut body = Vec::new();
-        assert!(decoder.feed(b"eof", &mut on_body, &mut body));
-        assert_eq!(body, b"eof");
-    }
-
-    #[test]
-    fn post_stream_reads_chunked_sse_and_can_stop_early() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().expect("accept");
-            let mut got = vec![0u8; 4096];
-            let _ = sock.read(&mut got);
-            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-            sock.write_all(head.as_bytes()).expect("write");
-            sock.write_all(b"9\r\ndata: a\n\n\r\n").expect("write");
-            std::thread::sleep(Duration::from_millis(100));
-            sock.write_all(b"9\r\ndata: b\n\n\r\n0\r\n\r\n")
-                .expect("write");
-        });
-        let req = Post {
-            url: parse_url(&format!("http://127.0.0.1:{port}/v1/chat/completions")).unwrap(),
-            content_type: "application/json".into(),
-            headers: Vec::new(),
-            body: b"{}".to_vec(),
-            timeout_ms: 2_000,
-        };
-        let mut seen = Vec::new();
-        let response = post_stream(&req, &mut |chunk| {
-            seen.push(String::from_utf8_lossy(chunk).to_string());
-            true
-        })
-        .expect("stream");
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, "data: a\n\ndata: b\n\n");
-        assert_eq!(
-            seen,
-            vec!["data: a\n\n".to_string(), "data: b\n\n".to_string()]
-        );
-        server.join().expect("server thread");
-    }
-}
+#[path = "http_tests.rs"]
+mod http_tests;

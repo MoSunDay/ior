@@ -17,8 +17,9 @@
 //! Remaining roadmap (V2-V4): silero VAD gating, streaming bilingual
 //! ASR (sherpa-onnx zipformer), batch re-decode (whisper-rs), and a
 //! resident GPU engine slot ahead of the local CPU engine. Interaction
-//! is hold-to-talk only: one hold is one LLM session (see the addon's
-//! `voice` module); there is no toggle mode.
+//! is toggle-based: the hotkey starts a recording, the next press ends
+//! it, and `voice.polish_hotkey` toggles LLM polish while recording (see
+//! the addon's `voice` module).
 
 pub mod asr;
 pub mod capture;

@@ -18,7 +18,7 @@
                   ior_engine (Rust cdylib/staticlib)
                   └─ engine-core  纯函数引擎：切分 / 词库 / 解码 / 自学习
                           │
-                          ├── voice  语音输入: ctrl+` 一按开始、再按结束→本地 SenseVoice / node04 远端 ASR
+                          ├── voice  语音输入: ctrl+` 一按开始、再按结束→本地 SenseVoice / node02 远端 ASR
                           ├── llm    润色: 录音中 ctrl+1 开关，未开启不调用
                           └── net    零依赖 http/multipart/json + bearer 认证（api_key / api_key_env）
 ```
@@ -60,7 +60,9 @@ scripts/download_models.sh --sensevoice
 # 查看其余 V2+ 模型清单（VAD/流式/批处理）
 scripts/download_models.sh --list
 
-# node04 语音服务一键部署（vLLM + Qwen3-ASR-1.7B，ASR 18000，见 docs/NODE04-DEPLOY.md）
+# node02 语音服务一键部署（vLLM + Qwen3-ASR-1.7B，ASR 8000；现网 ASR 走这里）
+scripts/deploy-asr-node02.sh m@node02
+# node04（无 systemd、8000 被 docker 占用 → ASR 18000，见 docs/NODE04-DEPLOY.md）
 scripts/deploy-asr-node04.sh root@node04
 ```
 
@@ -119,7 +121,7 @@ an_ang = true
 
 # 语音输入（开关式）：第一次按 ctrl+` 开始录音，再按一次结束并上屏；录音中
 # ctrl+1 开关 LLM 润色（未开启则全程不调用 LLM）；Esc / 失焦取消，不上屏、
-# 不落盘。示例走 node04:vLLM Qwen3-ASR-1.7B；装好本地 SenseVoice 后可用
+# 不落盘。示例走现网 node02:vLLM Qwen3-ASR-1.7B + node04 llama.cpp 润色；装好本地 SenseVoice 后可用
 # engine="auto" 本地优先
 [voice]
 enabled = true            # false 时热键完全透传
@@ -133,7 +135,7 @@ live = true               # 实时预览转写（润色开启时含润色结果�
 live_interval_ms = 2000   # live 预览节奏，500..=10000 ms
 
 [voice.asr]               # 本地引擎链：auto = 本地 SenseVoice → 远端兜底
-engine = "remote"         # auto | sensevoice | remote（node04 固定走远端）
+engine = "remote"         # auto | sensevoice | remote（remote 固定走远端，不试本地）
 fallback = true           # 首选引擎失败后尝试下一个
 sensevoice_command = "auto"        # auto 探测 sherpa-onnx-offline；也可写显式 argv
 sensevoice_model_dir = "auto"      # auto 探测 $XDG_DATA_HOME/ior/models/sensevoice-small
@@ -142,17 +144,18 @@ timeout_ms = 20000
 
 [asr]                     # 远端转写（OpenAI 兼容 /v1/audio/transcriptions；原 [llm.asr] 已弃用）
 protocol = "openai"       # 目前仅支持 openai
-endpoint = "http://node04:18000/v1/audio/transcriptions"  # 完整 URL，仅 http://
-model = "Qwen/Qwen3-ASR-1.7B"  # 也可 "auto"；4B 型号不存在，只有 0.6B/1.7B
+endpoint = "http://node02:8000/v1/audio/transcriptions"  # 完整 URL，仅 http://；node04 部署则为 http://node04:18000/...
+model = "auto"            # "auto" 启动时探测 /v1/models（现网 → Qwen/Qwen3-ASR-1.7B）；也可写具体 id（0.6B/1.7B，无 4B）
+language = "zh"           # ISO 639-1 语言提示；留空或 "auto" = 请求不带 language 字段（vLLM 对 "auto" 返回 400）
+timeout_ms = 15000        # 单次转写的整体预算（连接 + 响应体一起计），默认 5000；live 预览轮压到 ≤ max(3×live_interval_ms, 2000)
 api_key = ""              # 可直接写密钥（空 = 不用）；非空时优先于 api_key_env，只放本地文件
 api_key_env = "IOR_ASR_API_KEY"  # 密钥环境变量名；无鉴权内网则不设该变量
-# node02 现有服务则用 http://node02:8000/v1/audio/transcriptions
 
 [llm]                     # 润色（OpenAI 兼容 chat/completions），默认开；失败降级为原文转写
 enabled = true            # false 时 ctrl+1 无效、面板无润色提示
 protocol = "openai"       # 目前仅支持 openai
-endpoint = "http://node02:8081/v1/chat/completions"   # node02 Ollama（OpenAI 兼容）
-model = "/data/llm/models/Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf"  # Ollama 全路径 id
+endpoint = "http://node04:8081/v1/chat/completions"   # node04 llama.cpp llama-server（OpenAI 兼容）
+model = "Qwen3.8-27B"     # Ollama 须填 gguf 全路径 id
 api_key = ""              # 可直接写密钥（空 = 不用）；非空时优先于 api_key_env，只放本地文件
 api_key_env = "IOR_LLM_API_KEY"  # 无鉴权内网则不设该环境变量
 timeout_ms = 30000        # 润色超时，100..=600000
@@ -181,13 +184,12 @@ chat-completions（一条 system prompt + 当前转写，无历史、无光标�
 记 journal、保留上一条润色），面板 preedit 显示润色结果（未润色则显示转写），
 aux 行显示「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 · Esc 取消」。再按一次
 `` ctrl+` `` 结束录音：对**完整**录音重新转写（live 只看尾部 30 s，长录音不丢
-开头）→（已开启润色则）一轮润色 → 上屏；润色失败则上屏原文转写。松开热键
-不再结束录音（50 ms 宽限只用来吞 X11 自动重复的 release+press 对）。不按
-`ctrl+1` 就全程不调用 LLM，原文直接上屏；润色是持续模式，开启后直到再按一次
-或会话结束。Esc、失焦取消整个会话，不上屏；`max_duration_ms` 到点自动结束并
-上屏（安全阀）。本地 SenseVoice 每次调用都要重载模型，不参与 live 轮；
-`voice.live = false` 时无预览，`ctrl+1` 只为最终轮预置润色。任何路径都不
-落盘。
+开头）→（已开启润色则）一轮润色 → 上屏；润色失败则清空预览、上屏原文转写。
+松开热键不再结束录音（50 ms 宽限只用来吞 X11 自动重复的 release+press 对）。
+不按 `ctrl+1` 就全程不调用 LLM，原文直接上屏；润色是持续模式，开启后直到
+再按一次或会话结束。Esc、失焦取消整个会话，不上屏；`max_duration_ms` 到点自动
+结束并上屏（安全阀）。本地 SenseVoice 每次调用都要重载模型，不参与 live 轮；
+`voice.live = false` 时无预览，`ctrl+1` 只为最终轮预置润色。任何路径都不落盘。
 
 **鉴权与安全**：`[asr]` / `[llm]` 的鉴权优先级为 `api_key`（去空白后非空）
 优先于 `api_key_env` 指向的环境变量，两者都没有则不带 `Authorization` 头。

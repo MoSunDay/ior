@@ -37,7 +37,7 @@ impl ApiProtocol {
 /// node02 service, `docs/NODE04-DEPLOY.md` describes the node04 GPU
 /// deployment). Formerly `[llm.asr]`, which still parses as a
 /// deprecated alias.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Asr {
     /// Wire protocol (only `"openai"`).
     pub protocol: ApiProtocol,
@@ -72,13 +72,38 @@ impl Default for Asr {
     }
 }
 
+impl std::fmt::Debug for Asr {
+    /// Debug output never contains the key: it prints `<set>` / `<unset>`
+    /// so a journal line cannot leak a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Asr")
+            .field("protocol", &self.protocol)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &secret_state(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("language", &self.language)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+/// `<set>` / `<unset>` marker for a raw config key.
+fn secret_state(key: &str) -> &'static str {
+    if key.trim().is_empty() {
+        "<unset>"
+    } else {
+        "<set>"
+    }
+}
+
 /// The `[llm]` section: the polish chat endpoint. The LLM only runs when
 /// the user armed polish (`voice.polish_hotkey`) during a recording; when
 /// the endpoint is unavailable the raw transcript is committed instead, so
 /// voice input never depends on the model. There is no live flag and no
 /// cursor context any more: the prompt is one system prompt plus the
 /// current transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Llm {
     /// Offer polish at all (`false` also disables the polish hotkey).
     pub enabled: bool,
@@ -119,6 +144,25 @@ impl Default for Llm {
             system_prompt: String::new(),
             disable_thinking: false,
         }
+    }
+}
+
+impl std::fmt::Debug for Llm {
+    /// Debug output never contains the key: it prints `<set>` / `<unset>`
+    /// so a journal line cannot leak a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Llm")
+            .field("enabled", &self.enabled)
+            .field("protocol", &self.protocol)
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &secret_state(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_tokens", &self.max_tokens)
+            .field("system_prompt", &self.system_prompt)
+            .field("disable_thinking", &self.disable_thinking)
+            .finish()
     }
 }
 
@@ -212,6 +256,23 @@ mod tests {
                 "disable_thinking"
             ]
         );
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_api_key() {
+        let asr = Asr {
+            api_key: "sk-asr-secret".to_string(),
+            ..Asr::default()
+        };
+        let llm = Llm {
+            api_key: "sk-llm-secret".to_string(),
+            ..Llm::default()
+        };
+        let text = format!("{asr:?} {llm:?}");
+        assert!(text.contains("<set>"), "{text}");
+        assert!(!text.contains("sk-asr-secret"), "{text}");
+        assert!(!text.contains("sk-llm-secret"), "{text}");
+        assert!(!format!("{:?}", Asr::default()).contains("<set>"));
     }
 
     #[test]

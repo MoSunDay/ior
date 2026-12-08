@@ -16,8 +16,9 @@
 //! the key press during a recording: it flips the armed flag and returns
 //! the new value (1 = every live round and the final round run one LLM
 //! polish request, 0 = raw transcripts and the model is never called).
-//! Outside the recording state it is a no-op returning 0 (the shell
-//! forwards the key there). `polish_armed` reads the flag.
+//! Outside the recording state it is a no-op returning the current armed
+//! value (0 while idle; the running session's flag while finalizing) —
+//! the shell forwards the key there. `polish_armed` reads the flag.
 
 use std::ffi::c_char;
 

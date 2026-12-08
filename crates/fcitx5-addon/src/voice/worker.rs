@@ -17,8 +17,14 @@ use voice::engine;
 /// session error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceEvent {
-    /// Latest transcript plus the model's best answer so far.
+    /// Live preview while recording: the latest partial transcript plus
+    /// the model's best answer so far.
     Answer { transcript: String, answer: String },
+    /// The final polish round streaming after capture ended: the final
+    /// transcript plus the answer generated so far. A variant of its own
+    /// so the runtime can show it while finalizing and still drop late
+    /// live `Answer`s.
+    FinalAnswer { transcript: String, answer: String },
     /// Authoritative final text (or the session error).
     Final(Result<String, String>),
 }
@@ -188,8 +194,8 @@ pub(crate) fn transcribe_stream(
 }
 
 /// The final LLM round, streamed: every answer delta is forwarded to the
-/// panel as an `Answer` event while the model generates, then the full
-/// answer is committed. Without polish armed the transcript is returned
+/// panel as a [`VoiceEvent::FinalAnswer`] event while the model
+/// generates, then the full answer is committed. Without polish armed the transcript is returned
 /// untouched (no request). A failure falls back to the raw transcript,
 /// so voice input keeps working when the LLM does not.
 pub(crate) fn final_answer_stream(
@@ -212,7 +218,7 @@ pub(crate) fn final_answer_stream(
         client.timeout_ms,
         |delta| {
             partial.push_str(delta);
-            let _ = tx.send(VoiceEvent::Answer {
+            let _ = tx.send(VoiceEvent::FinalAnswer {
                 transcript: transcript.to_string(),
                 answer: partial.clone(),
             });

@@ -2,9 +2,11 @@
 
 node04 没有 systemd，语音服务用独立账号 + venv + `start-stop-daemon` 常驻，
 监听 **18000**（8000 已被 docker 占用）。本文记录 `scripts/deploy-asr-node04.sh`
-的默认组合、客户端配置和排障入口。润色（`[llm]`）默认指向 node02 的
-Ollama（`http://node02:8081`，模型 id 为 gguf 全路径），本文只给出客户端侧
-配置；真机回归见 `docs/VOICE-E2E-V3.md`。
+的默认组合、客户端配置和排障入口。注意现网（2026-12-08 起）已对调：ASR 跑
+在 node02（`scripts/deploy-asr-node02.sh` → `ior-asr.service`，
+`http://node02:8000`），node04 跑润色用的 llama.cpp `llama-server`
+（`http://node04:8081`，Qwen3.8-27B IQ4_XS）；本文的 node04 ASR 部署是
+备选。客户端配置见下；真机回归见 `docs/VOICE-E2E-V3.md`。
 
 ## 为什么固定 cu129 / vLLM 0.24
 
@@ -101,8 +103,8 @@ api_key_env = "IOR_ASR_API_KEY"  # 或经环境变量；无鉴权内网则不设
 [llm]                     # 润色；失败时上屏原文转写
 enabled = true
 protocol = "openai"       # 目前仅支持 openai
-endpoint = "http://node02:8081/v1/chat/completions"   # Ollama OpenAI 兼容
-model = "/data/llm/models/Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf"  # Ollama 用全路径 id
+endpoint = "http://node04:8081/v1/chat/completions"   # node04 llama.cpp llama-server（OpenAI 兼容）
+model = "Qwen3.8-27B"     # Ollama 则填 gguf 全路径 id
 api_key = ""              # 同 [asr]：非空优先于 api_key_env
 api_key_env = "IOR_LLM_API_KEY"  # 无鉴权内网则不设该环境变量
 timeout_ms = 30000

@@ -6,7 +6,7 @@
 #   ior-llm.service  →  vllm serve <llm-model>  --port 8001   (--with-llm)
 #
 # 约束：脚本不写入任何密钥（默认无鉴权，仅限可信内网，见
-# docs/NODE02-DEPLOY.md）；模型经 ModelScope 下载（国内无需外网）。
+# README「fcitx5 addon」配置一节）；模型经 ModelScope 下载（国内无需外网）。
 #
 # 用法：
 #   scripts/deploy-asr-node02.sh [user@]node02 [选项]
@@ -48,7 +48,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$REMOTE" ] || { sed -n '2,26p' "$0" >&2; exit 1; }
 
-# 一个 vllm serve 服务单元。ExecStart/环境变量见 docs/NODE02-DEPLOY.md。
+# 一个 vllm serve 服务单元。ExecStart/环境变量见下方 unit() 的生成内容。
 unit() { # unit <name> <port> <model> <extra-args>
   cat <<UNIT
 [Unit]
@@ -154,5 +154,5 @@ cat <<'TIP'
   1) /etc/hosts 增加节点名解析（若未配）： <node02-ip>  node02
   2) 冒烟（本机直接测）：
        curl -s http://node02:ASR_PORT/v1/models | head -c 300; echo
-  3) ior 侧配置见 docs/NODE02-DEPLOY.md（config.toml 的 [llm.asr]/[llm] 默认即用 8000/8001）。
+  3) ior 侧配置见 README 的 [asr] 一节（默认即 http://node02:8000；润色 [llm] 节点另配）。
 TIP

@@ -80,11 +80,149 @@ fn finish_waits_for_the_final_and_hands_out_text_once() {
     server.join().expect("server thread");
     let _ = std::fs::remove_file(&script);
     // The final ASR round won: poll reports the text exactly once and
-    // the runtime is back to idle (ready to start the next hold).
+    // the runtime is back to idle (ready to start the next recording).
     assert_eq!(ready, 1, "error: {}", last_error(&runtime));
     assert_eq!(phase(&runtime), STATE_IDLE);
     assert_eq!(take_text(&mut runtime), "最终转写");
     assert_eq!(poll(&mut runtime), 0, "the ready flag is one-shot");
+}
+
+#[test]
+fn take_text_is_one_shot() {
+    let mut runtime = new_runtime(test_settings("cat /dev/null", "http://127.0.0.1:1/x"));
+    runtime.text_buf = to_cstring("只此一次");
+    runtime.has_text = true;
+    assert_eq!(take_text(&mut runtime), "只此一次");
+    assert_eq!(
+        take_text(&mut runtime),
+        "",
+        "a second call hands out nothing"
+    );
+    assert_eq!(poll(&mut runtime), 0, "the ready flag is spent");
+}
+
+#[test]
+fn polish_reports_the_armed_value_while_finalizing() {
+    let mut runtime = new_runtime(polish_settings());
+    assert_eq!(start(&mut runtime, None, 0), STATE_RECORDING);
+    assert_eq!(polish(&mut runtime), 1);
+    assert_eq!(finish(&mut runtime), STATE_FINALIZING);
+    assert_eq!(
+        polish(&mut runtime),
+        1,
+        "outside recording the call is a no-op reporting the current flag"
+    );
+    assert_eq!(polish_armed(&runtime), 1, "and it does not toggle");
+    cancel(&mut runtime);
+}
+
+#[test]
+fn poll_ignores_live_answers_while_finalizing() {
+    let mut runtime = new_runtime(polish_settings());
+    let signals = std::sync::Arc::new(WorkerSignals::new());
+    let (tx, rx) = mpsc::channel();
+    runtime.phase = STATE_FINALIZING;
+    runtime.signals = Some(std::sync::Arc::clone(&signals));
+    runtime.rx = Some(rx);
+    signals.set_polish(true);
+    tx.send(VoiceEvent::Answer {
+        transcript: "原始".into(),
+        answer: "迟到".into(),
+    })
+    .expect("send");
+    assert_eq!(poll(&mut runtime), 0);
+    assert_eq!(answer_text(&runtime), "", "the 整理中… preedit survives");
+    assert_eq!(transcript_text(&runtime), "");
+    runtime.rx = None; // the real worker is absent: nothing to reap
+}
+
+#[test]
+fn poll_streams_the_final_polish_answer_while_finalizing() {
+    let mut runtime = new_runtime(polish_settings());
+    let signals = std::sync::Arc::new(WorkerSignals::new());
+    let (tx, rx) = mpsc::channel();
+    runtime.phase = STATE_FINALIZING;
+    runtime.signals = Some(std::sync::Arc::clone(&signals));
+    runtime.rx = Some(rx);
+    signals.set_polish(true);
+    // A late live delta queued ahead of the final round is still dropped,
+    // while the final round's own stream replaces the 整理中… preedit.
+    tx.send(VoiceEvent::Answer {
+        transcript: "迟到".into(),
+        answer: "迟到".into(),
+    })
+    .expect("send");
+    for step in ["你好", "你好，世界"] {
+        tx.send(VoiceEvent::FinalAnswer {
+            transcript: "你好 世界".into(),
+            answer: step.into(),
+        })
+        .expect("send");
+        assert_eq!(poll(&mut runtime), 0);
+        assert_eq!(answer_text(&runtime), step);
+    }
+    assert_eq!(transcript_text(&runtime), "你好 世界");
+    runtime.rx = None; // the real worker is absent: nothing to reap
+}
+
+#[test]
+fn poll_ignores_the_final_polish_answer_once_disarmed() {
+    let mut runtime = new_runtime(polish_settings());
+    let signals = std::sync::Arc::new(WorkerSignals::new());
+    let (tx, rx) = mpsc::channel();
+    // The worker may already run the final round while the runtime still
+    // shows recording (max_duration_ms), so the user can still disarm.
+    runtime.phase = STATE_RECORDING;
+    runtime.signals = Some(std::sync::Arc::clone(&signals));
+    runtime.rx = Some(rx);
+    tx.send(VoiceEvent::FinalAnswer {
+        transcript: "原始".into(),
+        answer: "不该出现".into(),
+    })
+    .expect("send");
+    assert_eq!(poll(&mut runtime), 0);
+    assert_eq!(
+        answer_text(&runtime),
+        "",
+        "unarmed: the model's text never shows"
+    );
+    assert_eq!(transcript_text(&runtime), "");
+    runtime.rx = None;
+}
+
+#[test]
+fn a_disconnected_worker_enters_the_error_state() {
+    let mut runtime = new_runtime(polish_settings());
+    let signals = std::sync::Arc::new(WorkerSignals::new());
+    let (tx, rx) = mpsc::channel();
+    runtime.phase = STATE_RECORDING;
+    runtime.signals = Some(std::sync::Arc::clone(&signals));
+    runtime.rx = Some(rx);
+    drop(tx); // the worker panicked: no Final, only a closed channel
+    assert_eq!(poll(&mut runtime), 0);
+    assert_eq!(phase(&runtime), STATE_ERROR);
+    assert_eq!(last_error(&runtime), "voice worker exited unexpectedly");
+    assert_eq!(answer_text(&runtime), "");
+    assert!(runtime.signals.is_none(), "the session is torn down");
+}
+
+#[test]
+fn reap_finished_releases_exited_zombies() {
+    let mut runtime = new_runtime(test_settings("cat /dev/null", "http://127.0.0.1:1/x"));
+    let exited = std::thread::spawn(|| ());
+    while !exited.is_finished() {
+        std::thread::yield_now();
+    }
+    runtime.zombies.push(exited);
+    runtime.zombies.push(std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(200))
+    }));
+    assert_eq!(poll(&mut runtime), 0);
+    assert_eq!(
+        runtime.zombies.len(),
+        1,
+        "an exited handle is released, a live one is kept for Drop to join"
+    );
 }
 
 #[test]

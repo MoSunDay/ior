@@ -217,6 +217,20 @@ fn complete_stream_stops_when_the_caller_asks() {
 }
 
 #[test]
+fn complete_stream_rejects_a_stream_without_done() {
+    // The terminating 0-chunk arrives, but no `data: [DONE]`: the answer
+    // is truncated and must not be committed as if it were complete.
+    let (endpoint, server) =
+        sse_stub(&["data: {\"choices\":[{\"delta\":{\"content\":\"半\"}}]}\n\n"]);
+    let client = client(endpoint, 2_000);
+    let err = client
+        .complete_stream(&session(), 2_000, |_| {}, || false)
+        .unwrap_err();
+    assert!(err.contains("[DONE]"), "{err}");
+    server.join().expect("server thread");
+}
+
+#[test]
 fn complete_stream_reports_non_200_and_empty_streams() {
     let body = "nope";
     let response = format!(

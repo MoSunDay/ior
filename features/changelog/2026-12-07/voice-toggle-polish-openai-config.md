@@ -81,6 +81,80 @@
     `voicePolishKeyDown_` + release 后 50 ms 窗口吞掉 ctrl+1 自动重复，
     按住不会切两次；两个处理器开头放行 sym=0（NoSymbol）事件——0 也是
     禁用时引擎报告的 keysym。
+- **评审修正（2026-12-08，22:27 评审单 9 项）**：
+  - worker 与壳脱节：壳持 `JoinHandle` 却从不 join，旧 worker 的句柄在重启
+    时被丢弃 → `zombies` 列表收留旧句柄、引擎 Drop 时全部 join；worker 以
+    `Disconnected` 退出（事件接收端已关）→ journal + 错误态
+    「voice worker exited unexpectedly」，不再静默留在整理态。
+  - live 轮线程无 join：新 `LiveThreads` 登记每个 live 轮句柄，`run` 在最终
+    转写后 join 全部（`Drop` 兜底）；`spawn_live_round` 改收 `LiveRounds`
+    捆绑（clippy `too_many_arguments`）。
+  - 流截断当作完整：`net::http::post_stream_until` 用 `BodyDecoder` 的
+    complete/malformed 状态判定结束——chunked 缺终止块、Content-Length 短、
+    坏 chunk 长度都报错（`asr recv: closed mid-chunked-body` 等）；EOF 定界
+    体仍按完整处理。`llm::client::complete_stream` 要求见到
+    `data: [DONE]`，否则报 `llm stream ended before [DONE]`（调用方主动
+    stop 除外）。
+  - 请求无整体 deadline：此前只有 per-read 超时，服务端慢慢滴数据可无限
+    拖；现在连接 + 头 + 体共享一个绝对 `Instant` 预算（`timeout_ms`），
+    读等待 ≤200 ms 并在间隙轮询 `should_stop`。`exchange()` 同样受限。
+  - 润色旧转写：live 轮 ASR 失败时仍把上一轮 transcript 发给 LLM；现在
+    `asr_ok` 门控，失败轮不润色。
+  - polish / take_text 契约：`ior_engine_voice_polish` 在 1 态之外返回当前
+    armed 值（此前返回 0，壳据此误判）；live `Answer` 只在录音态采纳
+    （整理态的迟到 live 增量不再覆盖最终轮），最终轮改发新变体
+    `VoiceEvent::FinalAnswer`——复评发现单一 `Answer` 门控会把最终轮的
+    流式润色一并丢弃（2 态永远「整理中…」，与文档/壳约定不符）；
+    `reap_finished` 顺带释放已退出的 zombie 句柄；`connect_timeout`
+    改用剩余预算（DNS 仍是预算外唯一一步）；`take_text` 严格一次性——
+    未就绪时同样返回引擎持有的空 `CString` 缓冲（指针生命周期与真实结果
+    一致；壳与 ctypes 驱动都是拷贝后使用，原「修 SIGSEGV」说法系复评
+    纠正）；`finish` 清 `answer_buf`。
+  - Debug 泄漏密钥：`ior-config` 的 `Asr`/`Llm` 派生 Debug 会打印 `api_key`
+    → 手写实现只打印 `<set>`/`<unset>`。
+  - `full_width` 往返：`Config::to_table` 漏写 `engine.full_width`（托盘切换
+    后写盘丢键）→ 补上，键数断言 engine 10。
+  - `language = "auto"`：vLLM 对非 ISO 值回 400 → 空或 `auto`（不分大小写）
+    不带 `language` 字段；`{` 开头但无 `text` 字段的响应当纯文本。
+  - HTTP 200 错误信封（复评一般项 1）：网关 / vLLM 可能以 200 返回
+    `{"error": "…"}` / `{"error": {"message": "…"}}` / `{"object": "error",
+    "message": "…"}`；此前会被当成纯文本转写，在链式回退里以「首个非空」
+    胜出并上屏 → `asr::error_envelope` 识别后报
+    `asr http 200 error envelope: {detail}`（`net::json::has_key` 判断键
+    是否存在、不限值类型）；`{代码}开始` 这类以 `{` 开头的转写仍是纯文本。
+  - 行数门禁：`net/src/http.rs` 测试拆到 `net/src/http_tests.rs`（984 → 616）。
+  - 文档/脚本：README、`docs/NODE04-DEPLOY.md`、`docs/VOICE-E2E-V3.md`、
+    `voice_cabi_driver.py`、`voice-doctor.sh` 的默认端点改为现网（ASR
+    node02:8000、LLM node04 llama.cpp:8081），`deploy-asr-node02.sh` 不再
+    指向已删的 NODE02-DEPLOY.md；`ffi.rs`/`voice/src/lib.rs`/`message.rs`/
+    `ffi_voice*.rs` 的「按住」措辞改为开关。
+- **复评修正（2026-12-08，第二轮评审：可上线，3 一般 + 8 建议，0 阻断）**：
+  - 一般 1：HTTP 200 错误信封（见上条）。
+  - 一般 2：`take_text` 注释 / 文档的「修 SIGSEGV」说法不准确——壳
+    （`ioraddon.cpp` poll 后立即拷成 `std::string`）与 ctypes 驱动都是
+    拷贝后使用，不存在 `drop(CString)` 崩溃路径 → 改为「未就绪也返回
+    引擎持有的空缓冲，指针生命周期与真实结果一致」。
+  - 一般 3：`ffi.rs` 模块注释的符号清单有误（「12 个 voice 符号」）→
+    17 个 voice 符号（12 在 `ffi_voice`，5 在 `ffi_voice_polish`）。
+  - 顺手对齐文档：`Post.timeout_ms` 注释改为整体预算（连接 + 头 + 体，
+    读等待 ≤200 ms）；README / CHANGELOG 补「润色失败则清空预览、上屏
+    原文」；`docs/VOICE-E2E-V3.md` 标注 node02 Ollama 备选端点不可达。
+  - 评审后补充（复评新建议，均 ≤10 行）：`net::http::Post` 手写 Debug 只
+    打印头名与 body 长度（`Authorization` 值不进输出，附单元测试）；
+    `asr::error_envelope` 注释写明「口述内容本身是错误对象会被判为信封」
+    的取舍（`net::http` 暂未暴露 `Content-Type`）；README /
+    `docs/NODE04-DEPLOY.md` / `docs/VOICE-E2E-V3.md` 删去无仓内依据的
+    「llama-server 忽略模型 id」。
+  - 建议项未改，留待下一批（评审共 8 条，记下有检索价值的 5 条）：
+    1. `max_duration_ms` 自动停止路径不置 `stop`（`capture.rs`），迟到的
+       live `Answer` 仍可能覆盖最终预览；整理态关闭润色仍会提交已润色文本
+       （`live.rs` / `worker.rs`）。
+    2. finish / cancel 时在途 live 轮仍会白发一次 LLM 请求并记
+       `voice llm failed (llm response had no content)` 噪声。
+    3. `llm::client::complete_stream` 收到 `[DONE]` 后仍读到流末。
+    4. `net::http` 错误文案对 LLM 请求也叫 `asr …`（E2E 锚点
+       `docs/VOICE-E2E-V3.md` 超时项依赖现文案，改名需同步）。
+    5. `voice_cabi_driver.py` 未断言整理态流式预览（「整理中…」被替换）。
 - **不变量影响**：破坏性配置迁移（见上）；ABI 仍 v3、纯追加，壳与引擎经
   CMake 静态链接同批构建。`llm.enabled = false` 时上屏原文且无润色提示；
   上屏仍绕过拼音会话（ASR/LLM 文本是最终文本，不学习）；零持久化。
@@ -93,6 +167,18 @@
   - `llm`：prompt 测试（单 system + 当前转写、无历史、无上下文）。
   - addon：`settings` / `session` / `worker` / `live` / `ffi_voice_polish`。
   - addon cmake 构建（含 `voice_keys.cpp`）。
+  - 评审修正新增：`net` 截断 / deadline / `should_stop` 5 项；`llm` 缺
+    `[DONE]`；`voice` `language=auto` 省略 + `{` 非 JSON 文本；addon
+    `take_text_is_one_shot` / `polish_reports_the_armed_value_while_finalizing`
+    / `poll_ignores_live_answers_while_finalizing` /
+    `failed_live_asr_round_never_calls_the_model`；`ior-config` Debug 脱敏、
+    `to_table` 含 `full_width`。
+  - 收尾新增（addon `session_tests`）：`poll_streams_the_final_polish_answer_while_finalizing`
+    （2 态采纳 `FinalAnswer` 增量）、`poll_ignores_the_final_polish_answer_once_disarmed`、
+    `a_disconnected_worker_enters_the_error_state`、`reap_finished_releases_exited_zombies`。
+  - 复评新增：`net::json::has_key_sees_entries_of_any_value_type`；
+    `voice::asr` `an_error_envelope_under_200_is_a_failure`（OpenAI 嵌套 +
+    vLLM `object:error` 两种形状）。
 - **验证记录**（2026-12-07）：
   - [x] `cargo fmt --all -- --check`
   - [x] `cargo clippy --workspace --all-targets -- -D warnings`
@@ -118,6 +204,49 @@
         结束上屏、松开不结束录音、ctrl+1 开关润色、未开启不调 LLM、
         Esc / 失焦取消、自动重复、长录音最终轮全量重转写、旧配置
         （`[llm.asr]` / `llm.live`）告警。
+- **复验（2026-12-08，评审修正后）**：
+  - [x] `cargo fmt --all -- --check`
+  - [x] `cargo clippy --workspace --all-targets -- -D warnings`（修 2 处：
+        `llm.rs` 测试 `field_reassign_with_default`、`live.rs`
+        `too_many_arguments` → `LiveRounds`）
+  - [x] `cargo test --workspace`（net 25 / llm 28 / voice 53 / ior-config 57 /
+        addon 89 / engine 120，0 failed）
+  - [x] `./scripts/check_line_limits.sh`（`http.rs` 984 → 616 + `http_tests.rs`
+        372）
+  - [x] `cmake -S crates/fcitx5-addon/cpp -B build -G Ninja && cmake --build build`
+        → `build/libior.so` 39 个 `ior_engine_*`（= 头文件声明数，voice 17），
+        新错误文案均在 .so 内
+  - [x] 现网探测：`node02:8000/v1/models` → `Qwen/Qwen3-ASR-1.7B`（200）；
+        `node04:8081/v1/models` → Qwen3.8-27B IQ4_XS gguf（200）；旧
+        `node04:18000` / `node02:8081` 不可达
+  - [ ] `scripts/voice-doctor.sh --full` 与真机 GUI E2E 仍待 `sudo cmake
+        --install build` + 重启 fcitx5（同上）
+- **复验（2026-12-08，收尾修正后：`FinalAnswer` / zombie 释放 / 连接预算 /
+  E2E 超时锚点）**：
+  - [x] `cargo fmt --all -- --check`
+  - [x] `cargo clippy --workspace --all-targets -- -D warnings`（0 告警）
+  - [x] `cargo test --workspace`（net 25 / llm 28 / voice 53 / ior-config 57 /
+        addon **93**（+4）/ engine 120，0 failed）
+  - [x] `./scripts/check_line_limits.sh`（line limits OK）
+  - [x] `cmake -S crates/fcitx5-addon/cpp -B build -G Ninja && cmake --build build`
+        → `build/libior.so` 39 个 `ior_engine_*`（= `ioraddon.h` 声明数，
+        voice 17）
+  - [ ] `scripts/voice-doctor.sh --full` 与真机 GUI E2E 仍待 `sudo cmake
+        --install build` + 重启 fcitx5（同上）
+- **复验（2026-12-08，复评修正后：HTTP 200 错误信封 / `take_text` 措辞 /
+  `ffi.rs` 符号清单 / 文档对齐）**：
+  - [x] `cargo fmt --all -- --check`
+  - [x] `cargo clippy --workspace --all-targets -- -D warnings`（0 告警）
+  - [x] `cargo test --workspace`（net **27**（+2）/ llm 28 / voice **54**
+        （+1）/ ior-config 57 / addon 93 / engine 120，0 failed）
+  - [x] `./scripts/check_line_limits.sh`（line limits OK；`ffi.rs` 恰 800 行，
+        符号清单改写须保持 4 行，多一行即超限）
+  - [x] `cmake -S crates/fcitx5-addon/cpp -B build -G Ninja && cmake --build build`
+        → `build/libior.so` 39 个 `ior_engine_*`（= `ioraddon.h` 声明数，
+        voice 17），8 条错误文案（含新增 `asr http 200 error envelope`）
+        均在 .so 内
+  - [ ] `scripts/voice-doctor.sh --full` 与真机 GUI E2E 仍待 `sudo cmake
+        --install build` + 重启 fcitx5（同上）
 
 ## Related Docs
 

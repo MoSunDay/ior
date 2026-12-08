@@ -42,15 +42,15 @@ impl ChatMessage {
     }
 }
 
-/// One hold-to-talk session. There is exactly one user turn: the full
-/// transcript of everything said while the hotkey was held, growing as
-/// live ASR refreshes it. The session is discarded on commit/cancel and
-/// never persisted.
+/// One polish session. There is exactly one user turn: the full
+/// transcript of everything said during the recording, growing as live
+/// ASR refreshes it. The session is discarded on commit/cancel and never
+/// persisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatSession {
     /// System prompt (polish instructions).
     pub system: String,
-    /// Everything the user said during this hold.
+    /// Everything the user said during this recording.
     pub transcript: String,
 }
 

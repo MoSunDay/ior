@@ -16,8 +16,8 @@ gdbus（T0 读 fcitx5 DebugInfo）；合成语料另需 espeak；`--with-termina
 |------|----------|
 | 桌面 | Xfce（X11 `:0.0`），fcitx5 5.1.7 以 systemd 用户服务运行（`systemctl --user restart fcitx5`） |
 | 文本客户端 | zenity（GTK4，需 fcitx5 GTK4 immodule：`GTK_IM_MODULE=fcitx`）；profile 组内含 `ior`。`--with-terminator` 时另起一个私有 terminator-rust 实例（egui-winit，纯 XIM，`XMODIFIERS=@im=fcitx`） |
-| ASR | node04 vLLM 0.24 `Qwen/Qwen3-ASR-1.7B`，`http://node04:18000/v1/audio/transcriptions`（`docs/NODE04-DEPLOY.md`） |
-| LLM | node02 Ollama `http://node02:8081/v1/chat/completions`，模型 id 为 gguf 全路径（Qwen3-8B Q4_K_M，思考模型 → `[llm] disable_thinking = true`） |
+| ASR | node02 vLLM `Qwen/Qwen3-ASR-1.7B`，`http://node02:8000/v1/audio/transcriptions`（现网；node04 备选部署见 `docs/NODE04-DEPLOY.md`） |
+| LLM | node04 llama.cpp `http://node04:8081/v1/chat/completions`（Qwen3.8-27B IQ4_XS）；备选 node02 Ollama `http://node02:8081`（2026-12-08 探测不可达，仅备查；模型 id 为 gguf 全路径，思考模型 → `[llm] disable_thinking = true`） |
 
 ## 分层与驱动
 
@@ -26,7 +26,7 @@ gdbus（T0 读 fcitx5 DebugInfo）；合成语料另需 espeak；`--with-termina
 | A 宿主直驱 | `scripts/voice_cabi_driver.py`：ctypes 加载 `target/release/libior_engine.so`，直调 17 个 voice 符号（ABI v3 + 5 个润色热键符号；夹具 / 重采样 / 直连 ASR 在 `voice_cabi_media.py`） | null 安全（17 个符号）、热键元数据、`model=auto` journal、点按开关状态机 0→1→2→0、一次性 `take_text`、取消、错误态 + 再按解除、空录音 / 缺录音器 → state 3 + 错误文本、Authorization 头（api_key / 环境变量 / 无，只报 set/unset）、`ctrl+1` 武装后的一轮润色（原始转写进 prompt、无光标上下文、桩回答上屏）、LLM 失败回退原文、真实 LLM 轮（`--llm-endpoint`）、`polish_hotkey = "none"` / `[llm] enabled = false` 时 `ctrl+1` 无效、live 轮（预览先到、最终轮用完整音频、不降级、武装后回答预览 / 关掉即清 / 不武装不调 chat）、语料转写 |
 | B 桩服务 | `scripts/voice_cabi_stubs.py`：线程 HTTP 桩（ASR 可设延迟、LLM 可设状态码） | 超时、HTTP 500、慢速转写；C 层也复用 |
 | C 桌面 GUI | `scripts/voice_gui_driver.py` + `voice_gui_checks.py` / `voice_gui_checks_llm.py` + `voice_gui_client.py`：xdotool 发真实 X11 按键、zenity 收上屏、journal 锚点、候选面板是否映射；`voice_gui_term.py`（`--with-terminator`）起私有 terminator-rust 实例走 XIM，`terminator-ctl capture` 读终端缓冲 | C01–C20、T0–T2（下表） |
-| D 故障注入 | C 层驱动里的 D01/D02 + node04 真实停启（D03，手工） | ASR 超时 / 不可达、LLM 不可达、空录音、录音器 spawn 失败 |
+| D 故障注入 | C 层驱动里的 D01/D02 + ASR 节点真实停启（D03，手工） | ASR 超时 / 不可达、LLM 不可达、空录音、录音器 spawn 失败 |
 | E 门禁 | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`./scripts/check_line_limits.sh`、`scripts/voice-doctor.sh --full` | 代码质量 + 六层体检（第 6 层即 A 层） |
 
 ### 语料
@@ -58,7 +58,7 @@ python3 -c 'import sys; sys.path.insert(0, "scripts"); from voice_cabi_media imp
 | say4 | `qing3 bang1 wo3 ba3 sheng4 fan2 hua1 run4 se4 de feng1 mian4 yi2 bian4, xie4 xie4` | 请帮我把《盛繁花润色》的封面一遍，谢谢。 | 润色 |
 
 `<stem>.keywords` 旁车文件（每行一个词）驱动 A 层的命中率报告。say4 必须
-带声调数字（无声调的 `sheng fan hua` 会被 node04 听成「深藏花」）；say1–3 的
+带声调数字（无声调的 `sheng fan hua` 会被 Qwen3-ASR 听成「深藏花」）；say1–3 的
 远端转写与文本逐字一致，say4 的转写是 `请帮我把《盛繁花》润色的封面一遍，
 谢谢。`——书名号是 ASR 自己加的，位置与参考文本的 `《盛繁花润色》` 不同，
 A 层只按关键词判定（关键词 6/6；say1/say4 合成约 6 s）。
@@ -69,8 +69,8 @@ A/B 层（约 30–60 s；`--wav` 指向目录即语料模式）：
 
 ```sh
 python3 scripts/voice_cabi_driver.py --wav /tmp/ior-e2e \
-  --llm-endpoint http://node02:8081/v1/chat/completions \
-  --llm-model /data/llm/models/Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf \
+  --llm-endpoint http://node04:8081/v1/chat/completions \
+  --llm-model Qwen3.8-27B \
   --llm-disable-thinking
 ```
 
@@ -137,9 +137,9 @@ systemctl --user status ior-e2e-term; tail /tmp/gui-term.log   # 夹具默认 /t
 | `poll (state 2 -> 0)` | 最终轮完成（上屏或空） |
 | `poll (state 1 -> 3)` / `poll (state 2 -> 3)` | 录音中 / 最终轮出错（结束点按之前 / 之后） |
 | `voice llm failed (...); committing raw transcript` | 已武装但 LLM 失败，上屏原文转写（例外：完整行为 `ior: voice llm failed ...`） |
-| `all ASR engines failed: asr engine remote: ...` | 转写链全失败（超时 `os error 11`，拒绝 `os error 111`） |
+| `all ASR engines failed: asr engine remote: ...` | 转写链全失败（超时 `asr recv: timed out after <timeout_ms> ms`，拒绝 `os error 111`） |
 | `captured no audio (silent recorder?)` / `capture spawn <argv0>: ...` | 采集失败 |
-| `asr model auto -> <model>` / `Loaded addon ior` | 干净重启；模型名取自当前 ASR 端点（真实 node04 为 `Qwen/Qwen3-ASR-1.7B`，C17/C18 自带桩为 `stub-asr`）。端点不可达时是 `asr model auto not resolved ...; using Qwen/Qwen3-ASR-1.7B`，C18 不认（例外：前者完整行为 `ior: asr model auto -> ...`，后者是 fcitx5 core 的行） |
+| `asr model auto -> <model>` / `Loaded addon ior` | 干净重启；模型名取自当前 ASR 端点（现网 node02 为 `Qwen/Qwen3-ASR-1.7B`，C17/C18 自带桩为 `stub-asr`）。端点不可达时是 `asr model auto not resolved ...; using Qwen/Qwen3-ASR-1.7B`，C18 不认（例外：前者完整行为 `ior: asr model auto -> ...`，后者是 fcitx5 core 的行） |
 
 hotkey press / release 锚点只由 C++ 壳打印：A 层（宿主直驱）的 journal 里没有
 它们，只有引擎自身的 `poll (...)`、`polish (...)`、`asr model auto ->` 等行。
@@ -182,11 +182,12 @@ hotkey press / release 锚点只由 C++ 壳打印：A 层（宿主直驱）的 j
 
 | 编号 | 注入 | 期望 |
 |------|------|------|
-| D01 asr_timeout（自动） | 桩 ASR 延迟 3 s，`[asr] timeout_ms = 800` | 结束点按后 `all ASR engines failed ... (os error 11)`，`poll (2 -> 3)`，面板可见、不上屏 |
+| D01 asr_timeout（自动） | 桩 ASR 延迟 3 s，`[asr] timeout_ms = 800` | 结束点按后 `all ASR engines failed ... asr recv: timed out after 800 ms`，`poll (2 -> 3)`，面板可见、不上屏 |
 | D02 llm_dead_raw_transcript（自动） | 真实 ASR + 不可达 chat 端口，`ctrl+1` 武装，录满整段夹具再点按 | 上屏逐字等于真实转写，journal 有 `voice llm failed ... committing raw transcript` |
-| D03 asr_stop_start（手工） | node04 `ior-asr-ctl stop` → 点按开始 → 说一句 → 点按结束 → `start` | 停机时 `all ASR engines failed ... asr connect <addr>: ... (os error 111)`（io 错误文案随 locale，只认 `asr connect` + `os error 111`），`poll (state 2 -> 3)`，面板映射、不 commit；启动后同句正常上屏 |
+| D03 asr_stop_start（手工） | ASR 节点停服务（现网 node02 `systemctl stop ior-asr.service`；node04 部署则 `ior-asr-ctl stop`）→ 点按开始 → 说一句 → 点按结束 → 再启动 | 停机时 `all ASR engines failed ... asr connect <addr>: ... (os error 111)`（io 错误文案随 locale，只认 `asr connect` + `os error 111`），`poll (state 2 -> 3)`，面板映射、不 commit；启动后同句正常上屏 |
 
-D03 步骤：`ssh node04 sudo -n /home/vllm/ior-asr-ctl stop`，在任意文本框点按
+D03 步骤：`ssh node02 sudo -n systemctl stop ior-asr.service`（node04 部署则
+`ssh node04 sudo -n /home/vllm/ior-asr-ctl stop`），在任意文本框点按
 `ctrl+grave` 开始、说一句、再点按一次结束，观察 journal 与面板；`... start`
 后重复一次。
 
@@ -232,7 +233,7 @@ D03 步骤：`ssh node04 sudo -n /home/vllm/ior-asr-ctl stop`，在任意文本�
 | A/B | 上文「运行」里的 `voice_cabi_driver.py --wav /tmp/ior-e2e --llm-endpoint ...`：全部 PASS，含 `null_engine_all_symbols`、`press_again_finishes`、`auth_header_config_key` / `auth_header_env` / `auth_header_absent`、`polish_hotkey_metadata`（keysym 0x31）、`llm_prompt_raw_transcript`、`llm_real_round`、`polish_hotkey_none`、`polish_inert_llm_disabled`、`live_answer_preview`、`polish_off_clears_preview`、`no_polish_no_llm_call`、`corpus:say1`–`say4` | 待跑 |
 | C/D | `voice_gui_driver.py`：C01–C20、D01、D02 全 PASS（24 行：C04/C05 在真实组与桩组各跑一次），`0 failed check(s)`，`config restored` | 待跑 |
 | T | `--only-stubs --with-terminator`：C03–C05、C12–C19、D01 加 T0–T2，T2 期望 `[screen='你好你好，世界！']` | 待跑 |
-| D03 | 手工停启 node04 ASR（见上） | 待跑 |
+| D03 | 手工停启 ASR 节点服务（见上） | 待跑 |
 | E | fmt / clippy / test / 行数门禁；`voice-doctor.sh --full` 0 failing，第 4 层应报 `17 voice symbols exported` 与 `polish hotkey ABI symbols present` | 待跑 |
 
 ## 注意事项

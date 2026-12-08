@@ -90,11 +90,39 @@
   （已开启且有）否则原文转写，aux =「再按 `` ctrl+` `` 上屏 · ctrl+1 润色 ·
   Esc 取消」（润色可用时）/「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 ·
   Esc 取消」（已开启）/「再按 `` ctrl+` `` 上屏 · Esc 取消」（无润色热键）；
-  整理态 preedit/aux「整理中…」（流式润色到达后替换 preedit）。
+  整理态 preedit/aux「整理中…」（流式润色到达后替换 preedit）；润色失败则
+  清空预览、上屏原文转写。
+- **健壮性（2026-12-08 评审修正 + 复评）**：`net::http` 每个请求有整体
+  deadline（连接 + 头 + 响应体一起计 `timeout_ms`，读等待 ≤200 ms 以便
+  `should_stop` 取消），响应体截断（chunked / Content-Length 不完整、坏
+  chunk）一律报错而非当作完整；`llm` 流缺 `[DONE]` 报「`llm stream ended
+  before [DONE]`」，半截润色绝不上屏。live 线程全部入册、worker 返回前
+  join（库卸载时无遗留线程），worker 意外退出 → 错误态「voice worker
+  exited unexpectedly」；live 轮 ASR 失败不触发润色（不润色旧转写）；live
+  `Answer` 只在录音态采纳，最终轮改发 `FinalAnswer`、整理态流式润色照常
+  替换「整理中…」预览；`take_text` 严格一次性（未就绪也返回引擎持有的空
+  串缓冲，指针生命周期与真实结果一致）；`ior_engine_voice_polish` 1 态
+  之外为空操作并返回当前 armed 值；`[asr] language` 为空或 `auto` 时不带
+  该字段（vLLM 对 `auto` 回 400），`{` 开头的非 JSON 文本当纯文本；HTTP
+  200 却带 `error` 信封（OpenAI `{"error":…}` / vLLM
+  `{"object":"error"}`）按失败处理并报 `asr http 200 error envelope: …`，
+  不会被当成转写上屏（启发式取舍：口述内容本身是错误对象时也按失败处理，
+  代码注释已写明）；`ior-config` 的 `Asr`/`Llm` 手写 Debug 只打印
+  `<set>`/`<unset>`（密钥不进 journal），`net::http::Post` 手写 Debug 只
+  打印头名与 body 长度（`Authorization` 值不进输出），`engine.full_width`
+  随 `to_table` 往返。README / `docs/NODE04-DEPLOY.md` /
+  `docs/VOICE-E2E-V3.md` / `voice_cabi_driver.py` / `voice-doctor.sh` 的
+  默认端点改为现网（ASR node02:8000、LLM node04 llama.cpp:8081）；README /
+  `docs/NODE04-DEPLOY.md` / E2E 文档删去无仓内依据的
+  「llama-server 忽略模型 id」表述。
 - 测试：`ior-config`（ApiProtocol 往返、api_key 空/优先级、protocol 非法、
   顶层 `[asr]`、`[llm.asr]` 弃用告警、移除键告警、to_table 键数 voice 10 /
-  asr 7 / llm 10、known-sections 串）、`net` bearer 优先级、`llm` prompt、
-  addon settings/session/worker/live/`ffi_voice_polish`；验证记录（fmt/clippy/
+  asr 7 / llm 10、known-sections 串、Debug 脱敏、full_width 往返）、`net`
+  bearer 优先级 + 截断 / deadline / `should_stop` + Post Debug 脱敏、`llm`
+  prompt + 缺 `[DONE]`、
+  `voice` `language=auto` 省略，addon settings/session/worker/live/
+  `ffi_voice_polish` + take_text 一次性 / polish 返回 armed / poll 忽略 live
+  Answer / ASR 失败不润色；验证记录（fmt/clippy/
   test、行数门禁、cmake 构建、voice-doctor、真机 E2E）见批次记录
   `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`，
   **真机 E2E 待跑**。

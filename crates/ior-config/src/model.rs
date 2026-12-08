@@ -94,7 +94,7 @@ pub enum AsrEngineMode {
     Auto,
     /// `"sensevoice"`: prefer the local sherpa-onnx CLI.
     SenseVoice,
-    /// `"remote"`: only `[llm.asr]`.
+    /// `"remote"`: only `[asr]`.
     Remote,
 }
 
@@ -199,8 +199,8 @@ pub struct Voice {
     /// to switch LLM polish on/off; `"none"` (or unparsable) disables it.
     pub polish_hotkey: String,
     /// Number of transcript-tail characters sent as the remote ASR
-    /// `prompt` **within one hold** (0 = off; local SenseVoice ignores
-    /// prompts). Nothing is remembered across holds.
+    /// `prompt` **within one recording** (0 = off; local SenseVoice
+    /// ignores prompts). Nothing is remembered across recordings.
     pub context_chars: u32,
     /// Capture command: `"auto"` probes pw-record / parec / arecord, any
     /// other value is an argv split on spaces (test stubs use `cat`).
@@ -340,6 +340,7 @@ pub fn to_table(config: &Config) -> Table {
         "chinese_punct".into(),
         Value::Bool(config.engine.chinese_punct),
     );
+    engine.insert("full_width".into(), Value::Bool(config.engine.full_width));
     engine.insert(
         "user_learning".into(),
         Value::Bool(config.engine.user_learning),
@@ -518,11 +519,12 @@ mod tests {
     fn to_table_covers_every_field() {
         let table = to_table(&Config::default());
         let engine = table.get_table("engine").expect("engine");
-        assert_eq!(engine.len(), 9);
+        assert_eq!(engine.len(), 10);
         for key in [
             "enter_action",
             "double_pinyin",
             "chinese_punct",
+            "full_width",
             "user_learning",
             "page_size",
             "max_candidates",
