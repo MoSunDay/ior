@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+### feat(node04)：ior-asr-ctl 增 ensure + cron 看门狗；部署脚本 --min-free-mib / --ctl-only
+
+- **一句话**：node04 没有 systemd，vLLM 崩溃后没人拉起（排障记录：收到无法
+  解码的音频会 `EngineDeadError` 退出）。`ior-asr-ctl` 新增 `ensure`，由
+  `/etc/cron.d/ior-asr-watchdog` 每分钟以 root 调用：**在运行 → 不动；有维护
+  标记（上次是 `stop`）→ 不拉起；距上次 `start` < 300 s → 退避；GPU 0 空闲
+  显存 < `MIN_FREE_MIB`（默认 12000）→ 不拉起；否则 `start`**（时间戳先写再
+  发射，启动失败也退避；`nvidia-smi` 取不到显存视为未知不拦）。`stop` 置维护
+  标记，`start` / `restart` 清除。
+- **部署脚本**：`--min-free-mib N` 写入 env；`restart` 前显存预检（只告警）；
+  新增 `--ctl-only`——只更新 env / ctl / cron，不重启不冒烟（GPU 被占时先把
+  看门狗装上）；cron 未运行时 WARN；ctl 重入改用安装路径（cron 全路径 / sudo
+  裸名 / 符号调用一致）；TIP 的 `[llm.asr]` 改为 `[asr]`。
+- **验证**：新增 `scripts/tests/deploy_asr_node04_test.sh`——从部署脚本原样抽出
+  heredoc（远程脚本 `bash -n`、ctl `sh -n`、cron 字段 / 无 `%`），用假
+  start-stop-daemon / nvidia-smi 跑 ensure 五分支、维护标记、退避、
+  `MIN_FREE_MIB` 透传、经 PATH 裸名重入，用假 ssh 跑本地段 `--ctl-only`
+  隐含项与 `--min-free-mib` 校验；dash / bash / sh 各 43 项全过。
+- **现网状态（2026-12-08）**：ASR 在 node02（`ior-asr.service`，vLLM 0.31），
+  node04 跑 llama.cpp 润色（15.2 GB 占卡，空闲 6.8 GB < 12000）；node04 上仍是
+  旧 ctl（无 ensure）、未装 cron——看门狗**已就绪、未部署**，且 node04 兼作
+  LLM 主机期间不建议装 cron（llama-server 重启窗口会被 ensure 抢显存，见
+  docs/NODE04-DEPLOY.md「运维」）。低显存组合（`GPU_UTIL=0.5` +
+  `--max-model-len 8192`，11.0 GB）已在 node04 env、实测见 ASR 选型评估。
+- **文档**：docs/NODE04-DEPLOY.md 运维（看门狗五分支、`--ctl-only`、共享 GPU
+  注意、桩测试）与排障（看门狗没拉起按 skip 原因排查）；选项表补
+  `--min-free-mib` / `--ctl-only` 与 `--gpu-util` 覆写 env 的提醒。
+
 ### feat(voice)!：语音热键改为开关式 + ctrl+1 润色开关；ASR 升为顶层 [asr]、api_key 直写鉴权
 
 - **交互重构**：语音热键从「按住说话」改为**开关式（toggle）**——状态机仍是
