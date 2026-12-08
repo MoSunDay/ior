@@ -195,13 +195,14 @@
         含真机 LLM 轮（node04 llama.cpp Qwen3.8-27B，问句只整理不作答）；
         桩 `start_llm_stub` 改为按请求的 `"stream": true` 回 SSE（最终轮是
         流式请求，旧桩只回 JSON 导致「no content」回落原文）。
-  - [ ] `scripts/voice-doctor.sh --full`：exit 2——层 1–3、6 全过，层 4/5
+  - [x] `scripts/voice-doctor.sh --full`：首轮 exit 2——层 1–3、6 全过，层 4/5
         两条 FAIL 仅因 `/usr/lib/.../fcitx5/libior.so` 仍是旧构建（12 个
-        voice 符号、无 polish 符号）；`sudo cmake --install build` + 重启
-        fcitx5 后复跑，预期 0 FAIL。
+        voice 符号、无 polish 符号）；2026-12-08 安装新构建 + 重启 fcitx5
+        后复跑 → 0 FAIL（见下方「上线」）。
   - [ ] 真机 GUI E2E（现网 node02 ASR + node04 llama.cpp，`docs/VOICE-E2E-V3.md`
-        「改为点按开关后的回归」表）待安装新 `libior.so` 后跑：开关式开始 /
-        结束上屏、松开不结束录音、ctrl+1 开关润色、未开启不调 LLM、
+        「改为点按开关后的回归」表；新 `libior.so` 已于 2026-12-08 安装）：
+        开关式开始 / 结束上屏、松开不结束录音、ctrl+1 开关润色、未开启不调
+        LLM、
         Esc / 失焦取消、自动重复、长录音最终轮全量重转写、旧配置
         （`[llm.asr]` / `llm.live`）告警。
 - **复验（2026-12-08，评审修正后）**：
@@ -219,8 +220,8 @@
   - [x] 现网探测：`node02:8000/v1/models` → `Qwen/Qwen3-ASR-1.7B`（200）；
         `node04:8081/v1/models` → Qwen3.8-27B IQ4_XS gguf（200）；旧
         `node04:18000` / `node02:8081` 不可达
-  - [ ] `scripts/voice-doctor.sh --full` 与真机 GUI E2E 仍待 `sudo cmake
-        --install build` + 重启 fcitx5（同上）
+  - [x] `scripts/voice-doctor.sh --full`：2026-12-08 安装 + 重启 fcitx5 后
+        复跑 → 0 failed（见下方「上线」）
 - **复验（2026-12-08，收尾修正后：`FinalAnswer` / zombie 释放 / 连接预算 /
   E2E 超时锚点）**：
   - [x] `cargo fmt --all -- --check`
@@ -231,8 +232,8 @@
   - [x] `cmake -S crates/fcitx5-addon/cpp -B build -G Ninja && cmake --build build`
         → `build/libior.so` 39 个 `ior_engine_*`（= `ioraddon.h` 声明数，
         voice 17）
-  - [ ] `scripts/voice-doctor.sh --full` 与真机 GUI E2E 仍待 `sudo cmake
-        --install build` + 重启 fcitx5（同上）
+  - [x] `scripts/voice-doctor.sh --full`：2026-12-08 安装 + 重启 fcitx5 后
+        复跑 → 0 failed（见下方「上线」）
 - **复验（2026-12-08，复评修正后：HTTP 200 错误信封 / `take_text` 措辞 /
   `ffi.rs` 符号清单 / 文档对齐）**：
   - [x] `cargo fmt --all -- --check`
@@ -245,8 +246,16 @@
         → `build/libior.so` 39 个 `ior_engine_*`（= `ioraddon.h` 声明数，
         voice 17），8 条错误文案（含新增 `asr http 200 error envelope`）
         均在 .so 内
-  - [ ] `scripts/voice-doctor.sh --full` 与真机 GUI E2E 仍待 `sudo cmake
-        --install build` + 重启 fcitx5（同上）
+  - [x] `scripts/voice-doctor.sh --full`：2026-12-08 安装 + 重启 fcitx5 后
+        复跑 → 0 failed（见下方「上线」）
+- **上线（2026-12-08）**：评审修正批次提交为 `123757b` → `sudo cmake --install
+  build`（`libior.so` 2026-12-08 22:44 构建，39 个 `ior_engine_*`）→
+  `systemctl --user restart fcitx5`（`Loaded addon ior`；`asr model auto ->
+  Qwen/Qwen3-ASR-1.7B (from http://node02:8000/v1/models)`）→
+  `scripts/voice-doctor.sh --full`：**0 failed**（层 1–6 全过；真转写 18 字、
+  `llm_real_round` 经 node04:8081、`live_final_full_audio` / `live_no_degrade`、
+  `take_text_is_one_shot`、`polish_inert_llm_disabled`、`no_polish_no_llm_call`）。
+  真机 GUI E2E（`docs/VOICE-E2E-V3.md`）仍待跑。
 
 ## Related Docs
 

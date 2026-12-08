@@ -216,7 +216,7 @@ aux 行显示「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 · Esc 取消�
 | 二期 V1.5 ✅ 本地可选 | SenseVoice-Small 经 shell out `sherpa-onnx-offline` 接入；`auto` 本地优先、远端兜底，模型可选用 `scripts/download_models.sh --sensevoice` 下载 |
 | 二期 V1.6 ✅ 实时预览（默认开） | 录音期间用远端 trailing-window 重转写合成实时字幕（本地引擎不参与 partials，`voice.live = false` 关闭）；结束录音仍走全量引擎链并一次性上屏 |
 | 二期 V1.7 ✅ 按住=LLM 会话（交互已被 V1.8 取代） | C ABI v2→v3：一次按住 = 一个 chat 会话（`voice_start`/`voice_finish`/`voice_transcript_text` 替换 toggle/stop/hotkey_mode）；live 转写+回答预览、松开最终 ASR+LLM 上屏、Esc/失焦取消、零持久化；新增 `net` crate，`llm` 重写为 chat 客户端；真机 E2E 20 项 + 宿主直驱 30 项通过（`docs/VOICE-E2E-V3.md`） |
-| 二期 V1.8 🟡 toggle + ctrl+1 润色开关 + 顶层 `[asr]` | `` ctrl+` `` 第一次按开始、再按结束并上屏（松开不再结束录音，50 ms 宽限只吞自动重复）；录音中 `ctrl+1` 开关润色（`voice.polish_hotkey`，`none` 关闭；未开启不调用 LLM，光标上下文不再进 prompt）；最终轮全量重转写；`[llm.asr]` → 顶层 `[asr]`（旧键弃用告警、顶层优先），`llm.live` / `llm.surrounding_chars` 移除；`[asr]` / `[llm]` 新增 `protocol` / `api_key`（优先于 `api_key_env`）；C ABI 仍 v3 纯追加 5 个润色符号（34 → 39）；单测与 cmake 构建见 `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`，**真机 E2E 待跑** |
+| 二期 V1.8 🟡 toggle + ctrl+1 润色开关 + 顶层 `[asr]` | `` ctrl+` `` 第一次按开始、再按结束并上屏（松开不再结束录音，50 ms 宽限只吞自动重复）；录音中 `ctrl+1` 开关润色（`voice.polish_hotkey`，`none` 关闭；未开启不调用 LLM，光标上下文不再进 prompt）；最终轮全量重转写；`[llm.asr]` → 顶层 `[asr]`（旧键弃用告警、顶层优先），`llm.live` / `llm.surrounding_chars` 移除；`[asr]` / `[llm]` 新增 `protocol` / `api_key`（优先于 `api_key_env`）；C ABI 仍 v3 纯追加 5 个润色符号（34 → 39）；单测与 cmake 构建见 `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`；2026-12-08 已安装并 `voice-doctor.sh --full` 全绿，**真机 GUI E2E 待跑** |
 | 二期 V2~V4 | 语音：V2 本地 VAD+流式 ASR → V3 批量精解码 → V4 常驻 GPU 引擎槽位与模型管理 |
 
 ## 数据版权注意

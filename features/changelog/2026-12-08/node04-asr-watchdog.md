@@ -56,9 +56,14 @@
         `live_partial` / `finish_from_live` / `live_final_full_audio`（最终轮 ==
         全量直转）/ `live_no_degrade`——>30 s 录音走「最终请求不带 prompt」路径
         且最终转写未退化；node02 直转同一语料 7.6 s / 127 字。
-  - [ ] P0 本机上线：`/usr/lib/x86_64-linux-gnu/fcitx5/libior.so` 仍是 2026-12-06
-        构建——`sudo cmake --install build` + 重启 fcitx5 需授权与时机，且在途
-        批次未提交（装上去的就是批次工作树），**未做**。
+  - [x] P0 本机上线（2026-12-08 23:01）：评审修正批次已提交（`123757b`，
+        含 P0）→ `sudo cmake --install build`（`libior.so` 2026-12-08 22:44
+        构建，39 个 `ior_engine_*`）→ `systemctl --user restart fcitx5`
+        （`Loaded addon ior`，`asr model auto -> Qwen/Qwen3-ASR-1.7B`）→
+        `scripts/voice-doctor.sh --full` 0 failed（含 `llm_real_round`
+        node04:8081、`live_final_full_audio` / `live_no_degrade`、
+        `take_text_is_one_shot`、`polish_inert_llm_disabled`）。真机 GUI E2E
+        仍未跑（`docs/VOICE-E2E-V3.md`）。
   - [ ] node04 部署新 ctl + cron（`--ctl-only`）——**未做**：现网 node04 跑
         llama-server（15.2 GB，空闲 6781 MiB < 12000），且它是 LLM 主机：cron
         装上后 llama-server 重启窗口会被 ensure 抢显存。决策留待确认
@@ -76,7 +81,7 @@
     cron 在跑。
 - **对 P0 / P2 的影响**：P0（>30 s 最终请求不带 prompt）是客户端改动，与
   node04 看门狗无关；已由单测 + 宿主直驱（node02 真 ASR，43 s 语料）验证，
-  但本机 `libior.so` 仍是 2026-12-06 构建，P0 **未上线**。
+  本机 `libior.so` 已于 2026-12-08 换为含 P0 的构建并复跑 doctor 全绿（见上）。
   P2 低显存组合已实测（11.0 GB，见 ASR 选型评估）且已在 node04 env，但现网
   ASR 不在 node04，服务未运行。
 
