@@ -40,13 +40,15 @@ scripts/deploy-asr-node04.sh node04 \
 | `--vllm-index URL` | `https://wheels.vllm.ai/0.24.0/cu129/` | cu129 wheel 索引 |
 | `--torch-version V` | `2.11.0` | torch / torchaudio 版本 |
 | `--torch-index URL` | `https://download.pytorch.org/whl/cu129` | PyTorch wheel 索引 |
-| `--gpu-util F` | `0.85` | `--gpu-memory-utilization` |
+| `--gpu-util F` | `0.85` | `--gpu-memory-utilization`；**每次部署都覆写 env**，低显存组合要每次显式传 `0.5` + `--asr-args '--max-model-len 8192'` |
 | `--asr-args STR` | 空 | 追加给 `vllm serve` 的参数（引号包裹） |
 | `--model-source S` | `auto` | `auto` / `modelscope` / `hf` |
 | `--hf-endpoint URL` | `https://hf-mirror.com` | Hugging Face 下载镜像 |
 | `--pip-index URL` | 官方 PyPI | pip 镜像 |
 | `--python PATH` | `python3.10` | 创建 venv 的解释器（≥ 3.10） |
-| `--skip-install` | 关 | 跳过 venv/pip，只更新启动器并重启 |
+| `--min-free-mib N` | `12000` | 看门狗 `ensure` 拉起前要求的 GPU 0 空闲显存（MiB），写入 env |
+| `--ctl-only` | 关 | 只更新 env / ctl / cron 看门狗，不重启、不冒烟（隐含 `--skip-install --skip-model --no-smoke`） |
+| `--skip-install` | 关 | 跳过 venv/pip，只更新 env / ctl / cron 并重启 |
 | `--skip-model` | 关 | 跳过模型下载（目录已就绪） |
 | `--no-smoke` | 关 | 启动后不等待 `/v1/models` |
 
@@ -56,7 +58,10 @@ scripts/deploy-asr-node04.sh node04 \
 /home/vllm/venv/                     # Python 环境
 /home/vllm/models/Qwen3-ASR-1.7B/    # 本地模型（离线加载）
 /home/vllm/ior-asr.env               # 端口 / 模型 / GPU 参数
-/home/vllm/ior-asr-ctl               # start|stop|restart|status|logs
+/home/vllm/ior-asr-ctl               # start|stop|restart|status|logs|ensure
+/home/vllm/ior-asr.maintenance        # stop 置位、start/restart 清除；存在期间 ensure 不拉起
+/home/vllm/ior-asr.ensure.last        # 最近一次 start 的 epoch；ensure 据此退避 300 s
+/etc/cron.d/ior-asr-watchdog          # 每分钟 root 跑 ior-asr-ctl ensure（无 systemd 的替代）
 /home/vllm/ior-asr.log               # vLLM 日志
 /home/vllm/ior-asr.pid               # pidfile
 ```
@@ -160,11 +165,35 @@ scripts/voice-doctor.sh --full
 
 ```sh
 sudo /home/vllm/ior-asr-ctl start
-sudo /home/vllm/ior-asr-ctl stop
+sudo /home/vllm/ior-asr-ctl stop        # 置维护标记：看门狗不再拉起（有意停机）
 sudo /home/vllm/ior-asr-ctl restart
-sudo /home/vllm/ior-asr-ctl status
-sudo /home/vllm/ior-asr-ctl logs     # tail -f
+sudo /home/vllm/ior-asr-ctl status      # 非 0 即未运行（含 pidfile 残留）
+sudo /home/vllm/ior-asr-ctl logs        # tail -f
+sudo /home/vllm/ior-asr-ctl ensure      # 看门狗入口；手工跑一次可看 skip 原因
 ```
+
+**看门狗**（node04 无 systemd）：部署脚本写 `/etc/cron.d/ior-asr-watchdog`，
+每分钟以 root 跑 `ensure`，按顺序判断，命中即止：
+
+1. 在运行 → 不动；
+2. 有 `ior-asr.maintenance`（上一次是 `stop`，有意停机）→ 不拉起，`start` /
+   `restart` 解除；
+3. 距上次 `start` 不足 300 s（`ior-asr.ensure.last`，启动失败也算）→ 退避，
+   避免崩溃循环；
+4. GPU 0 空闲显存 < `MIN_FREE_MIB`（env，默认 12000；`--min-free-mib N`
+   覆写）→ 不拉起；`nvidia-smi` 取不到显存时视为未知、不拦；
+5. 以上都不满足才 `start`（先写时间戳再发射）。
+
+- **只更新 ctl / cron、不动服务**（GPU 被别的进程占着、或服务正在跑）：
+  `scripts/deploy-asr-node04.sh node04 --ctl-only`——不重启、不冒烟；服务
+  不在运行时看门狗会在显存够了之后自动拉起，不想拉起就先 `stop`。
+- **共享 GPU**：node04 同卡还跑着 llama-server（现网润色）。它重启的窗口里
+  显存是空的，`ensure` 可能趁机把 vLLM 拉起、把 llama-server 挤到起不来。
+  这种时期不要装 cron，或先 `stop` 置维护标记。
+- **cron 没在跑**：部署脚本会 `WARN`，`ensure` 永远不会触发；
+  `pgrep -x cron || pgrep -x crond` 自查。
+- 改过 ctl / cron 内容后跑 `scripts/tests/deploy_asr_node04_test.sh`（本地
+  桩，不需要 node04 / root）。
 
 ## 排障
 
@@ -181,11 +210,18 @@ sudo /home/vllm/ior-asr-ctl logs     # tail -f
   组合，服务重启后生效。
 - **服务自己退出 / `status` 有 pid 但端口不通**：vLLM 0.24 收到无法解码的
   音频会以 `ValueError: Invalid or unsupported audio file.` →
-  `EngineDeadError` 退出，`start-stop-daemon` 不会自动拉起，pidfile 可能
-  残留旧 pid。先 `ior-asr-ctl logs` 看原因，再 `nvidia-smi` 确认同卡没有
+  `EngineDeadError` 退出，pidfile 可能残留旧 pid（`ensure` 只认
+  `start-stop-daemon --status`，非 0 即未运行）。装了 cron 看门狗时 1 分钟内
+  自动拉起；没拉起就 `sudo ior-asr-ctl ensure` 手工跑一次看原因：
+  `skip (maintenance …)` = 之前 `stop` 过；`skip (backoff …)` = 距上次
+  start 不到 300 s；`skip (gpu free …)` = 显存被占（见下）。再
+  `ior-asr-ctl logs` 看退出原因。
+- **显存被占 / `ensure` 一直 `skip (gpu free …)`**：`nvidia-smi` 确认同卡没有
   其它进程占满显存（node04 是共享 GPU；2026-12-07 曾被 `/root/llama.cpp-latest`
-  的 llama-server 占 15 GB，此时 `start` 预计因 KV cache 不足起不来），释放后
-  再 `ior-asr-ctl start`。
+  的 llama-server 占 15 GB，此时 `start` 预计因 KV cache 不足起不来）。看门狗
+  不会去抢，显存空闲 ≥ `MIN_FREE_MIB` 后下一分钟自动拉起；要立刻起就
+  `ior-asr-ctl start`（建议先确认显存）。`grep 'ensure:' /home/vllm/ior-asr.log`
+  能看到每次拉起记录。
 - **prompt 不生效**：`curl http://node04:18000/version` 确认 vLLM ≥ 0.24；
   旧版会静默忽略该字段。注意 Qwen3-ASR 把 `prompt` 当「已解码文本」：
   prompt 里多出当前音频的文本会被原样输出，长录音的最终转写会因尾部窗口
