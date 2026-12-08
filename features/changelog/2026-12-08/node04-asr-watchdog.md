@@ -42,6 +42,23 @@
   - [x] `scripts/tests/deploy_asr_node04_test.sh`：dash / bash / sh 各 43 项全过
   - [x] `bash -n scripts/deploy-asr-node04.sh`；渲染后的 ctl `sh -n`、远程脚本
         `bash -n`、cron 字段检查（在桩测试内）
+  - [x] node04 真机 dry-run（零写入）：渲染后的 ctl 放到 node04 `/tmp` 以 root 跑
+        `sh -n` OK；`ensure` → `ensure: skip (gpu free 6781 MiB < min 12000 MiB)`
+        （真实 nvidia-smi 输出解析、旧 env 无 `MIN_FREE_MIB` 走默认 12000）；
+        `status` rc=1、未知命令 rc=2；`/home/vllm` 下无维护标记 / 时间戳写入。
+  - [x] 本机门禁（在途批次工作树）：`cargo fmt --all --check` / `cargo clippy
+        --workspace --all-targets` 0 警告 / `cargo test --workspace` 520 项全过
+        （含 P0 的 `long_recording_final_request_omits_the_live_prompt` /
+        `final_prompt_survives_only_inside_the_live_window`）；`cmake --build build`
+        通过，`build/libior.so`（22:25 重链）39 个 `ior_engine_*`。
+  - [x] 宿主直驱 C ABI（`voice_cabi_driver.py --engine build/libior.so`，ASR
+        node02，43 s 语料 `/tmp/ior-corpus-60s.wav` 实时回放）：33 项全过，含
+        `live_partial` / `finish_from_live` / `live_final_full_audio`（最终轮 ==
+        全量直转）/ `live_no_degrade`——>30 s 录音走「最终请求不带 prompt」路径
+        且最终转写未退化；node02 直转同一语料 7.6 s / 127 字。
+  - [ ] P0 本机上线：`/usr/lib/x86_64-linux-gnu/fcitx5/libior.so` 仍是 2026-12-06
+        构建——`sudo cmake --install build` + 重启 fcitx5 需授权与时机，且在途
+        批次未提交（装上去的就是批次工作树），**未做**。
   - [ ] node04 部署新 ctl + cron（`--ctl-only`）——**未做**：现网 node04 跑
         llama-server（15.2 GB，空闲 6781 MiB < 12000），且它是 LLM 主机：cron
         装上后 llama-server 重启窗口会被 ensure 抢显存。决策留待确认
@@ -58,7 +75,8 @@
     `GPU_UTIL=0.5` + `--max-model-len 8192`、无 `MIN_FREE_MIB`，无 cron 文件，
     cron 在跑。
 - **对 P0 / P2 的影响**：P0（>30 s 最终请求不带 prompt）是客户端改动，与
-  node04 看门狗无关；本机 `libior.so` 仍是 2026-12-06 构建，P0 **未上线**。
+  node04 看门狗无关；已由单测 + 宿主直驱（node02 真 ASR，43 s 语料）验证，
+  但本机 `libior.so` 仍是 2026-12-06 构建，P0 **未上线**。
   P2 低显存组合已实测（11.0 GB，见 ASR 选型评估）且已在 node04 env，但现网
   ASR 不在 node04，服务未运行。
 
