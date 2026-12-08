@@ -4,7 +4,10 @@
 # node04 没有 systemd，本脚本用 venv + start-stop-daemon 在后台运行 vLLM：
 #   /home/vllm/ior-asr-ctl start|stop|restart|status|logs|ensure
 #   /home/vllm/ior-asr.log
-#   /etc/cron.d/ior-asr-watchdog   每分钟 ensure：不在运行且无维护标记时拉起
+#   /etc/cron.d/ior-asr-watchdog   每分钟 ensure：不在运行、无维护标记、过了退避且
+#                        GPU 空闲 >= MIN_FREE_MIB 时才拉起（stop 置维护标记 = 有意停机）
+#   node04 是共享 GPU：若本机同时跑 llama-server（润色服务）等常驻进程，它重启的窗口里 ensure
+#   可能抢到空闲显存把 vLLM 拉起；该期间请保持 stop（维护标记）或不装 cron。
 #
 # 默认组合已按 node04 实测环境选择：Ubuntu 22.04 / Python 3.10 /
 # RTX 2080 Ti / 驱动 565.77 / CUDA 12.9 wheels。vLLM 0.24 起
@@ -31,6 +34,8 @@
 #   --torch-index URL    PyTorch 轮子索引（默认 cu129）
 #   --python PATH        用于创建 venv 的 Python（默认 python3.10）
 #   --min-free-mib N     看门狗 ensure 拉起前要求的 GPU 空闲显存（MiB，默认 12000）
+#   --ctl-only           只更新 env/ctl 与 cron 看门狗，不重启、不冒烟（隐含
+#                        --skip-install --skip-model --no-smoke；GPU 被占时先上看门狗）
 #   --skip-install       跳过 venv/pip（只更新 env/ctl、装 cron 看门狗并重启）
 #   --skip-model         跳过模型下载（模型目录已就绪时）
 #   --no-smoke           启动后不等待 /v1/models
@@ -46,7 +51,7 @@ VLLM_VERSION="0.24.0+cu129" TORCH_VERSION="2.11.0" TORCHVISION_VERSION="0.26.0"
 VLLM_INDEX="https://wheels.vllm.ai/0.24.0/cu129/"
 GPU_UTIL="0.85" ASR_ARGS="" MODEL_SOURCE="auto" HF_ENDPOINT="https://hf-mirror.com"
 PIP_INDEX="" TORCH_INDEX="https://download.pytorch.org/whl/cu129" MIN_FREE_MIB=12000
-PYTHON_BIN="python3.10" SKIP_INSTALL=0 SKIP_MODEL=0 SMOKE=1
+PYTHON_BIN="python3.10" SKIP_INSTALL=0 SKIP_MODEL=0 SMOKE=1 CTL_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -63,15 +68,17 @@ while [ $# -gt 0 ]; do
     --torch-index)    TORCH_INDEX="$2"; shift 2 ;;
     --python)         PYTHON_BIN="$2"; shift 2 ;;
     --min-free-mib)   MIN_FREE_MIB="$2"; shift 2 ;;
+    --ctl-only)       CTL_ONLY=1; shift ;;
     --skip-install)   SKIP_INSTALL=1; shift ;;
     --skip-model)     SKIP_MODEL=1; shift ;;
     --no-smoke)       SMOKE=0; shift ;;
-    -h|--help)        sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help)        sed -n '2,41p' "$0"; exit 0 ;;
     *) if [ -z "$REMOTE" ]; then REMOTE="$1"; shift
        else echo "unknown arg: $1" >&2; exit 1; fi ;;
   esac
 done
-[ -n "$REMOTE" ] || { sed -n '2,39p' "$0" >&2; exit 1; }
+if [ "$CTL_ONLY" = 1 ]; then SKIP_INSTALL=1 SKIP_MODEL=1 SMOKE=0; fi
+[ -n "$REMOTE" ] || { sed -n '2,44p' "$0" >&2; exit 1; }
 case "$MODEL_SOURCE" in auto|modelscope|hf) ;; *)
   echo "invalid --model-source: $MODEL_SOURCE (auto|modelscope|hf)" >&2; exit 1 ;; esac
 case "$MIN_FREE_MIB" in ''|*[!0-9]*) echo "invalid --min-free-mib: $MIN_FREE_MIB" >&2; exit 1 ;; esac
@@ -85,12 +92,12 @@ echo "deploy target: $REMOTE  ($ASR_MODEL -> $MODEL_DIR, port $ASR_PORT)"
 
 # ssh 会丢弃空参数（ASR_ARGS 常为空），因此用 %q 生成远程 shell 的
 # 环境变量前缀，空串也能以 '' 形式保留。
-REMOTE_FMT='ASR_PORT=%q ASR_MODEL=%q MODEL_DIR=%q SERVED_NAME=%q VLLM_VERSION=%q VLLM_INDEX=%q TORCH_VERSION=%q TORCHVISION_VERSION=%q GPU_UTIL=%q ASR_ARGS=%q MODEL_SOURCE=%q HF_ENDPOINT=%q PIP_INDEX=%q TORCH_INDEX=%q PYTHON_BIN=%q MIN_FREE_MIB=%q SKIP_INSTALL=%q SKIP_MODEL=%q SMOKE=%q bash -s'
+REMOTE_FMT='ASR_PORT=%q ASR_MODEL=%q MODEL_DIR=%q SERVED_NAME=%q VLLM_VERSION=%q VLLM_INDEX=%q TORCH_VERSION=%q TORCHVISION_VERSION=%q GPU_UTIL=%q ASR_ARGS=%q MODEL_SOURCE=%q HF_ENDPOINT=%q PIP_INDEX=%q TORCH_INDEX=%q PYTHON_BIN=%q MIN_FREE_MIB=%q SKIP_INSTALL=%q SKIP_MODEL=%q SMOKE=%q CTL_ONLY=%q bash -s'
 REMOTE_CMD=$(printf "$REMOTE_FMT" \
   "$ASR_PORT" "$ASR_MODEL" "$MODEL_DIR" "$SERVED_NAME" \
   "$VLLM_VERSION" "$VLLM_INDEX" "$TORCH_VERSION" "$TORCHVISION_VERSION" "$GPU_UTIL" \
   "$ASR_ARGS" "$MODEL_SOURCE" "$HF_ENDPOINT" "$PIP_INDEX" "$TORCH_INDEX" \
-  "$PYTHON_BIN" "$MIN_FREE_MIB" "$SKIP_INSTALL" "$SKIP_MODEL" "$SMOKE")
+  "$PYTHON_BIN" "$MIN_FREE_MIB" "$SKIP_INSTALL" "$SKIP_MODEL" "$SMOKE" "$CTL_ONLY")
 ssh "$REMOTE" "$REMOTE_CMD" <<'REMOTE_SCRIPT'
 set -euo pipefail
 
@@ -230,7 +237,9 @@ PY
       "$ASR_MODEL" "$MODEL_DIR"
   fi
 fi
-[ -f "$MODEL_DIR/config.json" ] || { echo "model dir incomplete: $MODEL_DIR" >&2; exit 1; }
+if [ "$CTL_ONLY" = 0 ]; then
+  [ -f "$MODEL_DIR/config.json" ] || { echo "model dir incomplete: $MODEL_DIR" >&2; exit 1; }
+fi
 
 # 4) 运行参数与 start-stop-daemon 控制脚本（无 systemd 的替代）。
 {
@@ -250,6 +259,9 @@ set -eu
 . /home/vllm/ior-asr.env
 PIDFILE=$SERVICE_HOME/ior-asr.pid
 LOG=$SERVICE_HOME/ior-asr.log
+# re-entry（restart/ensure → start）用安装路径而不是 $0：cron 全路径、sudo 裸名、
+# 符号链接调用都能回到同一份脚本。
+CTL=$SERVICE_HOME/ior-asr-ctl
 # stop 时置位、start/restart 清除；存在期间 ensure 不拉起（有意停机）。
 MAINT=$SERVICE_HOME/ior-asr.maintenance
 # 最近一次 start 的时间戳（epoch）：ensure 据此退避，避免崩溃循环。
@@ -294,7 +306,7 @@ case "${1:-start}" in
     rm -f "$MAINT"
     "$START_STOP_DAEMON" --stop --retry TERM/30/KILL/5 \
       --pidfile "$PIDFILE" --user vllm --remove-pidfile --oknodo
-    "$0" start
+    "$CTL" start
     ;;
   ensure)
     # cron 看门狗入口：只在「不在运行、无维护标记、已过退避、显存够」时拉起。
@@ -316,7 +328,7 @@ case "${1:-start}" in
       echo "ensure: skip (gpu free ${free} MiB < min ${MIN_FREE_MIB} MiB)"; exit 0
     fi
     echo "ensure: start (free=${free:-?} MiB, min=${MIN_FREE_MIB} MiB)" | tee -a "$LOG"
-    "$0" start >> "$LOG" 2>&1
+    "$CTL" start >> "$LOG" 2>&1
     ;;
   status)
     "$START_STOP_DAEMON" --status --pidfile "$PIDFILE" --user vllm
@@ -346,6 +358,24 @@ fi
 free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null |
   head -n 1 | tr -d ' ' || true)
 case "$free_mib" in ''|*[!0-9]*) free_mib="" ;; esac
+if [ "$CTL_ONLY" = 1 ]; then
+  echo "==> ctl-only: env/ctl/cron updated; service not restarted"
+  if [ -n "$free_mib" ]; then
+    echo "    GPU 0 free ${free_mib} MiB (ensure needs >= ${MIN_FREE_MIB} MiB to start)"
+  fi
+  cat <<TIP
+
+node04 ctl/cron 已更新（--ctl-only：未重启服务）。运维命令：
+  ssh $SVC_USER@host 不可用（nologin），请在 node04 上执行：
+    sudo $CTL start|stop|restart|status|logs|ensure
+  看门狗 /etc/cron.d/ior-asr-watchdog 每分钟 ensure：不在运行、无维护标记、
+    距上次 start >= 300 s 且 GPU 空闲 >= ${MIN_FREE_MIB} MiB 才拉起；
+    有意停机用 stop（置维护标记），start/restart 解除。
+  让新 env 生效：sudo $CTL restart。若 GPU 正被其它进程占用（如 llama-server），
+    不想让它一空闲就被拉起就先 stop；同卡常驻 llama-server 时建议不装 cron。
+TIP
+  exit 0
+fi
 if [ -n "$free_mib" ] && [ "$free_mib" -lt "$MIN_FREE_MIB" ]; then
   echo "WARN: GPU 0 free ${free_mib} MiB < MIN_FREE_MIB=$MIN_FREE_MIB; vLLM (GPU_UTIL=$GPU_UTIL) may fail to start" >&2
 fi
@@ -353,7 +383,7 @@ fi
 echo "==> start vLLM"
 as_root "$CTL" restart
 
-# 5) 等待 /v1/models；失败时直接打印日志尾部。
+# 5) 等待 /v1/models；失败时直接打印日志尾部（--ctl-only 已在上一步退出）。
 if [ "$SMOKE" = 1 ]; then
   echo "==> waiting for 127.0.0.1:$ASR_PORT/v1/models with $SERVED_NAME (up to 15 min)"
   ready=0
@@ -386,7 +416,7 @@ node04 部署完成。运维命令：
   看门狗 /etc/cron.d/ior-asr-watchdog 每分钟 ensure：不在运行、无维护标记、
     距上次 start >= 300 s 且 GPU 空闲 >= ${MIN_FREE_MIB} MiB 才拉起；
     有意停机用 stop（置维护标记），start/restart 解除。
-  ior 配置（[llm.asr]）：
+  ior 配置（[asr]）：
     endpoint = "http://node04:$ASR_PORT/v1/audio/transcriptions"
     model    = "$SERVED_NAME"
 TIP
