@@ -1,4 +1,4 @@
-最后验证：2026-12-07 ·（语音改点按开关 + `ctrl+1` 润色开关 + 顶层 `[asr]` + `net::auth::Secret`：cargo test --workspace 501 项全绿、fmt/clippy/行数门禁 OK、cmake 壳构建通过、宿主直驱 C ABI 驱动全过（含真机 LLM 轮）；真机 GUI E2E 待 `sudo cmake --install build` + 重启 fcitx5 后按 docs/VOICE-E2E-V3.md 跑）
+最后验证：2026-12-08 ·（评审修正批次 `123757b` 上线：cargo test --workspace 521 项全绿、fmt/clippy/行数门禁 OK、cmake 壳构建通过；`sudo cmake --install build` + 重启 fcitx5 后 `voice-doctor.sh --full` 0 failed——node02 真 ASR 转写 + node04 llama.cpp 真 LLM 轮 + live 全量/不退化；真机 GUI E2E 待按 docs/VOICE-E2E-V3.md 跑）
 
 # ior 仓库记忆
 
