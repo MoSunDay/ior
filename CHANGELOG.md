@@ -21,7 +21,9 @@
   heredoc（远程脚本 `bash -n`、ctl `sh -n`、cron 字段 / 无 `%`），用假
   start-stop-daemon / nvidia-smi 跑 ensure 五分支、维护标记、退避、
   `MIN_FREE_MIB` 透传、经 PATH 裸名重入，用假 ssh 跑本地段 `--ctl-only`
-  隐含项与 `--min-free-mib` 校验；dash / bash / sh 各 43 项全过。
+  隐含项与 `--min-free-mib` 校验；dash / bash / sh 各 43 项全过。node04 真机
+  dry-run（零写入）：`ensure` → `skip (gpu free 6781 MiB < min 12000 MiB)`，
+  旧 env 无 `MIN_FREE_MIB` 走默认值。
 - **现网状态（2026-12-08）**：ASR 在 node02（`ior-asr.service`，vLLM 0.31），
   node04 跑 llama.cpp 润色（15.2 GB 占卡，空闲 6.8 GB < 12000）；node04 上仍是
   旧 ctl（无 ensure）、未装 cron——看门狗**已就绪、未部署**，且 node04 兼作
