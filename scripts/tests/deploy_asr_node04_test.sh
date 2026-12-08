@@ -6,7 +6,7 @@
 # 2. 用假的 start-stop-daemon / nvidia-smi 跑 ctl：ensure 五个分支、维护标记、
 #    退避、MIN_FREE_MIB 透传、restart/ensure 经安装路径重入（不依赖 $0）。
 # 3. 用假的 ssh 跑部署脚本本地段：--ctl-only 隐含项、--min-free-mib 校验与透传、--help。
-# 用法：scripts/tests/deploy_asr_node04.sh   （退出码 0 = 全部通过）
+# 用法：scripts/tests/deploy_asr_node04_test.sh（退出码 0 = 全部通过；SH=dash 可换解释器）
 set -u
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
