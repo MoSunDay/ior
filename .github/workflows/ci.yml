@@ -7,7 +7,11 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,9 +26,39 @@ jobs:
       - name: test
         run: cargo test --workspace
       - name: line limits
+        if: matrix.os == 'ubuntu-latest'
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
           ./scripts/check_line_limits.sh "${BASE:-HEAD~1}"
+
+  linux-addon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: install fcitx5 dev deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev \
+            cmake ninja-build pkg-config
+      - name: build Linux fcitx5 addon
+        run: |
+          cmake -S crates/fcitx5-addon/cpp -B crates/fcitx5-addon/cpp/build -G Ninja
+          cmake --build crates/fcitx5-addon/cpp/build
+      - name: run voice_panel C++ unit tests
+        run: |
+          g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/voice_panel.cpp \
+            crates/fcitx5-addon/cpp/voice_panel_test.cpp -o /tmp/voice_panel_test
+          /tmp/voice_panel_test
+
+  macos-imk:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build macOS IMK bundle (ior.app)
+        run: crates/macos-imk/scripts/build-macos.sh
 
   # 性能回归（参考性，不阻断）：P0 验收基线 10 万词编译 <1s、查询 <10µs
   bench:

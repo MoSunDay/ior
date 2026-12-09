@@ -1,0 +1,279 @@
+//! Shared panel ViewModel, voice polling, candidate click/delete, mode
+//! toggles, focus-loss reset, and timer callbacks for Linux and macOS.
+
+use std::time::{Duration, Instant};
+
+use engine_core::width;
+
+use crate::engine_state::{self, IorEngine};
+use crate::host_keys::stop_host_capture;
+use crate::host_state::{
+    self, ACT_DELETE_CHANGED, ACT_ERROR_TIMER, ACT_HINT_TIMER, ACT_SAVE_USERDB, ACT_UPDATE_UI,
+    ACT_WIDTH_CHANGED, MODE_HINT_MS, VOICE_ERROR_MS, VOICE_STREAM_PAINT_MS,
+};
+use crate::voice::{self, STATE_ERROR, STATE_IDLE, STATE_RECORDING};
+
+/// Recomputes `panel_preedit_buf`, `panel_aux_buf`, `panel_visible`, and
+/// `candidates_visible` from live engine + voice + host state. Returns
+/// `ACT_ERROR_TIMER` on the first paint of a new voice error.
+pub fn refresh_panel(engine: &mut IorEngine) -> u32 {
+    let voice_state = voice::phase(&engine.voice);
+    let mut actions = 0u32;
+
+    if voice_state != STATE_IDLE {
+        let (line, aux) = voice_panel_lines(engine, voice_state);
+        engine.host.panel_preedit_buf = engine_state::to_cstring(&line);
+        engine.host.panel_aux_buf = engine_state::to_cstring(&aux);
+        engine.host.panel_visible = true;
+        engine.host.candidates_visible = false;
+        if voice_state == STATE_ERROR && engine.host.voice_state_seen != STATE_ERROR {
+            engine.host.hint_duration_ms = VOICE_ERROR_MS;
+            actions |= ACT_ERROR_TIMER;
+        }
+        engine.host.voice_state_seen = voice_state;
+        engine.host.last_voice_paint_at = Some(Instant::now());
+        return actions;
+    }
+
+    engine.host.voice_state_seen = STATE_IDLE;
+    engine.host.last_voice_paint_at = None;
+    let preedit = engine.preedit_buf.to_str().unwrap_or("").to_string();
+    let aux = if engine.host.delete_mode {
+        "Click a candidate to delete it from the user dictionary (Esc exits)".to_string()
+    } else {
+        engine.host.transient_hint.clone()
+    };
+    let has_cands = !engine.candidates_buf.is_empty();
+    engine.host.panel_preedit_buf = engine_state::to_cstring(&preedit);
+    engine.host.panel_aux_buf = engine_state::to_cstring(&aux);
+    engine.host.candidates_visible = has_cands;
+    engine.host.panel_visible = !preedit.is_empty() || !aux.is_empty() || has_cands;
+    actions
+}
+
+fn voice_panel_lines(engine: &IorEngine, voice_state: u32) -> (String, String) {
+    if voice_state == STATE_ERROR {
+        let err = voice::last_error(&engine.voice);
+        let line = if err.is_empty() {
+            "[voice] failed".to_string()
+        } else {
+            format!("[voice] {err}")
+        };
+        return (line, String::new());
+    }
+    let answer = voice::answer_text(&engine.voice);
+    let transcript = voice::transcript_text(&engine.voice);
+    if voice_state == STATE_RECORDING {
+        let line = if !answer.is_empty() {
+            answer.to_string()
+        } else {
+            transcript.to_string()
+        };
+        let mut aux = recording_hint(engine);
+        if !answer.is_empty() && !transcript.is_empty() {
+            aux = format!("{transcript} · {aux}");
+        }
+        return (line, aux);
+    }
+    // Finalizing: keep last preview visible while final ASR (+ polish) runs.
+    let line = if !answer.is_empty() {
+        answer.to_string()
+    } else {
+        "整理中…".to_string()
+    };
+    (line, "整理中…".to_string())
+}
+
+fn recording_hint(engine: &IorEngine) -> String {
+    let hotkey = engine
+        .voice
+        .settings
+        .hotkey_label
+        .to_str()
+        .unwrap_or("ctrl+`");
+    let polish_usable = voice::polish_hotkey(&engine.voice).0 != 0;
+    let mut hint = format!("再按 {hotkey} 上屏");
+    if polish_usable {
+        let polish = engine
+            .voice
+            .settings
+            .polish_hotkey_label
+            .to_str()
+            .unwrap_or("");
+        if !polish.is_empty() {
+            let label = if voice::polish_armed(&engine.voice) != 0 {
+                format!(" · {polish} 取消润色")
+            } else {
+                format!(" · {polish} 润色")
+            };
+            hint.push_str(&label);
+        }
+    }
+    hint.push_str(" · Esc 取消");
+    hint
+}
+
+/// Drains the voice worker and translates transitions/commits into host actions.
+pub fn poll_voice(engine: &mut IorEngine) -> u32 {
+    let before = voice::phase(&engine.voice);
+    let polled = voice::poll(&mut engine.voice);
+    let after = voice::phase(&engine.voice);
+    if before != after {
+        eprintln!("ior: voice: poll (state {before} -> {after})");
+    }
+    let mut actions = 0u32;
+    if before == STATE_RECORDING && after != STATE_RECORDING {
+        actions |= stop_host_capture(engine);
+    }
+    if polled != 1 {
+        let answer = voice::answer_text(&engine.voice).to_string();
+        let transcript = voice::transcript_text(&engine.voice).to_string();
+        let state_changed = before != after;
+        let transcript_changed = transcript != engine.host.last_voice_transcript;
+        let answer_changed = answer != engine.host.last_voice_answer;
+        if after == STATE_IDLE {
+            engine.host.last_voice_answer.clear();
+            engine.host.last_voice_transcript.clear();
+            engine.host.last_voice_paint_at = None;
+            if state_changed || answer_changed || transcript_changed {
+                actions |= ACT_UPDATE_UI | refresh_panel(engine);
+            }
+            return actions;
+        }
+        // State changes, new transcripts, and the first/cleared answer paint
+        // immediately; steady-state token deltas coalesce to 100ms (leaving
+        // `last_voice_answer` untouched when throttled so trailing tokens
+        // always paint on the next tick once the window elapses).
+        let immediate = state_changed
+            || transcript_changed
+            || (engine.host.last_voice_answer.is_empty() != answer.is_empty());
+        let should_paint = immediate
+            || (answer_changed
+                && engine
+                    .host
+                    .last_voice_paint_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(VOICE_STREAM_PAINT_MS)));
+        if should_paint {
+            engine.host.last_voice_answer = answer;
+            engine.host.last_voice_transcript = transcript;
+            actions |= ACT_UPDATE_UI | refresh_panel(engine);
+        }
+        return actions;
+    }
+
+    engine.host.last_voice_answer.clear();
+    engine.host.last_voice_transcript.clear();
+    engine.host.last_voice_paint_at = None;
+    actions |= stop_host_capture(engine);
+    let text = voice::take_text(&mut engine.voice).to_string();
+    if text.is_empty() {
+        return actions | ACT_UPDATE_UI | refresh_panel(engine);
+    }
+    if !engine.session.raw.is_empty() {
+        engine_state::reset(engine);
+    }
+    actions |= host_state::stage_commit(&mut engine.host, &text);
+    actions | ACT_UPDATE_UI | refresh_panel(engine)
+}
+
+/// Candidate click at `page_local_index`: either deletes the learned entry
+/// (when in delete mode) or commits the candidate (with learning + userdb save).
+pub fn select_candidate(engine: &mut IorEngine, page_local_index: u32) -> u32 {
+    if engine.host.delete_mode {
+        engine.host.delete_mode = false;
+        let word = engine
+            .candidates_buf
+            .get(page_local_index as usize)
+            .and_then(|c| c.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let result = engine_state::delete_page_local(engine, page_local_index);
+        let mut actions = ACT_DELETE_CHANGED | ACT_UPDATE_UI | ACT_HINT_TIMER;
+        engine.host.hint_duration_ms = MODE_HINT_MS;
+        if result == 0 {
+            engine.host.transient_hint = format!("Deleted learned word {word}");
+            actions |= ACT_SAVE_USERDB;
+        } else {
+            engine.host.transient_hint = format!("{word} is not a learned word (result {result})");
+        }
+        return actions | refresh_panel(engine);
+    }
+
+    let mut actions = ACT_UPDATE_UI;
+    if engine_state::select_page_local(engine, page_local_index) {
+        engine_state::take_commit(engine);
+        let text = engine.commit_buf.to_str().unwrap_or("").to_string();
+        let commit_bit = host_state::stage_commit(&mut engine.host, &text);
+        if commit_bit != 0 {
+            actions |= commit_bit | ACT_SAVE_USERDB;
+        }
+    }
+    engine.host.transient_hint.clear();
+    actions | refresh_panel(engine)
+}
+
+/// Toggles full-width mode from the menu/status area and sets the 1s hint.
+pub fn toggle_full_width(engine: &mut IorEngine) -> u32 {
+    let target = !engine.session.full_width;
+    let next = width::set_full_width(&mut engine.session, target);
+    engine.host.transient_hint = if next { "Full-width" } else { "Half-width" }.to_string();
+    engine.host.hint_duration_ms = MODE_HINT_MS;
+    ACT_WIDTH_CHANGED | ACT_UPDATE_UI | ACT_HINT_TIMER | refresh_panel(engine)
+}
+
+/// Toggles one-shot delete-learned-word mode from the menu/status area.
+pub fn toggle_delete_mode(engine: &mut IorEngine) -> u32 {
+    engine.host.delete_mode = !engine.host.delete_mode;
+    engine.host.transient_hint = if engine.host.delete_mode {
+        "Click a candidate to delete it (Esc exits)".to_string()
+    } else {
+        "Delete mode off".to_string()
+    };
+    engine.host.hint_duration_ms = MODE_HINT_MS;
+    ACT_DELETE_CHANGED | ACT_UPDATE_UI | ACT_HINT_TIMER | refresh_panel(engine)
+}
+
+/// Focus loss / client switch reset: cancels voice and clears composition
+/// while deliberately keeping `voice_hotkey_down` so repeats of an aborted
+/// hold cannot start a new recording in the newly focused window.
+pub fn reset(engine: &mut IorEngine) -> u32 {
+    let mut actions = ACT_UPDATE_UI;
+    if engine.host.delete_mode {
+        engine.host.delete_mode = false;
+        actions |= ACT_DELETE_CHANGED;
+    }
+    engine.host.voice_polish_down = false;
+    engine.host.voice_hotkey_released_at = None;
+    engine.host.voice_polish_released_at = None;
+    engine.host.last_voice_answer.clear();
+    engine.host.last_voice_transcript.clear();
+    engine.host.last_voice_paint_at = None;
+    engine.host.transient_hint.clear();
+    actions |= stop_host_capture(engine);
+    voice::cancel(&mut engine.voice);
+    engine_state::reset(engine);
+    actions | refresh_panel(engine)
+}
+
+/// One-shot mode-hint timer expiry: clears transient hint unless a voice
+/// session currently owns the auxiliary line.
+pub fn clear_hint(engine: &mut IorEngine) -> u32 {
+    if voice::phase(&engine.voice) != STATE_IDLE {
+        return 0;
+    }
+    if engine.host.transient_hint.is_empty() {
+        return 0;
+    }
+    engine.host.transient_hint.clear();
+    ACT_UPDATE_UI | refresh_panel(engine)
+}
+
+/// One-shot 8s voice-error timer expiry: dismisses the error state only if
+/// no new session replaced it in the meantime.
+pub fn dismiss_voice_error(engine: &mut IorEngine) -> u32 {
+    if voice::phase(&engine.voice) != STATE_ERROR {
+        return 0;
+    }
+    voice::cancel(&mut engine.voice);
+    ACT_UPDATE_UI | refresh_panel(engine)
+}

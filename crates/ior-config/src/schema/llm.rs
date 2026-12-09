@@ -251,13 +251,35 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_errors_carry_their_section_path() {
-        for endpoint in ["node02:8000", "https://node02:8000"] {
+    fn endpoint_accepts_https_and_rejects_bad_urls() {
+        for endpoint in [
+            "https://api.openai.com/v1/audio/transcriptions",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ] {
+            let mut t = default_table();
+            section_mut(&mut t, &["asr"]).insert("endpoint".into(), Value::Str(endpoint.into()));
+            assert_eq!(
+                from_table(&t).expect("https asr").config.asr.endpoint,
+                endpoint
+            );
+            let mut t = default_table();
+            section_mut(&mut t, &["llm"]).insert("endpoint".into(), Value::Str(endpoint.into()));
+            assert_eq!(
+                from_table(&t).expect("https llm").config.llm.endpoint,
+                endpoint
+            );
+        }
+        for endpoint in [
+            "node02:8000",
+            "ftp://node02:8000",
+            "https://",
+            "http://:8000",
+        ] {
             let mut t = default_table();
             section_mut(&mut t, &["asr"]).insert("endpoint".into(), Value::Str(endpoint.into()));
             assert_eq!(
                 from_table(&t).unwrap_err(),
-                format!("asr.endpoint: expected an http:// URL, got \"{endpoint}\"")
+                format!("asr.endpoint: expected an http:// or https:// URL, got \"{endpoint}\"")
             );
             let mut t = default_table();
             let legacy =
@@ -265,15 +287,17 @@ mod tests {
             section_mut(&mut t, &["llm"]).insert("asr".into(), Value::Table(legacy));
             assert_eq!(
                 from_table(&t).unwrap_err(),
-                format!("llm.asr.endpoint: expected an http:// URL, got \"{endpoint}\"")
+                format!(
+                    "llm.asr.endpoint: expected an http:// or https:// URL, got \"{endpoint}\""
+                )
             );
         }
         let mut t = default_table();
         section_mut(&mut t, &["llm"])
-            .insert("endpoint".into(), Value::Str("https://node02:8001".into()));
+            .insert("endpoint".into(), Value::Str("ftp://node02:8001".into()));
         assert_eq!(
             from_table(&t).unwrap_err(),
-            "llm.endpoint: expected an http:// URL, got \"https://node02:8001\""
+            "llm.endpoint: expected an http:// or https:// URL, got \"ftp://node02:8001\""
         );
     }
 

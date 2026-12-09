@@ -1,0 +1,179 @@
+// ior shared C ABI v3 header — single source of truth consumed by BOTH:
+//   - Linux fcitx5 C++ thin shell (crates/fcitx5-addon/cpp)
+//   - macOS InputMethodKit Swift thin shell (crates/macos-imk)
+//
+// Contract:
+//  - Opaque handle `IorEngineC*` from `ior_engine_new` or
+//    `ior_engine_new_with_dirs`; release once with `ior_engine_free`.
+//  - Returned `const char*` values are UTF-8, NUL-terminated, never NULL
+//    (except `ior_engine_candidate` when out of range), and valid only
+//    until the next `ior_*` call on the same engine. Copy before calling
+//    another function; never free them.
+//  - Every entry point tolerates a NULL engine pointer cleanly.
+//  - The engine is driven on the host's main loop thread (only
+//    `ior_host_voice_push_pcm` / `ior_host_voice_host_capture_eof` are
+//    internally mutex-synchronized).
+#ifndef IOR_ENGINE_H_
+#define IOR_ENGINE_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct IorEngineC IorEngineC;
+
+// Voice state codes of `ior_engine_voice_state`.
+#define IOR_VOICE_STATE_IDLE 0u
+#define IOR_VOICE_STATE_RECORDING 1u
+#define IOR_VOICE_STATE_FINALIZING 2u
+#define IOR_VOICE_STATE_ERROR 3u
+
+// Canonical modifier bitmask shared by Linux fcitx5 and macOS KeyTranslator.
+#define IOR_MOD_SHIFT 0x0001u
+#define IOR_MOD_CTRL  0x0004u
+#define IOR_MOD_ALT   0x0008u
+#define IOR_MOD_SUPER 0x0040u
+
+// Action bitmask returned by `ior_host_*` functions.
+#define IOR_HOST_ACT_CONSUMED       0x0001u
+#define IOR_HOST_ACT_FILTER_ONLY    0x0002u
+#define IOR_HOST_ACT_COMMIT         0x0004u
+#define IOR_HOST_ACT_UPDATE_UI      0x0008u
+#define IOR_HOST_ACT_SAVE_USERDB    0x0010u
+#define IOR_HOST_ACT_HINT_TIMER     0x0020u
+#define IOR_HOST_ACT_ERROR_TIMER    0x0040u
+#define IOR_HOST_ACT_CAPTURE_START  0x0080u
+#define IOR_HOST_ACT_CAPTURE_STOP   0x0100u
+#define IOR_HOST_ACT_WIDTH_CHANGED  0x0200u
+#define IOR_HOST_ACT_DELETE_CHANGED 0x0400u
+
+// ---------------------------------------------------------------------------
+// Core engine ABI v3 (39 symbols, backwards compatible)
+// ---------------------------------------------------------------------------
+uint32_t ior_engine_abi_version(void);
+IorEngineC* ior_engine_new(void);
+void ior_engine_free(IorEngineC* engine);
+void ior_engine_reset(IorEngineC* engine);
+int32_t ior_engine_process_key(IorEngineC* engine, uint32_t keysym);
+const char* ior_engine_preedit(const IorEngineC* engine);
+uint32_t ior_engine_candidate_count(const IorEngineC* engine);
+const char* ior_engine_candidate(const IorEngineC* engine, uint32_t index);
+const char* ior_engine_take_commit(IorEngineC* engine);
+int32_t ior_engine_page_next(IorEngineC* engine);
+int32_t ior_engine_page_prev(IorEngineC* engine);
+uint32_t ior_engine_page_info(const IorEngineC* engine);
+int32_t ior_engine_page_key_direction(const IorEngineC* engine, uint32_t keysym);
+const char* ior_engine_select(IorEngineC* engine, uint32_t page_local_index);
+int32_t ior_engine_candidate_delete(IorEngineC* engine, uint32_t page_local_index);
+uint32_t ior_engine_ascii_mode(const IorEngineC* engine);
+uint32_t ior_engine_set_ascii_mode(IorEngineC* engine, uint32_t enable);
+uint32_t ior_engine_full_width(const IorEngineC* engine);
+uint32_t ior_engine_set_full_width(IorEngineC* engine, uint32_t enable);
+int32_t ior_engine_userdb_save(IorEngineC* engine, const char* path);
+int32_t ior_engine_userdb_load(IorEngineC* engine, const char* path);
+int32_t ior_engine_userdb_decay(IorEngineC* engine, uint32_t elapsed_secs,
+                                uint32_t half_life_secs);
+
+// Voice session symbols (ABI v3)
+uint32_t ior_engine_voice_hotkey_keysym(const IorEngineC* engine);
+uint32_t ior_engine_voice_hotkey_mods(const IorEngineC* engine);
+const char* ior_engine_voice_hotkey_name(const IorEngineC* engine);
+uint32_t ior_engine_voice_state(const IorEngineC* engine);
+uint32_t ior_engine_voice_start(IorEngineC* engine, const char* surrounding,
+                                uint32_t cursor);
+uint32_t ior_engine_voice_finish(IorEngineC* engine);
+uint32_t ior_engine_voice_cancel(IorEngineC* engine);
+uint32_t ior_engine_voice_poll(IorEngineC* engine);
+const char* ior_engine_voice_partial_text(const IorEngineC* engine);
+const char* ior_engine_voice_transcript_text(const IorEngineC* engine);
+const char* ior_engine_voice_take_text(IorEngineC* engine);
+const char* ior_engine_voice_last_error(const IorEngineC* engine);
+
+// Voice polish hotkey symbols (ABI v3, additive)
+uint32_t ior_engine_voice_polish_hotkey_keysym(const IorEngineC* engine);
+uint32_t ior_engine_voice_polish_hotkey_mods(const IorEngineC* engine);
+const char* ior_engine_voice_polish_hotkey_name(const IorEngineC* engine);
+uint32_t ior_engine_voice_polish(IorEngineC* engine);
+uint32_t ior_engine_voice_polish_armed(const IorEngineC* engine);
+
+// Model & polish-prompt configuration UI + hot reload (ABI v3, additive)
+const char* ior_engine_config_default_llm_system_prompt(void);
+const char* ior_engine_config_asr_endpoint(const IorEngineC* engine);
+const char* ior_engine_config_asr_model(const IorEngineC* engine);
+const char* ior_engine_config_asr_api_key(const IorEngineC* engine);
+const char* ior_engine_config_llm_endpoint(const IorEngineC* engine);
+const char* ior_engine_config_llm_model(const IorEngineC* engine);
+const char* ior_engine_config_llm_api_key(const IorEngineC* engine);
+const char* ior_engine_config_llm_system_prompt(const IorEngineC* engine);
+int32_t ior_engine_set_model_config(IorEngineC* engine,
+                                    const char* asr_endpoint,
+                                    const char* asr_model,
+                                    const char* asr_api_key,
+                                    const char* llm_endpoint,
+                                    const char* llm_model,
+                                    const char* llm_api_key,
+                                    const char* llm_system_prompt);
+int32_t ior_engine_reload_config(IorEngineC* engine);
+
+// Model & polish-prompt configuration symbols (ABI v3, additive)
+const char* ior_engine_config_asr_endpoint(const IorEngineC* engine);
+const char* ior_engine_config_asr_model(const IorEngineC* engine);
+const char* ior_engine_config_asr_api_key(const IorEngineC* engine);
+const char* ior_engine_config_llm_endpoint(const IorEngineC* engine);
+const char* ior_engine_config_llm_model(const IorEngineC* engine);
+const char* ior_engine_config_llm_api_key(const IorEngineC* engine);
+const char* ior_engine_config_llm_system_prompt(const IorEngineC* engine);
+const char* ior_engine_config_default_llm_system_prompt(void);
+int32_t ior_engine_set_model_config(IorEngineC* engine,
+                                    const char* asr_endpoint,
+                                    const char* asr_model,
+                                    const char* asr_api_key,
+                                    const char* llm_endpoint,
+                                    const char* llm_model,
+                                    const char* llm_api_key,
+                                    const char* llm_system_prompt);
+int32_t ior_engine_reload_config(IorEngineC* engine);
+
+// ---------------------------------------------------------------------------
+// Unified cross-platform host controller & native capture (ABI v3, additive)
+// ---------------------------------------------------------------------------
+IorEngineC* ior_engine_new_with_dirs(const char* config_dir,
+                                     const char* data_dir,
+                                     const char* bundle_data_dir);
+int32_t ior_host_load_default_userdb(IorEngineC* engine);
+int32_t ior_host_save_default_userdb(const IorEngineC* engine);
+
+uint32_t ior_host_key_event(IorEngineC* engine, uint32_t keysym, uint32_t mods,
+                            uint32_t is_release, uint32_t is_repeat);
+uint32_t ior_host_select_candidate(IorEngineC* engine, uint32_t page_local_index);
+uint32_t ior_host_toggle_full_width(IorEngineC* engine);
+uint32_t ior_host_toggle_delete_mode(IorEngineC* engine);
+uint32_t ior_host_reset(IorEngineC* engine);
+uint32_t ior_host_poll_voice(IorEngineC* engine);
+uint32_t ior_host_clear_hint(IorEngineC* engine);
+uint32_t ior_host_dismiss_voice_error(IorEngineC* engine);
+
+const char* ior_host_take_commit(IorEngineC* engine);
+const char* ior_host_panel_preedit(const IorEngineC* engine);
+const char* ior_host_panel_aux(const IorEngineC* engine);
+uint32_t ior_host_panel_visible(const IorEngineC* engine);
+uint32_t ior_host_panel_candidates_visible(const IorEngineC* engine);
+uint32_t ior_host_hint_duration_ms(const IorEngineC* engine);
+uint32_t ior_host_delete_mode(const IorEngineC* engine);
+
+void ior_host_voice_set_host_capture(IorEngineC* engine, uint32_t enable);
+uint32_t ior_host_voice_uses_host_capture(const IorEngineC* engine);
+uint32_t ior_host_voice_push_pcm(const IorEngineC* engine, const uint8_t* data,
+                                 size_t len);
+void ior_host_voice_host_capture_eof(const IorEngineC* engine,
+                                     const char* error_utf8);
+uint32_t ior_host_voice_sample_rate(const IorEngineC* engine);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif
+
+#endif // IOR_ENGINE_H_

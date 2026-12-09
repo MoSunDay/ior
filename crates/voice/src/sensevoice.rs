@@ -96,12 +96,16 @@ pub fn probe_model_dir(explicit: &str) -> Option<PathBuf> {
 }
 
 /// Candidate model directories in probe order. `$IOR_MODELS_DIR` is the
-/// downloader's root override and wins, then `$XDG_DATA_HOME`, then `$HOME`.
+/// downloader's root override and wins, then platform user data dirs
+/// (`~/Library/Application Support/ior/models` on macOS, `$XDG_DATA_HOME`,
+/// `$HOME/.local/share`), plus optional bundle resources (`$IOR_BUNDLE_DATA_DIR`).
 fn auto_model_dirs() -> Vec<PathBuf> {
     auto_model_dirs_from(
         std::env::var_os("IOR_MODELS_DIR").map(PathBuf::from),
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("IOR_BUNDLE_DATA_DIR").map(PathBuf::from),
+        cfg!(target_os = "macos"),
     )
 }
 
@@ -109,27 +113,46 @@ fn auto_model_dirs_from(
     models_root: Option<PathBuf>,
     data_home: Option<PathBuf>,
     home: Option<PathBuf>,
+    bundle_dir: Option<PathBuf>,
+    is_macos: bool,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
     if let Some(root) = models_root {
         if !root.as_os_str().is_empty() {
-            dirs.push(root.join("sensevoice-small"));
+            push_unique(root.join("sensevoice-small"));
+        }
+    }
+    if is_macos {
+        if let Some(ref home) = home {
+            if !home.as_os_str().is_empty() {
+                push_unique(
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("ior")
+                        .join("models")
+                        .join("sensevoice-small"),
+                );
+            }
         }
     }
     if let Some(data_home) = data_home {
         if !data_home.as_os_str().is_empty() {
-            let dir = data_home.join("ior/models/sensevoice-small");
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
+            push_unique(data_home.join("ior/models/sensevoice-small"));
         }
     }
     if let Some(home) = home {
         if !home.as_os_str().is_empty() {
-            let dir = home.join(".local/share/ior/models/sensevoice-small");
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
+            push_unique(home.join(".local/share/ior/models/sensevoice-small"));
+        }
+    }
+    if let Some(bundle) = bundle_dir {
+        if !bundle.as_os_str().is_empty() {
+            push_unique(bundle.join("models/sensevoice-small"));
         }
     }
     dirs
@@ -140,12 +163,18 @@ fn has_model_files(dir: &Path) -> bool {
 }
 
 /// Resolves `voice.asr.sensevoice_command`: `"auto"` finds
-/// `sherpa-onnx-offline` on `PATH`; anything else is an argv split on
-/// spaces (tests may point it at a wrapper script).
+/// `sherpa-onnx-offline` on `PATH` (plus Homebrew/local dirs on macOS
+/// where LaunchServices GUI apps inherit a minimal `PATH`); anything else
+/// is an argv split on spaces (tests may point it at a wrapper script).
 pub fn resolve_command(command: &str) -> Option<Vec<String>> {
     let trimmed = command.trim();
     if trimmed == "auto" {
-        return capture::find_in_path("sherpa-onnx-offline")
+        let extra: &[&str] = if cfg!(target_os = "macos") {
+            &["/opt/homebrew/bin", "/usr/local/bin"]
+        } else {
+            &[]
+        };
+        return capture::find_in_path_or("sherpa-onnx-offline", extra)
             .map(|path| vec![path.to_string_lossy().into_owned()]);
     }
     let argv: Vec<String> = trimmed.split_whitespace().map(String::from).collect();

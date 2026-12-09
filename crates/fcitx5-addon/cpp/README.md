@@ -1,13 +1,18 @@
 # ior fcitx5 addon（C++ 薄壳 + 构建安装）
 
-薄壳只做胶水：把 fcitx5 5.1.x 的按键/焦点事件经 C ABI 转给 Rust 引擎，
-再把 preedit / 候选 / 上屏文本刷回输入面板。全部输入法逻辑在
-`crates/fcitx5-addon/src`（crate `ior_engine`）。
+薄壳只做胶水：把 fcitx5 5.1.x 的按键/焦点事件经共享 C ABI 转给 Rust
+统一宿主控制器，再把面板与上屏文本刷回 fcitx5。全部输入法与宿主交互逻辑
+（Shift 中英切换、语音/润色热键与防重复、删除自造词、30 天用户词典衰减、
+模型配置 `0600` 持久化与热重载）均沉淀在共享 crate `crates/ior-ffi`
+（`ior_engine`，与 macOS `crates/macos-imk` 复用同一份实现）。
 
 源文件（`CMakeLists.txt` 的 `add_library(ior MODULE ...)`）：
-`ioraddon.h`（C ABI 声明 + 引擎类）、`ioraddon.cpp`（引擎类、按键分发、
-poll / 面板 UI / 定时器、`reset()`）、`voice_keys.cpp`（语音按键处理：
-`handleVoiceHotkey`、`handleVoicePolishKey`、release 后的自动重复窗口）。
+`ioraddon.h`（引入共享头文件 `crates/ior-ffi/include/ior_engine.h` + 引擎类）、
+`ioraddon.cpp`（薄胶水：按键转发到 `ior_host_key_event`、执行 `IOR_HOST_ACT_*`、
+fcitx5 定时器与面板绘制）、`voice_panel.{h,cpp}`（语音面板顶部状态/快捷键栏与
+实时转写/润色多行换行布局，单测 `voice_panel_test.cpp`）、`config_ui.{h,cpp}`
+（fcitx5 配置界面：语音识别与润色模型 URL / 模型名称 / 验证密钥 / 预填内置且
+可编辑的润色提示词，同步持久化到用户家目录下的 `config.toml` 并热生效）。
 
 已在 fcitx5 **5.1.7**（Ubuntu noble）编译并三前端实测通过；语音热键的真机
 回归见 `docs/VOICE-E2E-V3.md`（开关式 + ctrl+1 润色全量 27 项 GUI E2E 已于 2026-12-09 通过）。
@@ -25,7 +30,7 @@ sudo apt-get install -y --no-install-recommends \
 ```sh
 cd crates/fcitx5-addon/cpp
 cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
-cmake --build build            # 自动先 cargo build --release -p fcitx5-ior
+cmake --build build            # 自动先 cargo build --release -p ior-ffi
 sudo cmake --install build
 sudo gtk-update-icon-cache -f /usr/share/icons/hicolor  # 刷新主题图标缓存
 ```
@@ -60,12 +65,13 @@ fcitx5-remote -s ior           # 切到 ior（也可用 fcitx5-configtool）
 
 ## C ABI（v3）
 
-`ior_engine_abi_version()` 返回 **3**；共 **39 个** `ior_` 符号
-（19 个核心/查询，其中含 `ior_engine_new`、`abi_version` 与翻页键查询
-`page_key_direction`；另有 17 个 voice 增补、2 个全角
-`full_width`/`set_full_width`、1 个删除自造词 `candidate_delete`）
-（声明见 `ioraddon.h`，Rust 侧源 `crates/fcitx5-addon/src/ffi.rs` 等
-`ffi_*.rs`）。
+`ior_engine_abi_version()` 返回 **3**；共 **72 个** `ior_` 符号
+（19 个核心/查询、17 个 voice 增补、10 个模型/提示词配置 UI 与热重载
+`config_*` / `set_model_config` / `reload_config`、2 个全角
+`full_width`/`set_full_width`、1 个删除自造词 `candidate_delete`，以及
+23 个跨平台统一宿主控制器与原生 PCM 采集增补 `ior_engine_new_with_dirs` /
+`ior_host_*`）（唯一头文件 `crates/ior-ffi/include/ior_engine.h`，Rust 侧源
+`crates/ior-ffi/src/ffi*.rs`）。
 v3 相对 v2 的变化（破坏性，仅语音族）：
 
 - **开关式语音输入**：`ior_engine_voice_start(engine, surrounding, cursor)`
@@ -197,6 +203,11 @@ v2 相对 v1 的变化：
 - preedit 必须用 `panel.setPreedit(...)`，不要用 `setClientPreedit(...)`：
   后者把拼音内联进客户端文本域，输入时应用输入框会回显拼音（实测 bug）；
   改后拼音只在候选窗顶部显示，候选「你好 / 逆号 / 拟好」位于其下。
+- 语音面板把顶部状态与热键提示放在 `auxUp`（`preedit`/`auxDown` 置空），
+  实时转写/润色内容经 `voice_panel.cpp` 按列宽折行后放进纵向只读候选列表
+  （`DisplayOnlyCandidateList` + `Vertical` + `cursorIndex=-1`）：classicui
+  把 `auxUp` 与 `preedit` 拼在同一行（`single_paragraph_mode=true`），拆到纵向
+  内容区既避免实时文本和「Esc 取消」碰在一起，也让长句与润色/原文分块折行显示。
 - 5.1.x API：`reset(entry, InputContextEvent&)`、
   `create(AddonManager*)`、`FCITX_ADDON_FACTORY(单参)`、
   `CandidateWord` 抽象类需子类实现 `select`。

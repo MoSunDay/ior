@@ -26,6 +26,7 @@ pub mod capture;
 pub mod context;
 pub mod engine;
 pub mod hotkey;
+pub mod pcm_stream;
 pub mod sensevoice;
 mod temp_wav;
 

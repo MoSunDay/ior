@@ -3,18 +3,10 @@ name = "fcitx5-ior"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "ior fcitx5 addon: C ABI bridge (Rust) + thin C++ shell for fcitx5"
+description = "ior Linux fcitx5 thin C++ shell + compatibility re-export of ior-ffi"
 
 [lib]
-name = "ior_engine"
-# rlib is required so examples/tests can link the crate in-tree; the C ABI
-# consumers (CMake shell) use the staticlib/cdylib artifacts.
-crate-type = ["staticlib", "cdylib", "rlib"]
+name = "fcitx5_ior"
 
 [dependencies]
-engine-core = { path = "../engine-core" }
-ior-config = { path = "../ior-config" }
-llm = { path = "../llm" }
-net = { path = "../net" }
-voice = { path = "../voice" }
-t2s = { path = "../t2s" }
+ior-ffi = { path = "../ior-ffi" }

@@ -24,20 +24,28 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/ior/config.toml"
-INSTALLED=/usr/lib/x86_64-linux-gnu/fcitx5/libior.so
-# README builds at the workspace root; the CMake runbook builds under
-# crates/fcitx5-addon/cpp/build. Prefer whichever artifact is newer so the
-# install comparison follows the build that was actually installed.
-BUILT=""
-if [ -f "$ROOT/build/libior.so" ]; then
-    BUILT="$ROOT/build/libior.so"
+OS_NAME="$(uname -s)"
+if [ "$OS_NAME" = "Darwin" ]; then
+    CONFIG="${IOR_CONFIG_DIR:-$HOME/Library/Application Support/ior}/config.toml"
+    INSTALLED="$HOME/Library/Input Methods/ior.app/Contents/MacOS/ior"
+    BUILT="$ROOT/crates/macos-imk/build/ior.app/Contents/MacOS/ior"
+    CDYLIB="$ROOT/target/release/libior_engine.dylib"
+else
+    CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/ior/config.toml"
+    INSTALLED=/usr/lib/x86_64-linux-gnu/fcitx5/libior.so
+    # README builds at the workspace root; the CMake runbook builds under
+    # crates/fcitx5-addon/cpp/build. Prefer whichever artifact is newer so the
+    # install comparison follows the build that was actually installed.
+    BUILT=""
+    if [ -f "$ROOT/build/libior.so" ]; then
+        BUILT="$ROOT/build/libior.so"
+    fi
+    CPP_BUILD="$ROOT/crates/fcitx5-addon/cpp/build/libior.so"
+    if [ -f "$CPP_BUILD" ] && { [ -z "$BUILT" ] || [ "$CPP_BUILD" -nt "$BUILT" ]; }; then
+        BUILT="$CPP_BUILD"
+    fi
+    CDYLIB="$ROOT/target/release/libior_engine.so"
 fi
-CPP_BUILD="$ROOT/crates/fcitx5-addon/cpp/build/libior.so"
-if [ -f "$CPP_BUILD" ] && { [ -z "$BUILT" ] || [ "$CPP_BUILD" -nt "$BUILT" ]; }; then
-    BUILT="$CPP_BUILD"
-fi
-CDYLIB="$ROOT/target/release/libior_engine.so"
 FAILS=0
 
 say()  { printf '%s\n' "$*"; }
@@ -97,10 +105,22 @@ else
         ASR_ENDPOINT="$(section_endpoint 'llm\.asr')"
         warn "[llm.asr] is deprecated - move its keys to a top-level [asr] table"
     fi
-    if grep -q 'endpoint *= *"https://' "$CONFIG"; then
-        fail "https endpoint: the builtin client speaks http:// only"
-    elif [ -n "$ASR_ENDPOINT" ]; then
-        ok "ASR endpoint is http:// ($ASR_ENDPOINT)"
+    if [ -n "$ASR_ENDPOINT" ]; then
+        case "$ASR_ENDPOINT" in
+            https://*)
+                if command -v curl >/dev/null 2>&1; then
+                    ok "ASR endpoint is https:// ($ASR_ENDPOINT, via curl)"
+                else
+                    fail "https ASR endpoint configured but curl is not on PATH"
+                fi
+                ;;
+            http://*)
+                ok "ASR endpoint is http:// ($ASR_ENDPOINT)"
+                ;;
+            *)
+                fail "ASR endpoint must start with http:// or https:// ($ASR_ENDPOINT)"
+                ;;
+        esac
     else
         warn "no [asr] endpoint line - default node02 applies"
     fi
@@ -160,14 +180,18 @@ if grep -Eq 'capture_command *= *"(auto|[a-z])' "$CONFIG" 2>/dev/null \
         fail "custom capture command not found: $bin"
     fi
 else
-    for rec in pw-record parecord arecord; do
-        if command -v "$rec" >/dev/null 2>&1; then
-            ok "recorder available: $rec (capture_command auto)"
-            rec=found
-            break
-        fi
-    done
-    [ "${rec:-}" = found ] || fail "no pw-record/parecord/arecord - set voice.capture_command"
+    if [ "$OS_NAME" = "Darwin" ]; then
+        ok "native AVAudioEngine capture active inside ior.app (capture_command auto)"
+    else
+        for rec in pw-record parecord arecord; do
+            if command -v "$rec" >/dev/null 2>&1; then
+                ok "recorder available: $rec (capture_command auto)"
+                rec=found
+                break
+            fi
+        done
+        [ "${rec:-}" = found ] || fail "no pw-record/parecord/arecord - set voice.capture_command"
+    fi
 fi
 
 
@@ -175,10 +199,19 @@ fi
 section "3 asr-net"
 # Layer 1 resolved the endpoint ([asr], or the deprecated [llm.asr]).
 ASR_ENDPOINT="${ASR_ENDPOINT:-http://node02:8000/v1/audio/transcriptions}"
-endpoint="$(printf '%s\n' "$ASR_ENDPOINT" | sed -n 's#\(http://[^/]*\).*#\1#p')"
-endpoint="${endpoint:-http://node02:8000}"
-if body="$(curl --noproxy '*' -sf -m 4 "$endpoint/v1/models" 2>/dev/null)"; then
-    ok "$endpoint/v1/models answers"
+models_url_of() {
+    case "$1" in
+        */v1/*) printf '%s/v1/models\n' "${1%%/v1/*}" ;;
+        *) printf '%s\n' "$1" | sed -n 's#^\(https\?://[^/]*\).*#\1/v1/models#p' ;;
+    esac
+}
+asr_models="$(models_url_of "$ASR_ENDPOINT")"
+asr_models="${asr_models:-http://node02:8000/v1/models}"
+endpoint="${asr_models%/v1/models}"
+asr_curl_extra=()
+case "$asr_models" in http://*) asr_curl_extra=(--noproxy '*') ;; esac
+if body="$(curl "${asr_curl_extra[@]}" -sf -m 4 "$asr_models" 2>/dev/null)"; then
+    ok "$asr_models answers"
     if printf '%s' "$body" | grep -Eqi '"id"[^,]*(whisper|asr|sensevoice|paraformer)'; then
         model="$(printf '%s' "$body" | grep -Eoi '"id"[^,]*(whisper|asr|sensevoice|paraformer)[^,"]*' | head -1)"
         ok "audio model served: $model"
@@ -208,17 +241,25 @@ LLM_MODEL="$(section_value llm model)"
 LLM_MODEL="${LLM_MODEL:-Qwen3.8-27B}"
 LLM_NO_THINK="$(section_value llm disable_thinking)"
 LLM_USABLE=0
-llm_base="$(printf '%s\n' "$LLM_ENDPOINT" | sed -n 's#\(http://[^/]*\).*#\1#p')"
-if [ -n "$llm_base" ] && curl --noproxy '*' -sf -m 4 "$llm_base/v1/models" >/dev/null 2>&1; then
-    ok "$llm_base/v1/models answers (llm polish rounds)"
+llm_models="$(models_url_of "$LLM_ENDPOINT")"
+llm_curl_extra=()
+case "$llm_models" in http://*) llm_curl_extra=(--noproxy '*') ;; esac
+if [ -n "$llm_models" ] && curl "${llm_curl_extra[@]}" -sf -m 4 "$llm_models" >/dev/null 2>&1; then
+    ok "$llm_models answers (llm polish rounds)"
     LLM_USABLE=1
 else
-    warn "$llm_base unreachable - voice still commits raw transcripts"
+    warn "${llm_models:-$LLM_ENDPOINT} unreachable - voice still commits raw transcripts"
 fi
 
 # --- layer 4: install -----------------------------------------------------
 section "4 install"
-if [ -f "$BUILT" ]; then
+if [ "$OS_NAME" = "Darwin" ]; then
+    if [ -x "$INSTALLED" ]; then
+        ok "macOS input method installed: $HOME/Library/Input Methods/ior.app"
+    else
+        fail "ior.app not installed at $HOME/Library/Input Methods/ior.app (run crates/macos-imk/scripts/build-macos.sh --install)"
+    fi
+elif [ -f "$BUILT" ]; then
     ok "build artifact present: $BUILT"
     if [ -f "$INSTALLED" ]; then
         if cmp -s "$BUILT" "$INSTALLED"; then
@@ -252,7 +293,13 @@ fi
 
 # --- layer 5: runtime -----------------------------------------------------
 section "5 runtime"
-if pid="$(pgrep -x fcitx5 | head -1)" && [ -n "$pid" ]; then
+if [ "$OS_NAME" = "Darwin" ]; then
+    if pid="$(pgrep -x ior | head -1)" && [ -n "$pid" ]; then
+        ok "ior IMK server running (pid $pid)"
+    else
+        warn "ior IMK server not running yet (select 'ior 拼音' from the menu bar input switcher)"
+    fi
+elif pid="$(pgrep -x fcitx5 | head -1)" && [ -n "$pid" ]; then
     ok "fcitx5 running (pid $pid)"
     if command -v fcitx5-remote >/dev/null 2>&1; then
         cur="$(timeout 3 fcitx5-remote -n 2>/dev/null)"
@@ -286,8 +333,8 @@ if [ "${1:-}" = "--full" ]; then
     section "6 cabi (host-direct driver, real transcription)"
     if [ ! -f "$CDYLIB" ]; then
         say "building release cdylib..."
-        (cd "$ROOT" && cargo build --release -p fcitx5-ior) >/dev/null 2>&1 \
-            || { fail "cargo build --release -p fcitx5-ior"; exit "$FAILS"; }
+        (cd "$ROOT" && cargo build --release -p ior-ffi) >/dev/null 2>&1 \
+            || { fail "cargo build --release -p ior-ffi"; exit "$FAILS"; }
     fi
     if command -v python3 >/dev/null 2>&1; then
         set -- --engine "$CDYLIB" --endpoint "$ASR_ENDPOINT"

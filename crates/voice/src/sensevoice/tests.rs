@@ -41,6 +41,8 @@ fn auto_model_dirs_prefer_ior_models_dir_then_xdg_then_home() {
         Some(PathBuf::from("/models")),
         Some(PathBuf::from("/data")),
         Some(PathBuf::from("/home/u")),
+        None,
+        false,
     );
     assert_eq!(
         dirs,
@@ -54,12 +56,29 @@ fn auto_model_dirs_prefer_ior_models_dir_then_xdg_then_home() {
         None,
         Some(PathBuf::from("/home/u/.local/share")),
         Some(PathBuf::from("/home/u")),
+        None,
+        false,
     );
     assert_eq!(
         deduped,
         vec![PathBuf::from(
             "/home/u/.local/share/ior/models/sensevoice-small"
         )]
+    );
+    let mac = auto_model_dirs_from(
+        None,
+        None,
+        Some(PathBuf::from("/Users/u")),
+        Some(PathBuf::from("/Applications/ior.app/Contents/Resources")),
+        true,
+    );
+    assert_eq!(
+        mac,
+        vec![
+            PathBuf::from("/Users/u/Library/Application Support/ior/models/sensevoice-small"),
+            PathBuf::from("/Users/u/.local/share/ior/models/sensevoice-small"),
+            PathBuf::from("/Applications/ior.app/Contents/Resources/models/sensevoice-small"),
+        ]
     );
 }
 

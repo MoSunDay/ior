@@ -259,13 +259,28 @@ pub(super) fn expect_nonempty_str<'v>(value: &'v Value, path: &str) -> Result<&'
     Ok(text)
 }
 
-/// An `http://` URL; the voice HTTP client speaks plain HTTP only, so
-/// anything else is a deployment error caught at load time, not at record
-/// time.
+/// An `http://` or `https://` URL with a non-empty authority and no
+/// whitespace or control characters.
 pub(super) fn expect_url<'v>(value: &'v Value, path: &str) -> Result<&'v str, String> {
     let text = expect_nonempty_str(value, path)?;
-    if !text.starts_with("http://") {
-        return Err(format!("{path}: expected an http:// URL, got \"{text}\""));
+    let rest = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"))
+        .ok_or_else(|| format!("{path}: expected an http:// or https:// URL, got \"{text}\""))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host_nonempty = if let Some(b) = host.strip_prefix('[') {
+        b.split_once(']').is_some_and(|(ipv6, _)| !ipv6.is_empty())
+    } else {
+        !host.split(':').next().unwrap_or("").is_empty()
+    };
+    if !host_nonempty || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "{path}: expected an http:// or https:// URL, got \"{text}\""
+        ));
     }
     Ok(text)
 }
@@ -568,12 +583,26 @@ mod tests {
         assert!(!loaded.config.llm.enabled);
 
         let mut t = default_table();
+        t.get_table_mut("llm").unwrap().insert(
+            "endpoint".into(),
+            Value::Str("https://api.example.com/v1/chat/completions".into()),
+        );
+        assert_eq!(
+            from_table(&t)
+                .expect("https llm endpoint")
+                .config
+                .llm
+                .endpoint,
+            "https://api.example.com/v1/chat/completions"
+        );
+
+        let mut t = default_table();
         t.get_table_mut("llm")
             .unwrap()
-            .insert("endpoint".into(), Value::Str("https://node02:8001".into()));
+            .insert("endpoint".into(), Value::Str("ftp://node02:8001".into()));
         assert_eq!(
             from_table(&t).unwrap_err(),
-            "llm.endpoint: expected an http:// URL, got \"https://node02:8001\""
+            "llm.endpoint: expected an http:// or https:// URL, got \"ftp://node02:8001\""
         );
     }
     #[test]

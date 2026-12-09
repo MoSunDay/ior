@@ -39,6 +39,7 @@ fn parses_urls_with_and_without_ports() {
     assert_eq!(
         parse_url("http://node02:8000/v1/audio/transcriptions").unwrap(),
         Url {
+            https: false,
             host: "node02".into(),
             port: 8000,
             path: "/v1/audio/transcriptions".into()
@@ -47,20 +48,43 @@ fn parses_urls_with_and_without_ports() {
     assert_eq!(
         parse_url("http://10.0.0.2/asr").unwrap(),
         Url {
+            https: false,
             host: "10.0.0.2".into(),
             port: 80,
             path: "/asr".into()
         }
+    );
+    let https_default = parse_url("https://api.openai.com/v1/chat/completions").unwrap();
+    assert_eq!(
+        https_default,
+        Url {
+            https: true,
+            host: "api.openai.com".into(),
+            port: 443,
+            path: "/v1/chat/completions".into()
+        }
+    );
+    assert_eq!(
+        https_default.to_url_string(),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    let https_custom = parse_url("https://node02:8443/v1/models").unwrap();
+    assert_eq!(https_custom.port, 8443);
+    assert_eq!(
+        https_custom.to_url_string(),
+        "https://node02:8443/v1/models"
     );
     assert_eq!(
         parse_url("http://node02").unwrap().path,
         "/",
         "missing path defaults to /"
     );
-    assert!(parse_url("https://node02:8000/v1").is_err());
+    assert!(parse_url("ftp://node02:8000/v1").is_err());
     assert!(parse_url("node02:8000").is_err());
     assert!(parse_url("http://node02:notaport/").is_err());
     assert!(parse_url("http://:8000/").is_err());
+    assert!(parse_url("https://").is_err());
+    assert!(parse_url("https://api.example.com/v1\n").is_err());
 }
 
 #[test]
