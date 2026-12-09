@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Standalone GTK 3 settings window for the ior input method.
+
+Architected with a sidebar (`Gtk.StackSidebar` + `Gtk.Stack`) so future
+configuration pages (voice/hotkeys, pinyin/dictionary, appearance) slot in
+cleanly alongside the Model Configuration page (ASR, Polish LLM, and full
+multiline polish system prompt).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import sys
+from typing import Optional
+
+# Support running both from the repo (`scripts/`) and installed (`/usr/bin/`).
+_HERE = Path(__file__).resolve().parent
+for _candidate in (
+    _HERE,
+    _HERE.parent / "share" / "ior",
+    Path("/usr/share/ior"),
+    Path("/usr/local/share/ior"),
+):
+    if (_candidate / "ior_settings_backend.py").is_file():
+        sys.path.insert(0, str(_candidate))
+        break
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, Gtk, Pango  # noqa: E402
+
+from ior_settings_backend import (  # noqa: E402
+    ConfigStoreBackend,
+    ModelSettings,
+    reload_fcitx5_addon,
+)
+
+APP_CSS = b"""
+.ior-sidebar {
+    border-right: 1px solid alpha(@borders, 0.7);
+}
+.ior-section-title {
+    font-weight: 700;
+    font-size: 105%;
+}
+.ior-dim {
+    opacity: 0.72;
+    font-size: 90%;
+}
+.ior-status-ok {
+    color: #1b7f37;
+    font-weight: 600;
+}
+.ior-status-warn {
+    color: #9a6700;
+    font-weight: 600;
+}
+.ior-status-err {
+    color: #cf222e;
+    font-weight: 600;
+}
+.ior-prompt-frame {
+    border: 1px solid @borders;
+    border-radius: 4px;
+}
+"""
+
+
+def _make_section_label(text: str) -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.set_xalign(0.0)
+    lbl.get_style_context().add_class("ior-section-title")
+    return lbl
+
+
+def _make_secret_entry(placeholder: str) -> Gtk.Entry:
+    entry = Gtk.Entry()
+    entry.set_hexpand(True)
+    entry.set_visibility(False)
+    entry.set_placeholder_text(placeholder)
+    entry.set_icon_from_icon_name(
+        Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic"
+    )
+    entry.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY, "显示/隐藏密钥")
+
+    def on_icon(_entry: Gtk.Entry, pos: Gtk.EntryIconPosition, _ev: object) -> None:
+        if pos != Gtk.EntryIconPosition.SECONDARY:
+            return
+        visible = not entry.get_visibility()
+        entry.set_visibility(visible)
+        icon = "view-conceal-symbolic" if visible else "view-reveal-symbolic"
+        entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, icon)
+
+    entry.connect("icon-press", on_icon)
+    return entry
+
+
+def _make_entry(placeholder: str) -> Gtk.Entry:
+    entry = Gtk.Entry()
+    entry.set_hexpand(True)
+    entry.set_placeholder_text(placeholder)
+    return entry
+
+
+def _build_form_grid(rows: list[tuple[str, Gtk.Widget]]) -> Gtk.Grid:
+    grid = Gtk.Grid()
+    grid.set_row_spacing(8)
+    grid.set_column_spacing(12)
+    for row_idx, (title, widget) in enumerate(rows):
+        lbl = Gtk.Label(label=title)
+        lbl.set_xalign(1.0)
+        lbl.set_width_chars(10)
+        grid.attach(lbl, 0, row_idx, 1, 1)
+        grid.attach(widget, 1, row_idx, 1, 1)
+    return grid
+
+
+class ModelConfigPage(Gtk.Box):
+    """Dedicated configuration page for ASR, Polish LLM, and system prompt."""
+
+    def __init__(self, on_reset_prompt, on_modified) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.set_margin_top(18)
+        self.set_margin_bottom(14)
+        self.set_margin_start(22)
+        self.set_margin_end(22)
+        self._loading = False
+        self._on_modified = on_modified
+
+        # ASR section
+        self.pack_start(_make_section_label("语音识别模型（ASR）"), False, False, 0)
+        self.asr_endpoint = _make_entry(
+            "http://node02:8000/v1/audio/transcriptions 或 https://..."
+        )
+        self.asr_model = _make_entry("auto（自动探测 /v1/models）或具体模型名")
+        self.asr_api_key = _make_secret_entry("留空时回退环境变量 IOR_ASR_API_KEY")
+        self.pack_start(
+            _build_form_grid(
+                [
+                    ("模型 URL：", self.asr_endpoint),
+                    ("模型名称：", self.asr_model),
+                    ("验证密钥：", self.asr_api_key),
+                ]
+            ),
+            False,
+            False,
+            0,
+        )
+
+        self.pack_start(
+            Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2
+        )
+
+        # Polish LLM section
+        self.pack_start(_make_section_label("润色模型（LLM）"), False, False, 0)
+        self.llm_endpoint = _make_entry(
+            "http://node04:8081/v1/chat/completions 或 https://..."
+        )
+        self.llm_model = _make_entry("例如 Qwen3.8-27B 或 gpt-4o-mini")
+        self.llm_api_key = _make_secret_entry("留空时回退环境变量 IOR_LLM_API_KEY")
+        self.pack_start(
+            _build_form_grid(
+                [
+                    ("模型 URL：", self.llm_endpoint),
+                    ("模型名称：", self.llm_model),
+                    ("验证密钥：", self.llm_api_key),
+                ]
+            ),
+            False,
+            False,
+            0,
+        )
+
+        # Multiline polish system prompt
+        prompt_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        prompt_head.set_margin_top(4)
+        prompt_title = _make_section_label("润色提示词")
+        prompt_hint = Gtk.Label(label="留空保存同样恢复内置提示词")
+        prompt_hint.get_style_context().add_class("ior-dim")
+        reset_btn = Gtk.Button(label="恢复默认提示词")
+        reset_btn.connect("clicked", lambda _b: on_reset_prompt())
+        prompt_head.pack_start(prompt_title, False, False, 0)
+        prompt_head.pack_start(prompt_hint, False, False, 6)
+        prompt_head.pack_end(reset_btn, False, False, 0)
+        self.pack_start(prompt_head, False, False, 0)
+
+        self.prompt_view = Gtk.TextView()
+        self.prompt_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.prompt_view.set_top_margin(8)
+        self.prompt_view.set_bottom_margin(8)
+        self.prompt_view.set_left_margin(10)
+        self.prompt_view.set_right_margin(10)
+        self.prompt_buf = self.prompt_view.get_buffer()
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(150)
+        scroll.set_vexpand(True)
+        scroll.get_style_context().add_class("ior-prompt-frame")
+        scroll.add(self.prompt_view)
+        self.pack_start(scroll, True, True, 0)
+
+        for entry in (
+            self.asr_endpoint,
+            self.asr_model,
+            self.asr_api_key,
+            self.llm_endpoint,
+            self.llm_model,
+            self.llm_api_key,
+        ):
+            entry.connect("changed", self._emit_modified)
+        self.prompt_buf.connect("changed", self._emit_modified)
+
+    def _emit_modified(self, *_args: object) -> None:
+        if not self._loading:
+            self._on_modified()
+
+    def set_values(self, cfg: ModelSettings) -> None:
+        self._loading = True
+        try:
+            self.asr_endpoint.set_text(cfg.asr_endpoint)
+            self.asr_model.set_text(cfg.asr_model)
+            self.asr_api_key.set_text(cfg.asr_api_key)
+            self.llm_endpoint.set_text(cfg.llm_endpoint)
+            self.llm_model.set_text(cfg.llm_model)
+            self.llm_api_key.set_text(cfg.llm_api_key)
+            self.prompt_buf.set_text(cfg.llm_system_prompt)
+        finally:
+            self._loading = False
+
+    def set_prompt(self, text: str) -> None:
+        self.prompt_buf.set_text(text)
+
+    def get_values(self) -> ModelSettings:
+        start, end = self.prompt_buf.get_bounds()
+        prompt = self.prompt_buf.get_text(start, end, False)
+        return ModelSettings(
+            asr_endpoint=self.asr_endpoint.get_text(),
+            asr_model=self.asr_model.get_text(),
+            asr_api_key=self.asr_api_key.get_text(),
+            llm_endpoint=self.llm_endpoint.get_text(),
+            llm_model=self.llm_model.get_text(),
+            llm_api_key=self.llm_api_key.get_text(),
+            llm_system_prompt=prompt,
+        )
+
+
+class IorSettingsWindow(Gtk.ApplicationWindow):
+    """Extensible standalone settings window for ior."""
+
+    def __init__(self, app: Gtk.Application, store: ConfigStoreBackend) -> None:
+        super().__init__(application=app, title="ior 设置")
+        self._store = store
+        self.set_default_size(760, 580)
+        self.set_border_width(0)
+        self.set_icon_name("ior")
+
+        # Main horizontal split: extensible left sidebar + right content area.
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+
+        self._stack = Gtk.Stack()
+        self._stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self._stack.set_hexpand(True)
+        self._stack.set_vexpand(True)
+
+        self._model_page = ModelConfigPage(
+            on_reset_prompt=self._on_reset_prompt,
+            on_modified=self._on_modified,
+        )
+        page_scroll = Gtk.ScrolledWindow()
+        page_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        page_scroll.add(self._model_page)
+        self._stack.add_titled(page_scroll, "models", "模型配置")
+
+        sidebar = Gtk.StackSidebar()
+        sidebar.set_stack(self._stack)
+        sidebar.set_size_request(148, -1)
+        sidebar.get_style_context().add_class("ior-sidebar")
+
+        body.pack_start(sidebar, False, False, 0)
+        body.pack_start(self._stack, True, True, 0)
+
+        # Bottom status + action bar.
+        footer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        footer.set_margin_top(10)
+        footer.set_margin_bottom(12)
+        footer.set_margin_start(16)
+        footer.set_margin_end(16)
+
+        self._status_label = Gtk.Label(label="")
+        self._status_label.set_xalign(0.0)
+        self._status_label.set_line_wrap(True)
+        self._status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        footer.pack_start(self._status_label, False, False, 0)
+
+        action_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        path_lbl = Gtk.Label(label=f"配置文件：{self._store.config_path}")
+        path_lbl.set_xalign(0.0)
+        path_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        path_lbl.set_selectable(True)
+        path_lbl.get_style_context().add_class("ior-dim")
+        action_bar.pack_start(path_lbl, True, True, 0)
+
+        reload_btn = Gtk.Button(label="重新加载")
+        reload_btn.connect("clicked", lambda _b: self.reload_from_disk())
+        action_bar.pack_end(reload_btn, False, False, 0)
+
+        save_btn = Gtk.Button(label="保存并生效")
+        save_btn.get_style_context().add_class("suggested-action")
+        save_btn.connect("clicked", lambda _b: self._on_save())
+        action_bar.pack_end(save_btn, False, False, 0)
+        footer.pack_start(action_bar, False, False, 0)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.pack_start(body, True, True, 0)
+        root.pack_start(
+            Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0
+        )
+        root.pack_start(footer, False, False, 0)
+        self.add(root)
+
+        self.connect("key-press-event", self._on_key_press)
+        self.reload_from_disk(quiet=True)
+
+    def _set_status(self, message: str, level: str = "dim") -> None:
+        ctx = self._status_label.get_style_context()
+        for cls in ("ior-dim", "ior-status-ok", "ior-status-warn", "ior-status-err"):
+            ctx.remove_class(cls)
+        ctx.add_class(
+            {
+                "ok": "ior-status-ok",
+                "warn": "ior-status-warn",
+                "err": "ior-status-err",
+            }.get(level, "ior-dim")
+        )
+        self._status_label.set_text(message)
+
+    def _on_modified(self) -> None:
+        self._set_status("有未保存的修改（Ctrl+S 保存并热生效）", "dim")
+
+    def _on_reset_prompt(self) -> None:
+        self._model_page.set_prompt(self._store.default_system_prompt())
+        self._set_status("已填充内置润色提示词，点击「保存并生效」后生效", "dim")
+
+    def reload_from_disk(self, quiet: bool = False) -> None:
+        self._model_page.set_values(self._store.reload())
+        if quiet:
+            self._set_status("修改后点击「保存并生效」，无需重启 fcitx5", "dim")
+        else:
+            self._set_status("已从配置文件重新加载", "dim")
+
+    def _on_save(self) -> None:
+        rc, err = self._store.save_model(self._model_page.get_values())
+        if rc == 1:
+            self._set_status(f"配置校验失败：{err}", "err")
+            return
+        if rc != 0:
+            self._set_status(f"保存失败（错误码 {rc}）：{err}", "err")
+            return
+        self._model_page.set_values(self._store.load())
+        reloaded, detail = reload_fcitx5_addon("ior")
+        if reloaded:
+            self._set_status("已保存到 config.toml（权限 0600）并立即热生效", "ok")
+        else:
+            suffix = f"（{detail}）" if detail else ""
+            self._set_status(
+                f"已保存到 config.toml（权限 0600）；未能通知 fcitx5 热重载{suffix}",
+                "warn",
+            )
+
+    def _on_key_press(self, _win: Gtk.Widget, event: Gdk.EventKey) -> bool:
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and event.keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self._on_save()
+            return True
+        if event.keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+
+class IorSettingsApp(Gtk.Application):
+    def __init__(self, config_dir: Optional[str]) -> None:
+        flags = (
+            Gio.ApplicationFlags.NON_UNIQUE
+            if config_dir
+            else Gio.ApplicationFlags.FLAGS_NONE
+        )
+        super().__init__(application_id="org.ior.Settings", flags=flags)
+        self._config_dir = config_dir
+        self._store: Optional[ConfigStoreBackend] = None
+        self._win: Optional[IorSettingsWindow] = None
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(APP_CSS)
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def do_activate(self) -> None:
+        if self._store is None:
+            self._store = ConfigStoreBackend(config_dir=self._config_dir)
+        if self._win is None or not self._win.get_visible():
+            self._win = IorSettingsWindow(self, self._store)
+            self._win.show_all()
+        self._win.present()
+
+    def do_shutdown(self) -> None:
+        if self._store is not None:
+            self._store.close()
+            self._store = None
+        Gtk.Application.do_shutdown(self)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="ior standalone settings GUI")
+    parser.add_argument(
+        "--config-dir",
+        default=None,
+        help="Override config directory (default: ~/.config/fcitx5/ior)",
+    )
+    args, remaining = parser.parse_known_args(argv[1:])
+    app = IorSettingsApp(config_dir=args.config_dir)
+    return int(app.run([argv[0], *remaining]))
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("NO_AT_BRIDGE", "1")
+    sys.exit(main(sys.argv))

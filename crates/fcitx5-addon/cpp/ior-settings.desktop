@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ior Settings
+Name[zh_CN]=ior 设置
+Comment=Configure ior input method models and polish prompt
+Comment[zh_CN]=配置 ior 输入法的语音识别、润色模型与润色提示词
+Exec=ior-settings
+Icon=ior
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=input method;fcitx5;ior;asr;llm;voice;
+StartupWMClass=ior-settings

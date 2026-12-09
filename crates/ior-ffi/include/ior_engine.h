@@ -118,16 +118,22 @@ int32_t ior_engine_set_model_config(IorEngineC* engine,
                                     const char* llm_system_prompt);
 int32_t ior_engine_reload_config(IorEngineC* engine);
 
-// Model & polish-prompt configuration symbols (ABI v3, additive)
-const char* ior_engine_config_asr_endpoint(const IorEngineC* engine);
-const char* ior_engine_config_asr_model(const IorEngineC* engine);
-const char* ior_engine_config_asr_api_key(const IorEngineC* engine);
-const char* ior_engine_config_llm_endpoint(const IorEngineC* engine);
-const char* ior_engine_config_llm_model(const IorEngineC* engine);
-const char* ior_engine_config_llm_api_key(const IorEngineC* engine);
-const char* ior_engine_config_llm_system_prompt(const IorEngineC* engine);
-const char* ior_engine_config_default_llm_system_prompt(void);
-int32_t ior_engine_set_model_config(IorEngineC* engine,
+// Standalone lightweight configuration store (ABI v3, additive): reads and
+// persists config.toml without loading dictionaries or probing ASR endpoints.
+typedef struct IorConfigStoreC IorConfigStoreC;
+IorConfigStoreC* ior_config_store_open(const char* config_dir);
+void ior_config_store_free(IorConfigStoreC* store);
+int32_t ior_config_store_reload(IorConfigStoreC* store);
+const char* ior_config_store_path(const IorConfigStoreC* store);
+const char* ior_config_store_last_error(const IorConfigStoreC* store);
+const char* ior_config_store_asr_endpoint(const IorConfigStoreC* store);
+const char* ior_config_store_asr_model(const IorConfigStoreC* store);
+const char* ior_config_store_asr_api_key(const IorConfigStoreC* store);
+const char* ior_config_store_llm_endpoint(const IorConfigStoreC* store);
+const char* ior_config_store_llm_model(const IorConfigStoreC* store);
+const char* ior_config_store_llm_api_key(const IorConfigStoreC* store);
+const char* ior_config_store_llm_system_prompt(const IorConfigStoreC* store);
+int32_t ior_config_store_save_model(IorConfigStoreC* store,
                                     const char* asr_endpoint,
                                     const char* asr_model,
                                     const char* asr_api_key,
@@ -135,7 +141,6 @@ int32_t ior_engine_set_model_config(IorEngineC* engine,
                                     const char* llm_model,
                                     const char* llm_api_key,
                                     const char* llm_system_prompt);
-int32_t ior_engine_reload_config(IorEngineC* engine);
 
 // ---------------------------------------------------------------------------
 // Unified cross-platform host controller & native capture (ABI v3, additive)

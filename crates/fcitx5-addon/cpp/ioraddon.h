@@ -73,6 +73,7 @@ private:
     std::unique_ptr<fcitx::EventSourceTime> voiceErrorEvent_;
     std::unique_ptr<fcitx::SimpleAction> widthAction_;
     std::unique_ptr<fcitx::SimpleAction> deleteAction_;
+    std::unique_ptr<fcitx::SimpleAction> settingsAction_;
 };
 
 // Selectable candidate word delegating clicks to `ior_host_select_candidate`
