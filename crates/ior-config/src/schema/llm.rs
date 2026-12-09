@@ -30,7 +30,8 @@ pub(super) fn parse_asr(
             // value is ever considered at request time.
             "api_key" => asr.api_key = expect_str(value, &at)?.to_string(),
             "api_key_env" => asr.api_key_env = expect_nonempty_str(value, &at)?.to_string(),
-            "language" => asr.language = expect_nonempty_str(value, &at)?.to_string(),
+            // Empty string or "auto" means omit the language field (server auto-detects).
+            "language" => asr.language = expect_str(value, &at)?.to_string(),
             "timeout_ms" => {
                 asr.timeout_ms =
                     u32::try_from(expect_int_in(value, &at, 100, 600_000)?).expect("range checked")
@@ -125,6 +126,18 @@ mod tests {
         );
         assert_eq!(loaded.config.asr.language, "zh");
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        // Blank language is accepted (request omits the field so the server auto-detects).
+        let mut blank = default_table();
+        section_mut(&mut blank, &["asr"]).insert("language".into(), Value::Str(String::new()));
+        assert_eq!(
+            from_table(&blank)
+                .expect("blank language")
+                .config
+                .asr
+                .language,
+            ""
+        );
     }
 
     #[test]
@@ -140,7 +153,7 @@ mod tests {
         assert_eq!(loaded.config.llm.api_key, "");
         assert_eq!(
             loaded.config.llm.endpoint,
-            "http://node02:8001/v1/chat/completions"
+            "http://node04:8081/v1/chat/completions"
         );
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     }
@@ -167,7 +180,7 @@ mod tests {
         );
         assert_eq!(loaded.config.asr.model, "legacy/asr");
         assert_eq!(
-            loaded.config.asr.timeout_ms, 5_000,
+            loaded.config.asr.timeout_ms, 15_000,
             "unlisted keys keep defaults"
         );
         assert_eq!(loaded.config.llm, Llm::default());

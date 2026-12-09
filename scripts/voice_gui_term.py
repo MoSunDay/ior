@@ -98,7 +98,7 @@ def instance_env(env, opts):
     for key in PANE_VARS:  # never inherit a pane's identity / a restore request
         out.pop(key, None)
     out.update(HOME=opts["home"], SHELL=opts["sink"], TERMINATOR_SOCK=opts["sock"],
-               XMODIFIERS="@im=fcitx")
+               XMODIFIERS="@im=fcitx", TERMINATOR_PRESENT_MODE="Immediate")
     return out
 
 

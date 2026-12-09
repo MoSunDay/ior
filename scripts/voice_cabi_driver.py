@@ -71,7 +71,7 @@ VOICE_SYMBOLS = (
     "ior_engine_voice_last_error",
 )
 STATE_IDLE, STATE_RECORDING, STATE_FINALIZING, STATE_ERROR = 0, 1, 2, 3
-DEFAULT_LLM_MODEL = "Qwen3.8-27B"  # live network: node04 llama-server ignores the id
+DEFAULT_LLM_MODEL = "Qwen3.8-27B"  # live network: node04 llama-server
 ASR_KEY_ENV = "IOR_ASR_API_KEY"  # default api_key_env written by config_tree
 LLM_KEY_ENV = "IOR_LLM_API_KEY"
 POLISH_HOTKEY = "ctrl+1"  # voice.polish_hotkey; "none" disables the toggle
@@ -534,6 +534,7 @@ def check_llm_real(lib, args, wav, tmp, report):
             budget = max(40, args.llm_timeout_ms / 1000 + 10)
             result = run_lifecycle(lib, engine, 0.4, budget, polish=True)
             ok = (result["ready"] == 1 and result["text"].strip() not in ("", "中国的首都是哪里")
+                  and "北京" not in result["text"]
                   and result["armed"] == (1, 1))
             report("llm_real_round", ok,
                    f"text={result['text'].strip()[:80]!r} armed={result['armed']} "
@@ -676,6 +677,52 @@ def check_live_answer(lib, args, wav, tmp, report):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def check_final_streaming_preview(lib, args, wav, tmp, report):
+    """During STATE_FINALIZING (state 2), final polish deltas stream into
+    `partial_text` (replacing '整理中…') before `Final` commits."""
+    answer = "整理后的润色结果"
+    asr = start_asr_stub("嗯那个整理后的润色结果")
+    llm = start_llm_stub(answer, chunk_delay=0.25)
+    replay = os.path.join(tmp, "replay-final-stream.sh")
+    write_replay_script(replay, wav, block_bytes=16000, sleep_s=0.3)
+    try:
+        command = f"sh {shlex.quote(replay)} {shlex.quote(wav)}"
+        with engine_configured(lib, os.path.join(tmp, "final-stream"), asr["endpoint"], "stub-asr",
+                               5000, wav, live=False, capture_command=command,
+                               llm={"endpoint": llm["endpoint"], "timeout_ms": 5000},
+                               polish=POLISH_HOTKEY) as engine:
+            if not engine:
+                report("final_polish_streaming_preview", False, "engine not created")
+                return
+            s1 = lib.ior_engine_voice_start(engine, None, 0)
+            armed = lib.ior_engine_voice_polish(engine)
+            time.sleep(0.4)
+            s2 = lib.ior_engine_voice_finish(engine)
+            seen = []
+            deadline = time.monotonic() + 10.0
+            ready = 0
+            while time.monotonic() < deadline:
+                ready = lib.ior_engine_voice_poll(engine)
+                state = lib.ior_engine_voice_state(engine)
+                partial = c_str(lib.ior_engine_voice_partial_text(engine))
+                if state == STATE_FINALIZING and partial and (not seen or seen[-1] != partial):
+                    seen.append(partial)
+                if ready == 1 or state in (STATE_IDLE, STATE_ERROR):
+                    break
+                time.sleep(0.03)
+            final = c_str(lib.ior_engine_voice_take_text(engine))
+            report("final_polish_streaming_preview",
+                   s1 == STATE_RECORDING and armed == 1 and s2 == STATE_FINALIZING
+                   and bool(seen) and any(answer.startswith(p) and len(p) < len(answer) for p in seen)
+                   and ready == 1 and final == answer,
+                   f"seen={seen!r} ready={ready} final={final!r}")
+    finally:
+        asr["close"]()
+        llm["close"]()
+        subprocess.run(["pkill", "-f", replay], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def keyword_list(wav_path):
     """Sidecar <stem>.keywords (one per line) or the built-in hint."""
     sidecar = os.path.splitext(wav_path)[0] + ".keywords"
@@ -737,6 +784,7 @@ def run_checks(lib, args, wav, tmp):
     check_no_polish_hotkey(lib, args, wav, tmp, report)
     check_live(lib, args, wav, tmp, report)
     check_live_answer(lib, args, wav, tmp, report)
+    check_final_streaming_preview(lib, args, wav, tmp, report)
     if os.path.isdir(args.wav):
         check_corpus(lib, args, args.wav, tmp, report)
     return failed

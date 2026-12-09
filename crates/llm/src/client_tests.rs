@@ -102,7 +102,7 @@ fn a_slow_server_times_out_instead_of_hanging() {
     let client = client(format!("http://{addr}/v1/chat/completions"), 200);
     let err = client.complete(&session(), 200).unwrap_err();
     assert!(
-        err.contains("asr recv") || err.contains("timed out"),
+        err.contains("http recv") || err.contains("timed out"),
         "{err}"
     );
 }
@@ -228,6 +228,39 @@ fn complete_stream_rejects_a_stream_without_done() {
         .unwrap_err();
     assert!(err.contains("[DONE]"), "{err}");
     server.join().expect("server thread");
+}
+
+#[test]
+fn complete_stream_stops_immediately_at_done() {
+    // A server/proxy that lingers after emitting `data: [DONE]` must not
+    // stall the caller until EOF or timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut got = vec![0u8; 65_536];
+        let _ = sock.read(&mut got);
+        let payload =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"好了\"}}]}\n\ndata: [DONE]\n\n";
+        let chunk = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n",
+            payload.len()
+        );
+        sock.write_all(chunk.as_bytes()).expect("write");
+        // No terminating 0-chunk and no close for 1.5 s.
+        std::thread::sleep(Duration::from_millis(1_500));
+    });
+    let client = client(format!("http://{addr}/v1/chat/completions"), 5_000);
+    let started = std::time::Instant::now();
+    let answer = client
+        .complete_stream(&session(), 5_000, |_| {}, || false)
+        .expect("done stops reading");
+    assert_eq!(answer, "好了");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "must return as soon as [DONE] arrives"
+    );
+    let _ = server.join();
 }
 
 #[test]

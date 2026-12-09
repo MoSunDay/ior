@@ -186,7 +186,9 @@ fn transcribe_best_inner<F: Fn() -> bool>(
         }
         let result = match engine {
             EngineConfig::SenseVoice(settings) => sensevoice::transcribe(settings, wav),
-            EngineConfig::Remote(settings) => asr::transcribe_with_prompt(settings, wav, prompt),
+            EngineConfig::Remote(settings) => {
+                asr::transcribe_with_prompt_and_cancel(settings, wav, prompt, cancelled)
+            }
         };
         if cancelled() {
             return Err("cancelled".to_string());

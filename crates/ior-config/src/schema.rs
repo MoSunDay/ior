@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(loaded.config.asr.language, "zh");
         assert_eq!(
             loaded.config.llm.endpoint,
-            "http://node02:8001/v1/chat/completions"
+            "http://node04:8081/v1/chat/completions"
         );
 
         // A bare [llm] leaves every other section at its defaults.

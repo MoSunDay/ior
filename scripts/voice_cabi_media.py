@@ -80,7 +80,8 @@ def direct_transcribe(endpoint, wav_path):
         data=b"".join(parts),
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    with urllib.request.urlopen(request, timeout=120) as response:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=120) as response:
         raw = response.read().decode("utf-8", "replace")
     try:
         return json.loads(raw)["text"]

@@ -179,6 +179,14 @@ void IorEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
     }
     lastIc_ = ic->watch(); // nulls itself once the IC is destroyed
     const auto sym = static_cast<uint32_t>(keyEvent.key().sym());
+    // Any non-Shift press while Shift is held means Shift worked as a
+    // modifier — record this before the voice-hotkey returns so a
+    // Shift-bearing hotkey (e.g. shift+space) never also flips ASCII mode
+    // when Shift is released.
+    if (!keyEvent.isRelease() && shiftDown_ && sym != FcitxKey_Shift_L &&
+        sym != FcitxKey_Shift_R) {
+        shiftUsed_ = true;
+    }
 
     // ctrl+` (default) drives voice input before anything else, so it
     // works mid-composition and never leaks the grave key to the app.
@@ -431,9 +439,8 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
                 line = !answer.empty() ? answer : std::string("整理中…");
                 aux = "整理中…";
             }
-            if (!aux.empty()) {
-                panel.setAuxUp(fcitx::Text(aux));
-            }
+            panel.setAuxUp(aux.empty() ? fcitx::Text() : fcitx::Text(aux));
+            panel.setCandidateList(nullptr);
         }
         panel.setPreedit(
             fcitx::Text(line, fcitx::TextFormatFlag::Underline));
@@ -535,12 +542,17 @@ void IorEngine::showHint(fcitx::InputContext& ic, const std::string& text,
         [this, watcher](fcitx::EventSourceTime* /*source*/, uint64_t) {
             auto* live = watcher.get();
             if (live != nullptr && raw_ != nullptr) {
-                if (ior_engine_voice_state(raw_) == 0 &&
-                    ior_engine_preedit(raw_)[0] == '\0') {
+                const uint32_t voiceState = ior_engine_voice_state(raw_);
+                if (voiceState != 0) {
+                    // An active voice session owns auxUp (hint / 整理中…);
+                    // an expiring mode hint must not erase it.
+                    return false;
+                }
+                if (ior_engine_preedit(raw_)[0] == '\0') {
                     live->inputPanel().reset();
                 } else {
-                    // Composing or listening: keep the panel content,
-                    // drop only the hint line itself.
+                    // Composing: keep the panel content, drop only the
+                    // hint line itself.
                     live->inputPanel().setAuxUp(fcitx::Text());
                 }
                 live->updateUserInterface(
@@ -560,19 +572,7 @@ void IorEngine::pollVoice() {
     // yields null once that IC is gone, so repaints/commits are skipped
     // instead of dereferencing freed memory.
     auto* const voiceIc = lastIc_.get();
-    // Copy before poll: a Final event clears the preview in the runtime.
     const uint32_t state = ior_engine_voice_state(raw_);
-    const std::string answer = ior_engine_voice_partial_text(raw_);
-    const std::string transcript = ior_engine_voice_transcript_text(raw_);
-    const bool partialChanged =
-        answer != voiceAnswer_ || transcript != voiceTranscript_;
-    if (state == 0) {
-        voiceAnswer_.clear();
-        voiceTranscript_.clear();
-    } else {
-        voiceAnswer_ = answer;
-        voiceTranscript_ = transcript;
-    }
     const uint32_t polled = ior_engine_voice_poll(raw_);
     const uint32_t afterPoll = ior_engine_voice_state(raw_);
     if (state != afterPoll) {
@@ -580,18 +580,29 @@ void IorEngine::pollVoice() {
                 afterPoll);
     }
     if (polled != 1) {
-        // Repaint on a real change: a new live partial, or the runtime
-        // leaving the listening/transcribing states (idle, cancel, or
-        // the error state) — otherwise the last "[voice] ..." status
-        // line, painted as the preedit, would linger until an unrelated
-        // key event.
-        const uint32_t now = afterPoll;
-        if (voiceIc != nullptr && (partialChanged || (state != 0 && state != now) ||
-                                   (state == 0 && now != 0))) {
+        // Sample after poll so live transcripts and streaming FinalAnswer
+        // deltas repaint on this tick instead of lagging one 50ms tick.
+        const std::string answer = ior_engine_voice_partial_text(raw_);
+        const std::string transcript = ior_engine_voice_transcript_text(raw_);
+        const bool partialChanged =
+            answer != voiceAnswer_ || transcript != voiceTranscript_;
+        if (afterPoll == 0) {
+            voiceAnswer_.clear();
+            voiceTranscript_.clear();
+        } else {
+            voiceAnswer_ = answer;
+            voiceTranscript_ = transcript;
+        }
+        // Repaint on a real change: a new live/streaming partial, or a
+        // phase transition (auto-stop 1 -> 2, idle, cancel, or error) —
+        // otherwise the previous status line would linger on the panel.
+        if (voiceIc != nullptr && (partialChanged || state != afterPoll)) {
             updateUI(*voiceIc);
         }
         return;
     }
+    voiceAnswer_.clear();
+    voiceTranscript_.clear();
     // Copy before any other ior_* call (FFI lifetime rule).
     const std::string text = ior_engine_voice_take_text(raw_);
     if (text.empty()) {

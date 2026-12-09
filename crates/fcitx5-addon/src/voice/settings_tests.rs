@@ -47,17 +47,23 @@ fn settings_map_the_config_sections() {
         "ctrl+1 by default"
     );
     assert_eq!(settings.polish_hotkey_label.to_str().unwrap(), "ctrl+1");
-    assert_eq!(settings.context_chars, 200, "in-session ASR prompt tail");
+    assert_eq!(
+        settings.context_chars, 0,
+        "no self-feedback live ASR prompt"
+    );
     assert!(settings.live, "live preview is the default UX");
     assert_eq!(settings.live_interval_ms, 2_000);
     assert_eq!(remote_of(&settings).model, "Qwen/Qwen3-ASR-1.7B");
+    assert_eq!(remote_of(&settings).timeout_ms, 15_000);
     assert_eq!(remote_of(&settings).api_key_env, "IOR_ASR_API_KEY");
     assert!(!remote_of(&settings).api_key.is_set(), "no key by default");
     let llm = settings.llm.as_ref().expect("llm.enabled defaults true");
-    assert_eq!(llm.endpoint, "http://node02:8001/v1/chat/completions");
+    assert_eq!(llm.endpoint, "http://node04:8081/v1/chat/completions");
+    assert_eq!(llm.model, "Qwen3.8-27B");
     assert_eq!(llm.api_key_env, "IOR_LLM_API_KEY");
-    assert_eq!(llm.timeout_ms, 15_000);
+    assert_eq!(llm.timeout_ms, 30_000);
     assert_eq!(llm.max_tokens, 1_024);
+    assert!(llm.disable_thinking, "node04 Qwen3.8-27B default");
     assert!(settings.system_prompt.is_empty());
 }
 
@@ -79,6 +85,7 @@ fn llm_settings_are_frozen_into_the_client() {
     config.llm.api_key_env = "IOR_TEST_LLM_KEY".into();
     config.llm.timeout_ms = 9_000;
     config.llm.max_tokens = 512;
+    config.llm.disable_thinking = false;
     config.llm.system_prompt = "  custom polisher  ".into();
     config.asr.api_key = "asr-secret".into();
     let settings = settings_from_config(&config);

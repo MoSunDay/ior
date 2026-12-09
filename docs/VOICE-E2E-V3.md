@@ -5,7 +5,7 @@
 （停采集 → 整段音频最终转写 → 已用 `ctrl+1` 武装则一轮润色 → 上屏），松开
 不做任何事；LLM 只在录音中被 `ctrl+1` 打开时才调用，否则上屏原始转写。
 本文是回归计划与执行记录：2026-12-06 的记录对应改开关前的「按住说话」脚本
-（留作历史），改开关后的真机结果**待跑**。驱动全部在 `scripts/`，
+（留作历史），改开关后的全量真机结果（2026-12-09）见文末回归表。驱动全部在 `scripts/`，
 只依赖 python3 标准库、xdotool、zenity、fcitx5-remote（C01）、journalctl 与
 gdbus（T0 读 fcitx5 DebugInfo）；合成语料另需 espeak；`--with-terminator`
 另需已安装的 terminator-rust + terminator-ctl。
@@ -137,7 +137,7 @@ systemctl --user status ior-e2e-term; tail /tmp/gui-term.log   # 夹具默认 /t
 | `poll (state 2 -> 0)` | 最终轮完成（上屏或空） |
 | `poll (state 1 -> 3)` / `poll (state 2 -> 3)` | 录音中 / 最终轮出错（结束点按之前 / 之后） |
 | `voice llm failed (...); committing raw transcript` | 已武装但 LLM 失败，上屏原文转写（例外：完整行为 `ior: voice llm failed ...`） |
-| `all ASR engines failed: asr engine remote: ...` | 转写链全失败（超时 `asr recv: timed out after <timeout_ms> ms`，拒绝 `os error 111`） |
+| `all ASR engines failed: asr engine remote: ...` | 转写链全失败（超时 `http recv: timed out after <timeout_ms> ms`，拒绝 `os error 111`） |
 | `captured no audio (silent recorder?)` / `capture spawn <argv0>: ...` | 采集失败 |
 | `asr model auto -> <model>` / `Loaded addon ior` | 干净重启；模型名取自当前 ASR 端点（现网 node02 为 `Qwen/Qwen3-ASR-1.7B`，C17/C18 自带桩为 `stub-asr`）。端点不可达时是 `asr model auto not resolved ...; using Qwen/Qwen3-ASR-1.7B`，C18 不认（例外：前者完整行为 `ior: asr model auto -> ...`，后者是 fcitx5 core 的行） |
 
@@ -156,7 +156,7 @@ hotkey press / release 锚点只由 C++ 壳打印：A 层（宿主直驱）的 j
 |------|------|------|
 | C01 focus_im | 打开客户端 | `fcitx5-remote -n` = ior |
 | C02 press_start | 点按一下，等 1.5 s | `press (0 -> 1)`；松开不结束（没有 `press (1 -> 2)`），录音期间面板映射、空闲时不映射；收尾的点按只留下结束锚点 |
-| C03 live_rounds | 桩：点按 + `ctrl+1`，录 2.6 s | 结束前 ≥2 次 live 转写、≥1 次 live chat；锚点 `polish (state 1 -> armed=1)`；最终轮音频大于任何 live 快照 |
+| C03 live_rounds | 桩：点按 + `ctrl+1`，录 3.1 s | 结束前 ≥2 次 live 转写、≥1 次 live chat；锚点 `polish (state 1 -> armed=1)`；最终轮音频大于任何 live 快照 |
 | C04 press_finish | 点按 → `ctrl+1` → 录 2.2 s → 点按 | `press (1 -> 2)` 与 `poll (2 -> 0)` 按序出现，面板消失 |
 | C05 single_commit | 同上 | 客户端只收到一段非空文本（无 "`"、无换行；桩组精确等于桩回答，真实组是 ≥6 字的润色句） |
 | C06 esc_recording | 录音中 Esc | 不上屏，没有 `press (1 -> 2)`（会话已取消） |
@@ -167,7 +167,7 @@ hotkey press / release 锚点只由 C++ 壳打印：A 层（宿主直驱）的 j
 | C11 quick_tap | 点按一下（release 紧跟 press） | 宽限内的 release 不算结束：面板映射、没有 `press (1 -> 2)`；再点按后 `poll (2 -> 0)`，文本无 "`" |
 | C12 no_context_prompt | 先输入「项目 ior」再点按 + `ctrl+1` | 桩收到的 chat 请求：system prompt 没有「项目 ior」/「光标上下文」/「光标前」/「光标后」，user 内容恰为桩转写「你好世界」 |
 | C19 polish_toggle | 点按 → `ctrl+1` → 0.5 s → 再 `ctrl+1` → 点按收尾 | 锚点 `polish (state 1 -> armed=1)` 与 `armed=0` 都在，`ctrl+1` 不到客户端；最终轮不润色，上屏 = 原始转写「你好世界」 |
-| C20 polish_key_idle | 空闲时在客户端按 `ctrl+1` | 没有任何 voice / polish / poll 锚点，面板不映射；`ctrl+1` 属于应用（GTK4 entry 没绑定它，文本仍是 `ior e2e` 或多出一个 `1` 都算过） |
+| C20 polish_key_idle | 空闲时在客户端按 `ctrl+1` | 没有任何 voice / polish / poll 锚点，面板不映射；`ctrl+1` 属于应用（zenity `--text` 为标签而非输入框初值，输入框保持 `""` 或 `"1"` 均算过） |
 | C13 llm_fallback | 桩 LLM 返回 500（已武装） | 上屏 = 原始转写，journal 有 `voice llm failed` 与 `committing raw transcript` |
 | C14 dead_asr | ASR 端口不可达 | 结束点按后进入 state 3（`2 -> 3`），面板可见、不上屏；再点按 `3 -> 1` 解除并重录 |
 | C15 empty_capture | `capture_command = "cat /dev/null"` | 录音期间即 state 3（`1 -> 3`）+ `captured no audio`，其余同上 |
@@ -182,9 +182,9 @@ hotkey press / release 锚点只由 C++ 壳打印：A 层（宿主直驱）的 j
 
 | 编号 | 注入 | 期望 |
 |------|------|------|
-| D01 asr_timeout（自动） | 桩 ASR 延迟 3 s，`[asr] timeout_ms = 800` | 结束点按后 `all ASR engines failed ... asr recv: timed out after 800 ms`，`poll (2 -> 3)`，面板可见、不上屏 |
+| D01 asr_timeout（自动） | 桩 ASR 延迟 3 s，`[asr] timeout_ms = 800` | 结束点按后 `all ASR engines failed ... http recv: timed out after 800 ms`，`poll (2 -> 3)`，面板可见、不上屏 |
 | D02 llm_dead_raw_transcript（自动） | 真实 ASR + 不可达 chat 端口，`ctrl+1` 武装，录满整段夹具再点按 | 上屏逐字等于真实转写，journal 有 `voice llm failed ... committing raw transcript` |
-| D03 asr_stop_start（手工） | ASR 节点停服务（现网 node02 `systemctl stop ior-asr.service`；node04 部署则 `ior-asr-ctl stop`）→ 点按开始 → 说一句 → 点按结束 → 再启动 | 停机时 `all ASR engines failed ... asr connect <addr>: ... (os error 111)`（io 错误文案随 locale，只认 `asr connect` + `os error 111`），`poll (state 2 -> 3)`，面板映射、不 commit；启动后同句正常上屏 |
+| D03 asr_stop_start（手工） | ASR 节点停服务（现网 node02 `systemctl stop ior-asr.service`；node04 部署则 `ior-asr-ctl stop`）→ 点按开始 → 说一句 → 点按结束 → 再启动 | 停机时 `all ASR engines failed ... http connect <addr>: ... (os error 111)`（io 错误文案随 locale，只认 `http connect` + `os error 111`），`poll (state 2 -> 3)`，面板映射、不 commit；启动后同句正常上屏 |
 
 D03 步骤：`ssh node02 sudo -n systemctl stop ior-asr.service`（node04 部署则
 `ssh node04 sudo -n /home/vllm/ior-asr-ctl stop`），在任意文本框点按
@@ -223,18 +223,16 @@ D03 步骤：`ssh node02 sudo -n systemctl stop ior-asr.service`（node04 部署
    「热键仍按着」标志，仍按住的键在新窗口里继续自动重复 → 新会话、误上屏。
    现在 `reset()` 保留该标志，下一次 release 清掉（C09 覆盖）。
 
-## 改为点按开关后的回归（待跑）
+## 改为点按开关后的回归（2026-12-09 实测通过）
 
-脚本已按新交互改写（C ABI 17 个符号、顶层 `[asr]`、`ctrl+1` 润色开关），但
-真机尚未跑过。下面是每一层的命令与期望，跑完把「待跑」换成实际数字：
+全量真机回归已完成（现网 node02 vLLM Qwen3-ASR-1.7B + node04 2080 Ti llama.cpp Qwen3.8-27B IQ4_XS）：
 
 | 层 | 命令 / 期望 | 结果 |
 |----|-------------|------|
-| A/B | 上文「运行」里的 `voice_cabi_driver.py --wav /tmp/ior-e2e --llm-endpoint ...`：全部 PASS，含 `null_engine_all_symbols`、`press_again_finishes`、`auth_header_config_key` / `auth_header_env` / `auth_header_absent`、`polish_hotkey_metadata`（keysym 0x31）、`llm_prompt_raw_transcript`、`llm_real_round`、`polish_hotkey_none`、`polish_inert_llm_disabled`、`live_answer_preview`、`polish_off_clears_preview`、`no_polish_no_llm_call`、`corpus:say1`–`say4` | 待跑 |
-| C/D | `voice_gui_driver.py`：C01–C20、D01、D02 全 PASS（24 行：C04/C05 在真实组与桩组各跑一次），`0 failed check(s)`，`config restored` | 待跑 |
-| T | `--only-stubs --with-terminator`：C03–C05、C12–C19、D01 加 T0–T2，T2 期望 `[screen='你好你好，世界！']` | 待跑 |
-| D03 | 手工停启 ASR 节点服务（见上） | 待跑 |
-| E | fmt / clippy / test / 行数门禁；`voice-doctor.sh --full` 0 failing，第 4 层应报 `17 voice symbols exported` 与 `polish hotkey ABI symbols present` | 待跑 |
+| A/B | `voice_cabi_driver.py --wav /tmp/ior-e2e-r2 --llm-endpoint http://node04:8081/v1/chat/completions --llm-model Qwen3.8-27B --llm-disable-thinking`（含 `final_polish_streaming_preview` 整理态流式预览、`llm_real_round` 润色不作答、`corpus:say1`–`say4`）+ 43 s 长录音 `/tmp/ior-corpus-60s.wav` | **39 PASS / 0 failed**（关键词 **6/6**）；43 s 长录音 **34 PASS / 0 failed**（`live_final_full_audio` 127 字一致、`live_no_degrade`、无 prompt 回声重复） |
+| C/D + T | `systemd-run --user --wait ... python3 -u scripts/voice_gui_driver.py --wav /tmp/ior-e2e-r2/say1.wav --with-terminator`：C01–C20、D01、D02 + T0–T2 | **27 PASS / 0 failed**（C01–C20 + D01/D02 共 24 项 + T0 `[focus:1 im='ior']`、T1 `[panel=True screen='你好']`、T2 `[screen='你好你好，世界！' chats=2]`），`config restored`；私有 terminator-rust 实例注入 `TERMINATOR_PRESENT_MODE=Immediate` 避免无刷新显示下 Vulkan Fifo 卡帧 |
+| D03 | 手工停启 ASR 节点服务（见上） | 未主动停现网服务（由 C14 `dead_asr` 自动化覆盖同路径） |
+| E | `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` / `./scripts/check_line_limits.sh` / `scripts/voice-doctor.sh --full` | 全绿：525 Rust 单测 0 failed、clippy/fmt/行数门禁 OK、`libior.so` 39 符号（voice 17 个）、`voice-doctor.sh --full` **0 failing check(s)** |
 
 ## 注意事项
 

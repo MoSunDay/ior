@@ -275,6 +275,16 @@ pub fn poll(runtime: &mut VoiceRuntime) -> u32 {
                     };
                 }
             }
+            Ok(VoiceEvent::Finalizing) => {
+                // Capture ended on its own (max_duration_ms or recorder
+                // EOF) before the user pressed finish: move to Finalizing
+                // so the panel switches to "整理中…", late live `Answer`s
+                // are dropped and ctrl+1 becomes a no-op.
+                if runtime.phase == STATE_RECORDING {
+                    runtime.answer_buf = empty_cstring();
+                    runtime.phase = STATE_FINALIZING;
+                }
+            }
             Ok(VoiceEvent::FinalAnswer { transcript, answer }) => {
                 // The final polish round streams while the panel shows
                 // "整理中…": every delta replaces it. The round only runs

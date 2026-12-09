@@ -372,6 +372,43 @@ fn post_stream_enforces_the_overall_deadline() {
 }
 
 #[test]
+fn post_until_interrupts_a_stalled_response() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut got = vec![0u8; 4096];
+        let _ = sock.read(&mut got);
+        std::thread::sleep(Duration::from_millis(1_500));
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        trigger.store(true, Ordering::Relaxed);
+    });
+    let req = Post {
+        url: parse_url(&format!("http://127.0.0.1:{port}/v1/audio/transcriptions")).unwrap(),
+        content_type: "audio/wav".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: 5_000,
+    };
+    let started = Instant::now();
+    let err = post_until(&req, &mut || stop.load(Ordering::Relaxed)).unwrap_err();
+    assert!(err.contains("http recv: stopped"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "should_stop must interrupt the stalled post"
+    );
+    server.join().expect("server thread");
+}
+
+#[test]
 fn post_debug_hides_header_values_and_body() {
     let req = Post {
         url: parse_url("http://node02:8000/v1/audio/transcriptions").unwrap(),

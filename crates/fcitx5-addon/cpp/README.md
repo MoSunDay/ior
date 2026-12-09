@@ -10,7 +10,7 @@ poll / 面板 UI / 定时器、`reset()`）、`voice_keys.cpp`（语音按键处
 `handleVoiceHotkey`、`handleVoicePolishKey`、release 后的自动重复窗口）。
 
 已在 fcitx5 **5.1.7**（Ubuntu noble）编译并三前端实测通过；语音热键的真机
-回归见 `docs/VOICE-E2E-V3.md`（开关式 + ctrl+1 润色的真机 E2E 待跑）。
+回归见 `docs/VOICE-E2E-V3.md`（开关式 + ctrl+1 润色全量 27 项 GUI E2E 已于 2026-12-09 通过）。
 
 ## 前置依赖
 

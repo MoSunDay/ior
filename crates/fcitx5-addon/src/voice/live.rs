@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use voice::asr::{self, AsrSettings};
 use voice::capture;
-use voice::context;
 use voice::engine::EngineConfig;
 
 /// whisper-small's deployment window (`--max-model-len 448`). Partials
@@ -46,10 +45,16 @@ impl LiveThreads {
     }
 
     fn push(&self, handle: JoinHandle<()>) {
-        self.0
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .push(handle);
+        let mut guard = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut idx = 0;
+        while idx < guard.len() {
+            if guard[idx].is_finished() {
+                let _ = guard.swap_remove(idx).join();
+            } else {
+                idx += 1;
+            }
+        }
+        guard.push(handle);
     }
 
     fn join_all(&self) {
@@ -104,6 +109,7 @@ pub(crate) fn run(
         )
         .map_err(|err| format!("capture read: {err}"))?;
         drop(recorder);
+        signals.stop_recording();
         return worker::transcribe_stream(settings, &stream, signals, "", system, Some(tx));
     };
     remote.timeout_ms = partial_timeout_ms(remote.timeout_ms, settings.live_interval_ms);
@@ -122,7 +128,7 @@ pub(crate) fn run(
         Some(&|| signals.stopped()),
         |stream| {
             let shared = &rounds.shared;
-            if signals.cancelled()
+            if signals.stopped()
                 || shared.degraded.load(Ordering::Relaxed)
                 || shared.busy.swap(true, Ordering::Relaxed)
             {
@@ -143,17 +149,15 @@ pub(crate) fn run(
     )
     .map_err(|err| format!("capture read: {err}"))?;
     drop(recorder); // kill + reap even on error paths
-    let prompt = final_prompt(
-        &rounds
-            .shared
-            .transcript
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-        &stream,
-        settings.sample_rate,
-        settings.context_chars as usize,
-    );
-    let result = worker::transcribe_stream(settings, &stream, signals, &prompt, system, Some(tx));
+
+    // Capture ended (second press, max_duration_ms, or recorder EOF):
+    // interrupt any in-flight live round before starting the final decode.
+    signals.stop_recording();
+    // Never feed a live partial hypothesis back as the final ASR prompt:
+    // Qwen3-ASR treats `prompt` as already-decoded prefix text, so a
+    // mid-word-cut partial triggers prompt-echo repetition loops even
+    // inside the 30 s window.
+    let result = worker::transcribe_stream(settings, &stream, signals, "", system, Some(tx));
     // Join the live rounds before the worker returns: they are the only
     // threads this module spawns, and none may survive the library.
     rounds.threads.join_all();
@@ -175,7 +179,6 @@ fn spawn_live_round(
     let tx = rounds.tx.clone();
     let system = rounds.system.clone();
     let llm = settings.llm.clone();
-    let context_chars = settings.context_chars as usize;
     let interval_ms = settings.live_interval_ms;
     let handle = std::thread::Builder::new()
         .name("ior-voice-live".to_string())
@@ -187,12 +190,14 @@ fn spawn_live_round(
                 fails,
                 degraded,
             } = &*shared;
-            let prompt = context::tail_chars(
-                &transcript.lock().unwrap_or_else(|e| e.into_inner()),
-                context_chars,
-            );
+            // Live snapshots re-transcribe overlapping audio from t=0 (or a
+            // sliding 30 s window); feeding the previous partial back as
+            // `prompt` causes Qwen3-ASR echo-duplication loops whenever a
+            // chunk cuts mid-word. Always decode each snapshot cleanly.
             let mut asr_ok = true;
-            let heard = match asr::transcribe_with_prompt(&remote, &wav, &prompt) {
+            let heard = match asr::transcribe_with_prompt_and_cancel(&remote, &wav, "", &|| {
+                signals.stopped()
+            }) {
                 Ok(text) => {
                     let text = worker::simplify_transcript(&text);
                     *transcript.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
@@ -200,6 +205,10 @@ fn spawn_live_round(
                     text
                 }
                 Err(err) => {
+                    if signals.stopped() {
+                        busy.store(false, Ordering::Relaxed);
+                        return;
+                    }
                     asr_ok = false;
                     // Two consecutive failures = the live endpoint is
                     // down: say so once, stop hammering it, and keep the
@@ -214,11 +223,14 @@ fn spawn_live_round(
                     transcript.lock().unwrap_or_else(|e| e.into_inner()).clone()
                 }
             };
+            if signals.stopped() {
+                busy.store(false, Ordering::Relaxed);
+                return;
+            }
             // One stateless polish request per live round (system prompt
-            // + current transcript, no history) — only while armed and
-            // only when this round's ASR produced the transcript: a
-            // failed round must not polish stale audio.
-            if asr_ok && signals.polish() && !heard.is_empty() {
+            // + current transcript, no history) — only while recording and
+            // armed, and only when this round's ASR succeeded.
+            if asr_ok && !signals.stopped() && signals.polish() && !heard.is_empty() {
                 if let Some(client) = &llm {
                     let session =
                         llm::session::with_transcript(&llm::session::new(&system), &heard);
@@ -235,24 +247,30 @@ fn spawn_live_round(
                                 answer: partial.clone(),
                             });
                         },
-                        || signals.stopped(),
+                        || signals.stopped() || !signals.polish(),
                     );
                     match result {
-                        Ok(next) => *answer.lock().unwrap_or_else(|e| e.into_inner()) = next,
-                        Err(err) => eprintln!(
+                        Ok(next) if !signals.stopped() && signals.polish() => {
+                            *answer.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                        }
+                        Ok(_) => {}
+                        Err(err) if !signals.stopped() && signals.polish() => eprintln!(
                             "ior: voice live llm failed ({err}); keeping the previous answer"
                         ),
+                        Err(_) => {}
                     }
                 }
             }
-            let mut shown = answer.lock().unwrap_or_else(|e| e.into_inner());
-            if !signals.polish() {
-                shown.clear(); // disarmed: the raw transcript is the preview
+            if !signals.stopped() {
+                let mut shown = answer.lock().unwrap_or_else(|e| e.into_inner());
+                if !signals.polish() {
+                    shown.clear(); // disarmed: the raw transcript is the preview
+                }
+                let _ = tx.send(VoiceEvent::Answer {
+                    transcript: heard,
+                    answer: shown.clone(),
+                });
             }
-            let _ = tx.send(VoiceEvent::Answer {
-                transcript: heard,
-                answer: shown.clone(),
-            });
             busy.store(false, Ordering::Relaxed);
         })?;
     rounds.threads.push(handle);
@@ -300,29 +318,6 @@ fn trailing_pcm(pcm: &[u8], sample_rate: u32) -> &[u8] {
     let window = usize::try_from(window).unwrap_or(usize::MAX) & !1;
     let end = pcm.len() & !1;
     &pcm[end.saturating_sub(window)..end]
-}
-
-/// Recording length in milliseconds. A canonical WAV header is
-/// container, not audio, so it does not count.
-fn recording_ms(stream: &[u8], sample_rate: u32) -> u64 {
-    let pcm = capture::strip_wav_header(stream).unwrap_or_default();
-    let bytes_per_sec = u64::from(sample_rate).saturating_mul(2).max(1);
-    u64::try_from(pcm.len())
-        .unwrap_or(u64::MAX)
-        .saturating_mul(1_000)
-        / bytes_per_sec
-}
-
-/// Qwen3-ASR reads `prompt` as text it has already decoded. The live
-/// transcript is only the trailing [`MAX_PARTIAL_MS`] window, so sending
-/// it with a longer recording makes the final decode drop or repeat
-/// sentences; keep it only while the window covers the whole recording.
-fn final_prompt(transcript: &str, stream: &[u8], sample_rate: u32, context_chars: usize) -> String {
-    if recording_ms(stream, sample_rate) > MAX_PARTIAL_MS {
-        String::new()
-    } else {
-        context::tail_chars(transcript, context_chars)
-    }
 }
 
 #[cfg(test)]

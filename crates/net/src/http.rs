@@ -102,8 +102,15 @@ pub struct Response {
 /// Sends `req` and waits for the full response. Errors carry a short
 /// `what failed` prefix for the journal.
 pub fn post(req: &Post) -> Result<Response, String> {
+    post_until(req, &mut || false)
+}
+
+/// Like [`post`], polling `should_stop` before connect and between reads
+/// (≤200 ms) so cancellation or recording stop interrupts a slow server
+/// promptly instead of waiting for `timeout_ms`.
+pub fn post_until(req: &Post, should_stop: &mut dyn FnMut() -> bool) -> Result<Response, String> {
     let request = build_request_bytes(&req.url, &req.content_type, &req.headers, &req.body);
-    exchange(&req.url, &request, req.timeout_ms)
+    exchange_until(&req.url, &request, req.timeout_ms, should_stop)
 }
 
 /// Streams a POST response: `on_body` receives each decoded body chunk as
@@ -141,7 +148,7 @@ fn read_wait(deadline: Instant, timeout_ms: u64) -> Result<Duration, String> {
 }
 
 fn timed_out(timeout_ms: u64) -> String {
-    format!("asr recv: timed out after {timeout_ms} ms")
+    format!("http recv: timed out after {timeout_ms} ms")
 }
 
 fn is_would_block(err: &std::io::Error) -> bool {
@@ -170,23 +177,23 @@ pub fn post_stream_until(
     let deadline = deadline_after(req.timeout_ms);
     let addr = (req.url.host.as_str(), req.url.port)
         .to_socket_addrs()
-        .map_err(|err| format!("asr dns {}: {err}", req.url.host))?
+        .map_err(|err| format!("http dns {}: {err}", req.url.host))?
         .next()
-        .ok_or_else(|| format!("asr host {} resolved to nothing", req.url.host))?;
+        .ok_or_else(|| format!("http host {} resolved to nothing", req.url.host))?;
     // Connect within what is left of the budget; DNS resolution above
     // is the one step outside it.
     let timeout = budget_left(deadline, req.timeout_ms)?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|err| format!("asr connect {addr}: {err}"))?;
+        .map_err(|err| format!("http connect {addr}: {err}"))?;
     stream
         .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("asr socket: {err}"))?;
+        .map_err(|err| format!("http socket: {err}"))?;
     stream
         .set_write_timeout(Some(timeout))
-        .map_err(|err| format!("asr socket: {err}"))?;
+        .map_err(|err| format!("http socket: {err}"))?;
     stream
         .write_all(&request)
-        .map_err(|err| format!("asr send: {err}"))?;
+        .map_err(|err| format!("http send: {err}"))?;
 
     let mut raw: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -195,14 +202,14 @@ pub fn post_stream_until(
             break idx + 4;
         }
         if should_stop() {
-            return Err("asr recv: stopped before headers".to_string());
+            return Err("http recv: stopped before headers".to_string());
         }
         let wait = read_wait(deadline, req.timeout_ms)?;
         stream
             .set_read_timeout(Some(wait))
-            .map_err(|err| format!("asr socket: {err}"))?;
+            .map_err(|err| format!("http socket: {err}"))?;
         match stream.read(&mut chunk) {
-            Ok(0) => return Err("asr recv: closed before headers".to_string()),
+            Ok(0) => return Err("http recv: closed before headers".to_string()),
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) if is_would_block(&err) => {
@@ -211,7 +218,7 @@ pub fn post_stream_until(
                 }
                 continue;
             }
-            Err(err) => return Err(format!("asr recv: {err}")),
+            Err(err) => return Err(format!("http recv: {err}")),
         }
     };
     let head = std::str::from_utf8(&raw[..header_end - 4])
@@ -242,7 +249,7 @@ pub fn post_stream_until(
             let wait = read_wait(deadline, req.timeout_ms)?;
             stream
                 .set_read_timeout(Some(wait))
-                .map_err(|err| format!("asr socket: {err}"))?;
+                .map_err(|err| format!("http socket: {err}"))?;
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -257,12 +264,12 @@ pub fn post_stream_until(
                     }
                     continue;
                 }
-                Err(err) => return Err(format!("asr recv: {err}")),
+                Err(err) => return Err(format!("http recv: {err}")),
             }
         }
     }
     if decoder.is_malformed() {
-        return Err("asr recv: malformed chunked body".to_string());
+        return Err("http recv: malformed chunked body".to_string());
     }
     // A caller-requested stop is not a truncation: the partial body is
     // exactly what the caller asked for.
@@ -272,14 +279,14 @@ pub fn post_stream_until(
     if !decoder.is_complete() {
         if chunked {
             return Err(format!(
-                "asr recv: closed mid-chunked-body ({} bytes)",
+                "http recv: closed mid-chunked-body ({} bytes)",
                 body.len()
             ));
         }
         if let Some(len) = content_length {
             if body.len() < len {
                 return Err(format!(
-                    "asr recv: closed before content-length ({} of {len})",
+                    "http recv: closed before content-length ({} of {len})",
                     body.len()
                 ));
             }
@@ -489,24 +496,38 @@ pub fn get(url: &Url, headers: &[(String, String)], timeout_ms: u64) -> Result<R
 
 /// Connects, writes `request`, reads until a complete response parses.
 fn exchange(url: &Url, request: &[u8], timeout_ms: u64) -> Result<Response, String> {
+    exchange_until(url, request, timeout_ms, &mut || false)
+}
+
+/// [`exchange`] with a cancellation predicate polled before connect and
+/// between ≤200 ms reads.
+fn exchange_until(
+    url: &Url,
+    request: &[u8],
+    timeout_ms: u64,
+    should_stop: &mut dyn FnMut() -> bool,
+) -> Result<Response, String> {
     let deadline = deadline_after(timeout_ms);
+    if should_stop() {
+        return Err("http recv: stopped".to_string());
+    }
     let addr = (url.host.as_str(), url.port)
         .to_socket_addrs()
-        .map_err(|err| format!("asr dns {}: {err}", url.host))?
+        .map_err(|err| format!("http dns {}: {err}", url.host))?
         .next()
-        .ok_or_else(|| format!("asr host {} resolved to nothing", url.host))?;
+        .ok_or_else(|| format!("http host {} resolved to nothing", url.host))?;
     let timeout = budget_left(deadline, timeout_ms)?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|err| format!("asr connect {addr}: {err}"))?;
+        .map_err(|err| format!("http connect {addr}: {err}"))?;
     stream
         .set_read_timeout(Some(timeout))
-        .map_err(|err| format!("asr socket: {err}"))?;
+        .map_err(|err| format!("http socket: {err}"))?;
     stream
         .set_write_timeout(Some(timeout))
-        .map_err(|err| format!("asr socket: {err}"))?;
+        .map_err(|err| format!("http socket: {err}"))?;
     stream
         .write_all(request)
-        .map_err(|err| format!("asr send: {err}"))?;
+        .map_err(|err| format!("http send: {err}"))?;
     // Read to EOF (we always send Connection: close) but also stop as
     // soon as a complete response is parsable, so keep-alive servers
     // cannot stall us until the deadline.
@@ -516,10 +537,13 @@ fn exchange(url: &Url, request: &[u8], timeout_ms: u64) -> Result<Response, Stri
         if let Ok(response) = parse_response(&raw) {
             return Ok(response);
         }
+        if should_stop() {
+            return Err("http recv: stopped".to_string());
+        }
         let wait = read_wait(deadline, timeout_ms)?;
         stream
             .set_read_timeout(Some(wait))
-            .map_err(|err| format!("asr socket: {err}"))?;
+            .map_err(|err| format!("http socket: {err}"))?;
         match stream.read(&mut chunk) {
             Ok(0) => return parse_response(&raw),
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
@@ -530,7 +554,7 @@ fn exchange(url: &Url, request: &[u8], timeout_ms: u64) -> Result<Response, Stri
                 }
                 continue;
             }
-            Err(err) => return Err(format!("asr recv: {err}")),
+            Err(err) => return Err(format!("http recv: {err}")),
         }
     }
 }

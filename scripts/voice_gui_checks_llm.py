@@ -25,7 +25,9 @@ def check_live_rounds(ctx, report):
         tap_hotkey(env)
         time.sleep(0.3)
         xdotool(env, "key", POLISH_KEY)  # armed: each live round also polishes
-        time.sleep(2.6)
+        # Total ~3.5 s lands mid-interval (live_interval_ms=1000), avoiding the
+        # 3.0 s boundary where the 3rd live snapshot could equal the final size.
+        time.sleep(3.1)
         partials, chats = len(asr["requests"]), len(llm["requests"])
         finish(session, 12.0)
         # The final round sends everything captured so far: strictly more
@@ -93,9 +95,9 @@ def check_polish_toggle(ctx, report):
 
 def check_polish_key_idle(ctx, report):
     """ctrl+1 outside a recording belongs to the app: no voice/polish
-    anchor, no panel, nothing committed. Whether the entry shows a "1"
-    depends on the toolkit (GTK binds Ctrl+1 to nothing), so both the
-    unchanged text and text + "1" pass."""
+    anchor, no panel, nothing committed. The zenity entry starts empty
+    (`--text` is the dialog label, not `--entry-text`); GTK binds Ctrl+1
+    to nothing, so both "" and "1" pass."""
     session = new_session(ctx["env"], "polish-idle")
     try:
         env = ctx["env"]
@@ -105,7 +107,7 @@ def check_polish_key_idle(ctx, report):
         text = confirm(env, session["client"])
         quiet = (not has(session, "polish (") and not hotkey_presses(session)
                  and not has(session, "poll (state"))
-        report("C20 polish_key_idle", quiet and not panel and text in ("ior e2e", "ior e2e1"),
+        report("C20 polish_key_idle", quiet and not panel and text in ("", "1"),
                f"quiet={quiet} panel={panel} client={text!r}")
         return session
     except Exception:

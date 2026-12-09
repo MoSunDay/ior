@@ -265,7 +265,7 @@ mod tests {
         );
         assert_eq!(loaded.config.asr.model, "top/asr", "top-level wins");
         assert_eq!(
-            loaded.config.asr.timeout_ms, 5_000,
+            loaded.config.asr.timeout_ms, 15_000,
             "defaults fill the rest"
         );
         assert_eq!(

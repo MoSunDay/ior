@@ -20,6 +20,11 @@ pub enum VoiceEvent {
     /// Live preview while recording: the latest partial transcript plus
     /// the model's best answer so far.
     Answer { transcript: String, answer: String },
+    /// Capture has ended (second press, `max_duration_ms`, or recorder EOF)
+    /// and the worker is starting the final ASR (+ polish) round. Moving
+    /// `Recording -> Finalizing` here keeps auto-stop sessions in sync
+    /// with the UI ("整理中…") and drops late live `Answer`s.
+    Finalizing,
     /// The final polish round streaming after capture ended: the final
     /// transcript plus the answer generated so far. A variant of its own
     /// so the runtime can show it while finalizing and still drop late
@@ -127,6 +132,7 @@ fn batch(
     )
     .map_err(|err| format!("capture read: {err}"))?;
     drop(recorder); // kill + reap even on error paths
+    signals.stop_recording();
     transcribe_stream(settings, &stream, signals, "", system, Some(tx))
 }
 
@@ -171,6 +177,9 @@ pub(crate) fn transcribe_stream(
     }
     if stream.is_empty() {
         return Err("captured no audio (silent recorder?)".to_string());
+    }
+    if let Some(tx) = tx {
+        let _ = tx.send(VoiceEvent::Finalizing);
     }
     let pcm = capture::strip_wav_header(stream)?;
     let wav = capture::wav_bytes(pcm, settings.sample_rate);
@@ -223,10 +232,13 @@ pub(crate) fn final_answer_stream(
                 answer: partial.clone(),
             });
         },
-        || signals.cancelled(),
+        || signals.cancelled() || !signals.polish(),
     );
     if signals.cancelled() {
         return Err("cancelled".to_string());
+    }
+    if !signals.polish() {
+        return Ok(transcript.to_string());
     }
     match result {
         Ok(answer) => Ok(answer),

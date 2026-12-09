@@ -199,12 +199,10 @@
         两条 FAIL 仅因 `/usr/lib/.../fcitx5/libior.so` 仍是旧构建（12 个
         voice 符号、无 polish 符号）；2026-12-08 安装新构建 + 重启 fcitx5
         后复跑 → 0 FAIL（见下方「上线」）。
-  - [ ] 真机 GUI E2E（现网 node02 ASR + node04 llama.cpp，`docs/VOICE-E2E-V3.md`
-        「改为点按开关后的回归」表；新 `libior.so` 已于 2026-12-08 安装）：
-        开关式开始 / 结束上屏、松开不结束录音、ctrl+1 开关润色、未开启不调
-        LLM、
-        Esc / 失焦取消、自动重复、长录音最终轮全量重转写、旧配置
-        （`[llm.asr]` / `llm.live`）告警。
+  - [x] 真机 GUI E2E（现网 node02 ASR + node04 llama.cpp，`docs/VOICE-E2E-V3.md`
+        「改为点按开关后的回归」表；2026-12-09 深度审查修复后全量通过）：
+        **27/27 PASS（0 failed）**，覆盖 C01–C20、D01/D02、T0–T2（terminator-rust XIM），
+        配置已自动恢复。
 - **复验（2026-12-08，评审修正后）**：
   - [x] `cargo fmt --all -- --check`
   - [x] `cargo clippy --workspace --all-targets -- -D warnings`（修 2 处：
@@ -256,6 +254,54 @@
   `llm_real_round` 经 node04:8081、`live_final_full_audio` / `live_no_degrade`、
   `take_text_is_one_shot`、`polish_inert_llm_disabled`、`no_polish_no_llm_call`）。
   真机 GUI E2E（`docs/VOICE-E2E-V3.md`）仍待跑。
+
+- **深度审查修正与全量真机验证（2026-12-09）**：
+  - **关键实测问题修复——Qwen3-ASR 自回喂 `prompt` 导致 2×–3× 重复幻觉**：实测现网
+    `node02`（vLLM 0.31 + `Qwen/Qwen3-ASR-1.7B`）长句 live 预览时，只要某个 2 s
+    切片切在词中（14 s 处产出「请帮我把晚餐设。」），下一轮把自身部分转写回喂为
+    `prompt` 会触发 Qwen3-ASR 回声循环（18 s 54→82 字、22 s 68→143 字、26 s 80→137 字），
+    且 ≤30 s 最终轮复用该 live `transcript` 会把重复垃圾直接上屏。现 `live.rs`
+    的 live 轮与最终全量轮**一律不再把会话内重叠的部分转写回喂为 `prompt`**；
+    `voice.context_chars` schema 保留兼容（`0..=2000`），默认改为 `0`。
+  - **5 条上一轮评审遗留项全部收口**：
+    1. `max_duration_ms` 自动停录 / 录音器 EOF：worker 退出采集后立即置
+       `signals.stop_recording()` 并发新事件 `VoiceEvent::Finalizing` → `poll()`
+       把 `STATE_RECORDING` 迁到 `STATE_FINALIZING`、清实时答案并切「整理中…」；
+       `final_answer_stream` 同时监听 `!signals.polish()`，若竞态解除润色则立即中止流并回退原文。
+    2. finish / cancel / 解除润色时中断在途请求：`net::http` 新增 `post_until`（≤200 ms 轮询取消），
+       `voice::asr::transcribe_with_prompt_and_cancel` 接入 live ASR 与最终 ASR；
+       live 轮在 `signals.stopped()` 后直接退出、不再白发 LLM 请求或打 `voice live llm failed`
+       噪声日志；live LLM 流同时监听 `!signals.polish()`，解除即停；`LiveThreads::push`
+       顺手回收已退出句柄。
+    3. `llm::client::complete_stream` 收到 `data: [DONE]` 后立即停止读流（不空等连接关闭或超时）。
+    4. `net::http` 传输层错误前缀从 `asr ...` 统一改为 `http ...`（`http dns/connect/socket/send/recv`），
+       不再在 LLM 失败日志里误报 `asr connect`。
+    5. `voice_cabi_driver.py` 新增 `final_polish_streaming_preview`（`voice_cabi_stubs.py` 支持
+       `chunk_delay` 分块流式 SSE），实证 `STATE_FINALIZING` 期间 `partial_text` 实时刷新；
+       `llm_real_round` 额外断言不作答（不含「北京」）。
+  - **C++ 薄壳交互与面板修复**（`ioraddon.cpp` / `voice_keys.cpp`）：
+    - `pollVoice()` 改为先调 `ior_engine_voice_poll` 再读 `partial_text`/`transcript_text`，
+      消除每个实时/流式增量晚一拍（50 ms）的渲染延迟，并在 `polled == 1` 时立刻清空缓存；
+    - `updateUI()` 在 `voiceState != 0` 时始终清空 `candidateList` 与空 `auxUp`（防止拼音候选窗残留在语音面板下、或「整理中…」残留在错误行上方）；
+    - `showHint()` 的 1 s 定时器到期时若处于语音态不再擦除语音 `auxUp` 提示；
+    - `keyEvent()` 在语音热键提前返回前先记录 `shiftUsed_ = true`，防止含 Shift 的热键松开后误切中英；
+    - `handleVoiceHotkey()` 先写 `hotkey press` 锚点再调 `pollVoice()`，保证瞬时错误日志顺序因果一致。
+  - **配置默认对齐现网 node02 ASR + node04 2080 Ti Qwen3.8-27B IQ4_XS**：
+    - `ior-config`：`Asr::default().timeout_ms` `5000 → 15000`；`Llm::default()` 改为
+      `http://node04:8081/v1/chat/completions` / `Qwen3.8-27B` / `timeout_ms = 30000` /
+      `disable_thinking = true`（实测 node04 关思考 0.36–1.11 s，开思考 5.86 s / 171 思考 token）；
+      `schema/llm.rs` 允许 `asr.language = ""`（与 README「留空或 auto」一致）。
+    - 诊断/测试脚本：`voice-doctor.sh` 与 `voice_cabi_media.py` 直连内网绕过环境代理；
+      `voice_gui_checks_llm.py` 修 `C20`（zenity `--text` 为标签，输入框初值为 `""`）与
+      `C03` 睡眠时长（`3.1 s` 避开 `3.0 s` 整数快照边界）；`voice_gui_term.py` 为私有
+      terminator-rust 实例加 `TERMINATOR_PRESENT_MODE=Immediate` 避免 Vulkan Fifo 卡帧。
+  - **验证（2026-12-09）**：
+    - [x] `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`./scripts/check_line_limits.sh`
+    - [x] `cargo test --workspace`（**525** passed / 0 failed）
+    - [x] `cmake -S crates/fcitx5-addon/cpp -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr && cmake --build build` + `sudo cmake --install build` + 重启 `fcitx5`
+    - [x] `scripts/voice-doctor.sh --full`（**0 failing check(s)**）
+    - [x] `voice_cabi_driver.py --wav /tmp/ior-e2e-r2`（**39 PASS / 0 failed**，关键词 6/6）+ 43 s `/tmp/ior-corpus-60s.wav`（**34 PASS / 0 failed**）
+    - [x] 真机 GUI E2E（`voice_gui_driver.py --wav /tmp/ior-e2e-r2/say1.wav --with-terminator`）：**27 PASS / 0 failed**（C01–C20 + D01/D02 + T0–T2），配置已恢复。
 
 ## Related Docs
 

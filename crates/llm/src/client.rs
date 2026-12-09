@@ -138,12 +138,13 @@ impl ChatClient {
                     };
                     if request::is_done(event) {
                         done = true;
+                        break;
                     } else if let Some(delta) = request::parse_delta(event) {
                         text.push_str(&delta);
                         on_delta(&delta);
                     }
                 }
-                !should_stop()
+                !done && !should_stop()
             };
             let response = http::post_stream_until(
                 &Post {

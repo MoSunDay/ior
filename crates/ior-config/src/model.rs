@@ -198,9 +198,9 @@ pub struct Voice {
     /// Polish toggle hotkey spec (`"ctrl+1"`), pressed while recording
     /// to switch LLM polish on/off; `"none"` (or unparsable) disables it.
     pub polish_hotkey: String,
-    /// Number of transcript-tail characters sent as the remote ASR
-    /// `prompt` **within one recording** (0 = off; local SenseVoice
-    /// ignores prompts). Nothing is remembered across recordings.
+    /// Reserved remote ASR `prompt` char budget (default 0; live
+    /// re-transcription never self-feeds overlapping partial hypotheses
+    /// back into Qwen3-ASR because prompt-echo causes repetition loops).
     pub context_chars: u32,
     /// Capture command: `"auto"` probes pw-record / parec / arecord, any
     /// other value is an argv split on spaces (test stubs use `cat`).
@@ -228,7 +228,7 @@ impl Default for Voice {
             enabled: true,
             hotkey: "ctrl+grave".to_string(),
             polish_hotkey: "ctrl+1".to_string(),
-            context_chars: 200,
+            context_chars: 0,
             capture_command: "auto".to_string(),
             sample_rate: 16_000,
             max_duration_ms: 60_000,
@@ -551,7 +551,7 @@ mod tests {
             "toggle semantics are gone"
         );
         assert!(voice.get("release_action").is_none());
-        assert_eq!(int_of(voice.get("context_chars")), Some(200));
+        assert_eq!(int_of(voice.get("context_chars")), Some(0));
         assert_eq!(int_of(voice.get("sample_rate")), Some(16_000));
         assert_eq!(bool_of(voice.get("live")), Some(true));
         assert_eq!(int_of(voice.get("live_interval_ms")), Some(2_000));
@@ -568,15 +568,21 @@ mod tests {
         assert_eq!(bool_of(llm.get("enabled")), Some(true));
         assert_eq!(str_of(llm.get("protocol")), Some("openai"));
         assert_eq!(str_of(llm.get("api_key")), Some(""));
-        assert_eq!(int_of(llm.get("timeout_ms")), Some(15_000));
+        assert_eq!(
+            str_of(llm.get("endpoint")),
+            Some("http://node04:8081/v1/chat/completions")
+        );
+        assert_eq!(str_of(llm.get("model")), Some("Qwen3.8-27B"));
+        assert_eq!(int_of(llm.get("timeout_ms")), Some(30_000));
         assert_eq!(int_of(llm.get("max_tokens")), Some(1_024));
         assert_eq!(str_of(llm.get("system_prompt")), Some(""));
-        assert_eq!(bool_of(llm.get("disable_thinking")), Some(false));
+        assert_eq!(bool_of(llm.get("disable_thinking")), Some(true));
         let asr = table.get_table("asr").expect("asr");
         assert_eq!(asr.len(), 7);
         assert_eq!(str_of(asr.get("protocol")), Some("openai"));
         assert_eq!(str_of(asr.get("model")), Some("auto"));
         assert_eq!(str_of(asr.get("api_key")), Some(""));
+        assert_eq!(int_of(asr.get("timeout_ms")), Some(15_000));
         assert_eq!(
             str_of(asr.get("endpoint")),
             Some("http://node02:8000/v1/audio/transcriptions")

@@ -23,25 +23,6 @@ fn partial_timeout_is_bounded() {
     assert_eq!(partial_timeout_ms(60_000, 100), 2_000);
 }
 
-#[test]
-fn final_prompt_survives_only_inside_the_live_window() {
-    let rate = 16_000u32;
-    let window = 30 * usize::try_from(rate).expect("rate fits usize") * 2;
-    let transcript = "尾部假设";
-    let inside = vec![0u8; window];
-    assert_eq!(final_prompt(transcript, &inside, rate, 200), transcript);
-    // Past the window the live transcript no longer covers the
-    // recording, so the final request goes without it.
-    let outside = vec![0u8; window + usize::try_from(rate).expect("rate fits usize") * 2];
-    assert_eq!(final_prompt(transcript, &outside, rate, 200), "");
-    // A canonical WAV header is container, not audio.
-    let wav = capture::wav_bytes(&inside, rate);
-    assert_eq!(final_prompt(transcript, &wav, rate, 200), transcript);
-    // Short recordings keep the transcript tail as before.
-    let short = vec![0u8; 2 * usize::try_from(rate).expect("rate fits usize") * 2];
-    assert_eq!(final_prompt("你好世界", &short, rate, 2), "世界");
-}
-
 /// Reads one HTTP request: `(Content-Length, prompt field present)`.
 fn read_request(sock: &mut std::net::TcpStream) -> Option<(usize, bool)> {
     const PROMPT_FIELD: &[u8] = b"name=\"prompt\"";
@@ -80,14 +61,14 @@ fn read_request(sock: &mut std::net::TcpStream) -> Option<(usize, bool)> {
 }
 
 #[test]
-fn long_recording_final_request_omits_the_live_prompt() {
+fn live_and_final_requests_never_self_feed_live_prompt() {
     use std::sync::Mutex;
     let rate = 16_000u32;
     let window = 30 * usize::try_from(rate).expect("rate fits usize") * 2;
     let dir = std::env::temp_dir().join(format!("ior-live-long-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("mkdir");
-    // 31 s: clearly past the 30 s live window.
+    // 31 s: exercises both live snapshots and the full-audio final decode.
     let wav = capture::wav_bytes(
         &vec![0u8; window + usize::try_from(rate).expect("rate fits usize") * 2],
         rate,
@@ -130,6 +111,7 @@ fn long_recording_final_request_omits_the_live_prompt() {
 
     let mut config = Config::default();
     config.voice.capture_command = format!("cat {}", path.display());
+    config.voice.context_chars = 200; // even when configured, live partials never self-feed
     config.voice.live = true;
     config.voice.live_interval_ms = 500;
     config.voice.max_duration_ms = 60_000;
@@ -142,24 +124,37 @@ fn long_recording_final_request_omits_the_live_prompt() {
     let signals = Arc::new(WorkerSignals::new());
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = run(&settings, &signals, "sys", &tx);
-    while rx.try_recv().is_ok() {}
+    let mut saw_finalizing = false;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, VoiceEvent::Finalizing) {
+            saw_finalizing = true;
+        }
+    }
     std::thread::sleep(std::time::Duration::from_millis(300));
     done.store(true, Ordering::SeqCst);
     server.join().expect("server thread");
 
     let requests = requests.lock().unwrap_or_else(|e| e.into_inner());
-    let (final_len, final_has_prompt) = requests
+    let (final_len, _) = requests
         .iter()
         .max_by_key(|(len, _)| *len)
         .copied()
         .expect("at least the final request");
     assert!(
-        !final_has_prompt,
-        "the >30 s final request must omit prompt: {requests:?}"
+        requests.iter().all(|(_, has_prompt)| !has_prompt),
+        "neither live nor final decode may self-feed partial prompt: {requests:?}"
     );
     assert!(
         requests.iter().any(|(len, _)| *len < final_len),
         "live rounds were served too: {requests:?}"
+    );
+    assert!(
+        signals.stopped(),
+        "EOF/auto-stop must set the stop signal for in-flight live rounds"
+    );
+    assert!(
+        saw_finalizing,
+        "worker must signal Finalizing before final ASR"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

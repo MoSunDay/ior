@@ -210,3 +210,40 @@ fn final_answer_uses_the_model_answer() {
     );
     server.join().expect("server thread");
 }
+
+#[test]
+fn disarming_mid_final_stream_commits_raw_transcript() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut got = vec![0u8; 65_536];
+        let _ = sock.read(&mut got);
+        let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"半截润色\"}}]}\n\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{chunk}\r\n",
+            chunk.len()
+        );
+        let _ = sock.write_all(head.as_bytes());
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    });
+    let mut settings = settings("cat /dev/null", "http://127.0.0.1:1/x");
+    settings.llm = Some(llm::ChatClient::new(
+        format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        "m",
+        "IOR_LLM_NEVER_SET",
+        3_000,
+        64,
+    ));
+    let signals = fresh_signals();
+    signals.set_polish(true);
+    let disarm = Arc::clone(&signals);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        disarm.set_polish(false);
+    });
+    let text = final_answer_stream(&settings, "原始转写", "sys", &sink(), &signals)
+        .expect("fallback to raw");
+    assert_eq!(text, "原始转写");
+    let _ = server.join();
+}
