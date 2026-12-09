@@ -324,3 +324,81 @@ fn failed_live_asr_round_never_calls_the_model() {
     );
     let _ = std::fs::remove_dir_all(script.parent().expect("parent"));
 }
+
+#[test]
+fn stopping_mid_live_asr_skips_the_live_llm_call() {
+    use std::sync::atomic::AtomicUsize;
+    let script = slow_capture_script();
+    let asr = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let llm = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let asr_port = asr.local_addr().unwrap().port();
+    let llm_port = llm.local_addr().unwrap().port();
+    let asr_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let asr_counter = Arc::clone(&asr_hits);
+    let llm_counter = Arc::clone(&llm_hits);
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = asr.accept() {
+            let n = asr_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut got = vec![0u8; 65_536];
+            let _ = sock.read(&mut got);
+            // Delay the first (live) ASR slightly so the session cancels
+            // while that request is in flight; live LLM must never run.
+            if n == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            let body = "实时转写";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes());
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = llm.accept() {
+            let mut got = vec![0u8; 65_536];
+            let _ = sock.read(&mut got);
+            let body =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"润色\"}}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes());
+            llm_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut config = Config::default();
+    config.voice.capture_command = format!("sh {}", script.display());
+    config.voice.live = true;
+    config.voice.live_interval_ms = 200;
+    config.voice.max_duration_ms = 60_000;
+    config.asr.endpoint = format!("http://127.0.0.1:{asr_port}/v1/audio/transcriptions");
+    config.asr.timeout_ms = 2_000;
+    config.asr.model = "stub-model".to_string();
+    config.voice.asr.engine = AsrEngineMode::Remote;
+    config.llm.endpoint = format!("http://127.0.0.1:{llm_port}/v1/chat/completions");
+    config.llm.timeout_ms = 2_000;
+    let settings = settings_from_config(&config);
+    let signals = Arc::new(WorkerSignals::new());
+    signals.set_polish(true);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let cancel = Arc::clone(&signals);
+    let asr_seen = Arc::clone(&asr_hits);
+    std::thread::spawn(move || {
+        while asr_seen.load(Ordering::SeqCst) < 1 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cancel.cancel();
+    });
+    let err = run(&settings, &signals, "sys", &tx).unwrap_err();
+    assert_eq!(err, "cancelled");
+    assert_eq!(
+        llm_hits.load(Ordering::SeqCst),
+        0,
+        "an in-flight live round stopped/cancelled mid-ASR must never call the LLM"
+    );
+    let _ = std::fs::remove_dir_all(script.parent().expect("parent"));
+}

@@ -88,10 +88,29 @@ def _write(conn, status, text, content_type="application/json"):
         pass  # the client timed out before the stub answered
 
 
+def _write_stream(conn, chunks, chunk_delay):
+    """Sends a 200 chunked `text/event-stream` response incrementally."""
+    head = ("HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n")
+    try:
+        conn.sendall(head.encode("ascii"))
+        for idx, chunk in enumerate(chunks):
+            if idx > 0 and chunk_delay:
+                time.sleep(chunk_delay)
+            data = chunk.encode("utf-8")
+            conn.sendall(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        conn.sendall(b"0\r\n\r\n")
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+
+
 def _serve(respond):
     """Listens on an ephemeral 127.0.0.1 port; every request runs
-    `respond(method, path, headers, body) -> (status, text)` on its own
-    daemon thread. Returns (base_url, close)."""
+    `respond(method, path, headers, body)` on its own daemon thread.
+    Returns (base_url, close). A 4-tuple `(200, chunks, 'stream', delay)`
+    streams chunked SSE incrementally."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     sock.listen(16)
@@ -105,7 +124,11 @@ def _serve(respond):
             try:
                 request = _read_request(conn)
                 if request is not None:
-                    _write(conn, *respond(*request))
+                    reply = respond(*request)
+                    if len(reply) == 4 and reply[2] == "stream":
+                        _write_stream(conn, reply[1], reply[3])
+                    else:
+                        _write(conn, *reply)
             except OSError:
                 pass  # the client went away mid-request
 
@@ -150,10 +173,9 @@ def start_asr_stub(transcript, delay=0.0):
             "requests": requests, "close": close}
 
 
-def _sse(answer):
-    """`answer` as a chat-completions stream: a role-only opening chunk,
-    the text split over two `delta.content` chunks (so a streaming client
-    really sees more than one), a closing chunk and `[DONE]`."""
+def _sse_chunks(answer):
+    """`answer` as SSE chunks: opening role, two `delta.content` chunks,
+    closing finish_reason and `[DONE]`."""
     half = len(answer) // 2
     parts = [answer[:half], answer[half:]]
     events = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
@@ -161,18 +183,23 @@ def _sse(answer):
     events += [{"choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}]}
                for part in parts]
     events.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
-    body = "".join(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events)
-    return body + "data: [DONE]\n\n"
+    return [f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events] + [
+        "data: [DONE]\n\n"
+    ]
 
 
-def start_llm_stub(answer, status=200):
+def _sse(answer):
+    return "".join(_sse_chunks(answer))
+
+
+def start_llm_stub(answer, status=200, chunk_delay=0.0):
     """Fixed-answer chat endpoint; records parsed request bodies (a body
     that is not JSON is recorded as {"_raw": ...}) in `requests` and the
     request headers in the parallel list `headers`. Like a real
     OpenAI-compatible server it honours `"stream": true` with an SSE
-    body (`text/event-stream`) and answers anything else with one JSON
-    completion. A `status` other than 200 answers with that code and an
-    error body."""
+    body (`text/event-stream`, streamed incrementally when `chunk_delay`
+    > 0) and answers anything else with one JSON completion. A `status`
+    other than 200 answers with that code and an error body."""
     requests = []
     headers_seen = []
 
@@ -186,6 +213,8 @@ def start_llm_stub(answer, status=200):
         if status != 200:
             return status, json.dumps({"error": {"message": f"stub status {status}"}})
         if request.get("stream") is True:
+            if chunk_delay > 0:
+                return 200, _sse_chunks(answer), "stream", chunk_delay
             return 200, _sse(answer), "text/event-stream"
         return 200, json.dumps({"choices": [{"index": 0,
                                              "message": {"role": "assistant", "content": answer},

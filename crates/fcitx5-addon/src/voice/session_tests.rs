@@ -166,6 +166,47 @@ fn poll_streams_the_final_polish_answer_while_finalizing() {
 }
 
 #[test]
+fn finalizing_event_transitions_auto_stopped_recording_and_drops_late_answers() {
+    let mut runtime = new_runtime(polish_settings());
+    let signals = std::sync::Arc::new(WorkerSignals::new());
+    let (tx, rx) = mpsc::channel();
+    runtime.phase = STATE_RECORDING;
+    runtime.signals = Some(std::sync::Arc::clone(&signals));
+    runtime.rx = Some(rx);
+    signals.set_polish(true);
+    tx.send(VoiceEvent::Answer {
+        transcript: "实时".into(),
+        answer: "实时润色".into(),
+    })
+    .expect("send");
+    assert_eq!(poll(&mut runtime), 0);
+    assert_eq!(answer_text(&runtime), "实时润色");
+
+    // Auto-stop (max_duration_ms) emits Finalizing without a user press:
+    // phase becomes 2, live answer clears ("整理中…"), ctrl+1 is now a
+    // no-op, late live Answers are ignored, and FinalAnswer streams in.
+    tx.send(VoiceEvent::Finalizing).expect("send");
+    tx.send(VoiceEvent::Answer {
+        transcript: "迟到".into(),
+        answer: "迟到".into(),
+    })
+    .expect("send");
+    assert_eq!(poll(&mut runtime), 0);
+    assert_eq!(phase(&runtime), STATE_FINALIZING);
+    assert_eq!(answer_text(&runtime), "");
+    assert_eq!(polish(&mut runtime), 1, "no-op once finalizing");
+    tx.send(VoiceEvent::FinalAnswer {
+        transcript: "完整原文".into(),
+        answer: "最终润色".into(),
+    })
+    .expect("send");
+    assert_eq!(poll(&mut runtime), 0);
+    assert_eq!(answer_text(&runtime), "最终润色");
+    assert_eq!(transcript_text(&runtime), "完整原文");
+    runtime.rx = None;
+}
+
+#[test]
 fn poll_ignores_the_final_polish_answer_once_disarmed() {
     let mut runtime = new_runtime(polish_settings());
     let signals = std::sync::Arc::new(WorkerSignals::new());

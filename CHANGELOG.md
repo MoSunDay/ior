@@ -4,6 +4,38 @@
 
 ## [Unreleased]
 
+### fix(voice)：语音交互深度审查收口（去 ASR 自回喂重复环、自动停录/取消/流式收口、C++ 面板修复、默认对齐 node02 ASR + node04 Qwen3.8-27B）与全量真机 E2E 通过
+
+- **现网 Qwen3-ASR 重复幻觉根治**：在现网 `node02`（vLLM 0.31 + `Qwen/Qwen3-ASR-1.7B`）
+  实测发现，live 2 s 切片切在词中时把自身部分转写回喂为 `prompt` 会触发 Qwen3-ASR
+  回声循环（18 s→22 s→26 s 字数膨胀 2×–3×），且 ≤30 s 最终轮复用该 live `transcript`
+  会直接污染上屏文本。现 `live.rs` 的 live 轮与最终全量轮一律不回喂自身部分转写；
+  `voice.context_chars` schema 保留兼容（`0..=2000`），默认改为 `0`。
+- **并发与状态机收口（含评审遗留 5 项）**：
+  - `max_duration_ms` 自动停录 / 录音器 EOF 后 worker 立即置 `stop_recording()` 并发
+    `VoiceEvent::Finalizing` → `poll()` 将相位从 1 迁到 2（UI 切「整理中…」、屏蔽迟到
+    live `Answer` 与 `ctrl+1`）；`final_answer_stream` 同时监听 `!signals.polish()`，
+    竞态解除润色时立即中止流并上屏原文。
+  - `net::http` 新增 `post_until`（≤200 ms 轮询取消）并统一错误前缀为 `http ...`；
+    `voice::asr::transcribe_with_prompt_and_cancel` 接入 live/最终 ASR；finish / cancel /
+    解除润色立即中断在途 live ASR 与 LLM 流且不记噪声日志；`LiveThreads::push` 随手回收已退出句柄。
+  - `llm::client::complete_stream` 收到 `data: [DONE]` 立即停读，不再空等连接关闭或超时。
+- **C++ 薄壳修复**（`ioraddon.cpp` / `voice_keys.cpp`）：`pollVoice()` 先调 `ior_engine_voice_poll`
+  再采样文本消除 50 ms 渲染滞后并在提交时清空缓存；语音态清候选列表与空 aux 避免残留；
+  `showHint()` 定时器不擦除语音 aux；含 Shift 的语音热键标记 `shiftUsed_` 防误切中英；
+  `hotkey press` 日志先于 `pollVoice()` 保持因果序。
+- **配置默认对齐现网 node02 + node04**：`Asr::default().timeout_ms` 改为 `15000`，
+  `schema/llm.rs` 允许 `asr.language = ""`（与文档一致）；`Llm::default()` 改为
+  `http://node04:8081/v1/chat/completions` / `Qwen3.8-27B` / `timeout_ms = 30000` /
+  `disable_thinking = true`（实测 node04 2080 Ti IQ4_XS 关思考 0.36–1.11 s，开思考 5.86 s）。
+- **验证（2026-12-09）**：`cargo fmt` / `clippy -D warnings` / `check_line_limits.sh` /
+  `cargo test --workspace`（525 passed）；CMake 构建并安装、重启 `fcitx5` 后
+  `voice-doctor.sh --full` 0 failing（修复直连内网绕过环境代理）；宿主直驱
+  `voice_cabi_driver.py`（新增整理态流式预览 `final_polish_streaming_preview`）：4 句语料
+  39 PASS（关键词 6/6）+ 43 s 长录音 34 PASS；真机 GUI E2E（C01–C20 + D01/D02 +
+  terminator-rust XIM T0–T2，修 `C20` 空输入框、`C03` 3.1 s、`T0–T2` Immediate 呈现模式）
+  **27 PASS / 0 failed**，配置已恢复（详情见 `docs/VOICE-E2E-V3.md`）。
+
 ### feat(node04)：ior-asr-ctl 增 ensure + cron 看门狗；部署脚本 --min-free-mib / --ctl-only
 
 - **一句话**：node04 没有 systemd，vLLM 崩溃后没人拉起（排障记录：收到无法

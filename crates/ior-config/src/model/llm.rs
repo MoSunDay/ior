@@ -67,7 +67,7 @@ impl Default for Asr {
             api_key: String::new(),
             api_key_env: "IOR_ASR_API_KEY".to_string(),
             language: "zh".to_string(),
-            timeout_ms: 5_000,
+            timeout_ms: 15_000,
         }
     }
 }
@@ -126,7 +126,7 @@ pub struct Llm {
     /// (single line; empty = built-in).
     pub system_prompt: String,
     /// Serialize `chat_template_kwargs.enable_thinking = false` for
-    /// Qwen3-style thinking models served by vLLM/Ollama. Off by default.
+    /// Qwen3-style thinking models (default true for node04 Qwen3.8-27B).
     pub disable_thinking: bool,
 }
 
@@ -135,14 +135,14 @@ impl Default for Llm {
         Llm {
             enabled: true,
             protocol: ApiProtocol::default(),
-            endpoint: "http://node02:8001/v1/chat/completions".to_string(),
-            model: "Qwen/Qwen2.5-7B-Instruct".to_string(),
+            endpoint: "http://node04:8081/v1/chat/completions".to_string(),
+            model: "Qwen3.8-27B".to_string(),
             api_key: String::new(),
             api_key_env: "IOR_LLM_API_KEY".to_string(),
-            timeout_ms: 15_000,
+            timeout_ms: 30_000,
             max_tokens: 1_024,
             system_prompt: String::new(),
-            disable_thinking: false,
+            disable_thinking: true,
         }
     }
 }

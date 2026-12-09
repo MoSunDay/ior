@@ -127,7 +127,7 @@ an_ang = true
 enabled = true            # false 时热键完全透传
 hotkey = "ctrl+grave"     # 第一次按开始，第二次按结束并上屏；"none" 关闭热键
 polish_hotkey = "ctrl+1"  # 录音中切换润色开关；"none" 关闭；与 hotkey 同键视为 "none"（非录音态原样透传给应用）
-context_chars = 200       # 仅作 ASR decoder prompt（会话内累计转写尾部），不给 LLM（0=关）
+context_chars = 0         # 预留字段（默认 0；live/最终轮不回喂自身部分转写，避免 Qwen3-ASR 回声重复）
 capture_command = "auto"  # auto 探测 pw-record → parec → arecord
 sample_rate = 16000
 max_duration_ms = 60000   # 单次上限，到点自动结束并进入最终轮
@@ -147,7 +147,7 @@ protocol = "openai"       # 目前仅支持 openai
 endpoint = "http://node02:8000/v1/audio/transcriptions"  # 完整 URL，仅 http://；node04 部署则为 http://node04:18000/...
 model = "auto"            # "auto" 启动时探测 /v1/models（现网 → Qwen/Qwen3-ASR-1.7B）；也可写具体 id（0.6B/1.7B，无 4B）
 language = "zh"           # ISO 639-1 语言提示；留空或 "auto" = 请求不带 language 字段（vLLM 对 "auto" 返回 400）
-timeout_ms = 15000        # 单次转写的整体预算（连接 + 响应体一起计），默认 5000；live 预览轮压到 ≤ max(3×live_interval_ms, 2000)
+timeout_ms = 15000        # 单次转写的整体预算（连接 + 响应体一起计），默认 15000；live 预览轮压到 ≤ max(3×live_interval_ms, 2000)
 api_key = ""              # 可直接写密钥（空 = 不用）；非空时优先于 api_key_env，只放本地文件
 api_key_env = "IOR_ASR_API_KEY"  # 密钥环境变量名；无鉴权内网则不设该变量
 
@@ -216,7 +216,7 @@ aux 行显示「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 · Esc 取消�
 | 二期 V1.5 ✅ 本地可选 | SenseVoice-Small 经 shell out `sherpa-onnx-offline` 接入；`auto` 本地优先、远端兜底，模型可选用 `scripts/download_models.sh --sensevoice` 下载 |
 | 二期 V1.6 ✅ 实时预览（默认开） | 录音期间用远端 trailing-window 重转写合成实时字幕（本地引擎不参与 partials，`voice.live = false` 关闭）；结束录音仍走全量引擎链并一次性上屏 |
 | 二期 V1.7 ✅ 按住=LLM 会话（交互已被 V1.8 取代） | C ABI v2→v3：一次按住 = 一个 chat 会话（`voice_start`/`voice_finish`/`voice_transcript_text` 替换 toggle/stop/hotkey_mode）；live 转写+回答预览、松开最终 ASR+LLM 上屏、Esc/失焦取消、零持久化；新增 `net` crate，`llm` 重写为 chat 客户端；真机 E2E 20 项 + 宿主直驱 30 项通过（`docs/VOICE-E2E-V3.md`） |
-| 二期 V1.8 🟡 toggle + ctrl+1 润色开关 + 顶层 `[asr]` | `` ctrl+` `` 第一次按开始、再按结束并上屏（松开不再结束录音，50 ms 宽限只吞自动重复）；录音中 `ctrl+1` 开关润色（`voice.polish_hotkey`，`none` 关闭；未开启不调用 LLM，光标上下文不再进 prompt）；最终轮全量重转写；`[llm.asr]` → 顶层 `[asr]`（旧键弃用告警、顶层优先），`llm.live` / `llm.surrounding_chars` 移除；`[asr]` / `[llm]` 新增 `protocol` / `api_key`（优先于 `api_key_env`）；C ABI 仍 v3 纯追加 5 个润色符号（34 → 39）；单测与 cmake 构建见 `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`；2026-12-08 已安装并 `voice-doctor.sh --full` 全绿，**真机 GUI E2E 待跑** |
+| 二期 V1.8 ✅ toggle + ctrl+1 润色开关 + 顶层 `[asr]` | `` ctrl+` `` 第一次按开始、再按结束并上屏（松开不再结束录音，50 ms 宽限只吞自动重复）；录音中 `ctrl+1` 开关润色（`voice.polish_hotkey`，`none` 关闭；未开启不调用 LLM，光标上下文不再进 prompt）；最终轮全量重转写（不自回喂 live `prompt`，避开 Qwen3-ASR 重复环）；`[llm.asr]` → 顶层 `[asr]`（旧键弃用告警、顶层优先），`llm.live` / `llm.surrounding_chars` 移除；`[asr]` / `[llm]` 新增 `protocol` / `api_key`（优先于 `api_key_env`），默认端点对齐现网 node02 ASR + node04 Qwen3.8-27B；C ABI 仍 v3 纯追加 5 个润色符号（34 → 39）；单测 525 项、`voice-doctor.sh --full`、宿主直驱（39+34 项）与真机 GUI E2E（C01–C20 + D01/D02 + T0–T2 共 27 项）2026-12-09 全部通过（见 `docs/VOICE-E2E-V3.md` 与 `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`） |
 | 二期 V2~V4 | 语音：V2 本地 VAD+流式 ASR → V3 批量精解码 → V4 常驻 GPU 引擎槽位与模型管理 |
 
 ## 数据版权注意

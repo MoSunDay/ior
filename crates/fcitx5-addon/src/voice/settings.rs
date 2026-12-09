@@ -101,12 +101,6 @@ pub fn settings_from_config_with(
     };
     let asr = engine::resolve_chain(&options);
     log_engine_chain(&asr, config.voice.asr.engine);
-    if config.voice.context_chars > 0 {
-        eprintln!(
-            "ior: asr prompt context: last {} chars of the current session transcript",
-            config.voice.context_chars
-        );
-    }
     VoiceSettings {
         enabled: config.voice.enabled,
         hotkey_label: hotkey_label(hotkey),

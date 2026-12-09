@@ -142,7 +142,7 @@ never enters the prompt; remove the stale keys"
     CONTEXT_CHARS="$(sed -n 's/.*context_chars *= *\([0-9][0-9]*\).*/\1/p' "$CONFIG" | head -1)"
     CONTEXT_CHARS="${CONTEXT_CHARS:-0}"
     if [ "$CONTEXT_CHARS" -gt 0 ]; then
-        ok "context_chars = $CONTEXT_CHARS (remote ASR prompt tail)"
+        ok "context_chars = $CONTEXT_CHARS (reserved; live re-transcription omits self-prompt)"
     else
         ok "context_chars = 0 (ASR prompt context off)"
     fi
@@ -177,7 +177,7 @@ section "3 asr-net"
 ASR_ENDPOINT="${ASR_ENDPOINT:-http://node02:8000/v1/audio/transcriptions}"
 endpoint="$(printf '%s\n' "$ASR_ENDPOINT" | sed -n 's#\(http://[^/]*\).*#\1#p')"
 endpoint="${endpoint:-http://node02:8000}"
-if body="$(curl -sf -m 4 "$endpoint/v1/models" 2>/dev/null)"; then
+if body="$(curl --noproxy '*' -sf -m 4 "$endpoint/v1/models" 2>/dev/null)"; then
     ok "$endpoint/v1/models answers"
     if printf '%s' "$body" | grep -Eqi '"id"[^,]*(whisper|asr|sensevoice|paraformer)'; then
         model="$(printf '%s' "$body" | grep -Eoi '"id"[^,]*(whisper|asr|sensevoice|paraformer)[^,"]*' | head -1)"
@@ -186,7 +186,7 @@ if body="$(curl -sf -m 4 "$endpoint/v1/models" 2>/dev/null)"; then
         fail "no audio-looking model id in /v1/models - asr model auto cannot resolve"
     fi
     if [ "${CONTEXT_CHARS:-0}" -gt 0 ]; then
-        v="$(curl -sf -m 4 "$endpoint/version" 2>/dev/null | tr -d '\r\n"' | head -c 40)"
+        v="$(curl --noproxy '*' -sf -m 4 "$endpoint/version" 2>/dev/null | tr -d '\r\n"' | head -c 40)"
         if [ -z "$v" ]; then
             warn "context_chars > 0 but /version unavailable - cannot verify vLLM >= 0.24"
         elif printf '0.24.0\n%s\n' "$v" | sort -V -C; then
@@ -209,7 +209,7 @@ LLM_MODEL="${LLM_MODEL:-Qwen3.8-27B}"
 LLM_NO_THINK="$(section_value llm disable_thinking)"
 LLM_USABLE=0
 llm_base="$(printf '%s\n' "$LLM_ENDPOINT" | sed -n 's#\(http://[^/]*\).*#\1#p')"
-if [ -n "$llm_base" ] && curl -sf -m 4 "$llm_base/v1/models" >/dev/null 2>&1; then
+if [ -n "$llm_base" ] && curl --noproxy '*' -sf -m 4 "$llm_base/v1/models" >/dev/null 2>&1; then
     ok "$llm_base/v1/models answers (llm polish rounds)"
     LLM_USABLE=1
 else

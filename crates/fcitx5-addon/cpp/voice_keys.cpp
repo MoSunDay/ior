@@ -103,15 +103,12 @@ bool IorEngine::handleVoiceHotkey(fcitx::InputContext* ic,
         ior_engine_voice_start(raw_, nullptr, 0);
     }
     keyEvent.filterAndAccept();
-    // Sample the state before pollVoice(): a session that already ended
+    // Sample and log before pollVoice(): a session that already ended
     // (instant error, or a final answered meanwhile) is committed by it,
-    // and the documented anchor must still show the transition.
+    // and the journal anchors must stay in causal order (press then poll).
     const uint32_t after = ior_engine_voice_state(raw_);
-    pollVoice();
-    // Journal anchor for the hotkey hop (X11 -> fcitx5 -> addon): every
-    // accepted press leaves one traceable line. Without this, a hotkey
-    // that never arrives looks identical to a dead one.
     fprintf(stderr, "ior: voice: hotkey press (state %u -> %u)\n", before, after);
+    pollVoice();
     if (ic != nullptr) {
         updateUI(*ic);
     }

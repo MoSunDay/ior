@@ -63,6 +63,18 @@ pub fn transcribe_with_prompt(
     wav: &[u8],
     prompt: &str,
 ) -> Result<String, String> {
+    transcribe_with_prompt_and_cancel(settings, wav, prompt, &|| false)
+}
+
+/// Like [`transcribe_with_prompt`], polling `should_stop` before connect
+/// and between ≤200 ms socket reads so cancellation or recording stop
+/// interrupts a slow ASR server promptly.
+pub fn transcribe_with_prompt_and_cancel(
+    settings: &AsrSettings,
+    wav: &[u8],
+    prompt: &str,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let url: Url = http::parse_url(&settings.endpoint)?;
     let boundary = make_boundary();
     let mut fields = vec![
@@ -79,13 +91,17 @@ pub fn transcribe_with_prompt(
         fields.push(("prompt".to_string(), prompt.trim().to_string()));
     }
     let body = multipart_body(&boundary, &fields, "file", "audio.wav", "audio/wav", wav);
-    let response = http::post(&Post {
-        url,
-        content_type: format!("multipart/form-data; boundary={boundary}"),
-        headers: auth::bearer_headers_for(&settings.api_key, &settings.api_key_env),
-        body,
-        timeout_ms: settings.timeout_ms,
-    })?;
+    let mut stop = || should_stop();
+    let response = http::post_until(
+        &Post {
+            url,
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            headers: auth::bearer_headers_for(&settings.api_key, &settings.api_key_env),
+            body,
+            timeout_ms: settings.timeout_ms,
+        },
+        &mut stop,
+    )?;
     if response.status != 200 {
         return Err(format!(
             "asr http {}: {}",
