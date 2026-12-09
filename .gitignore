@@ -1,6 +1,7 @@
 /target
 /cpp/build
 crates/fcitx5-addon/cpp/build
+crates/macos-imk/build
 data/models/
 *.onnx
 *.gguf

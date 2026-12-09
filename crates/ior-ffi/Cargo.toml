@@ -1,0 +1,20 @@
+[package]
+name = "ior-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ior shared cross-platform runtime, host controller and C ABI (Linux fcitx5 + macOS IMK)"
+
+[lib]
+name = "ior_engine"
+# rlib lets workspace crates/tests link in-tree; staticlib/cdylib serve the
+# Linux fcitx5 C++ shell, the macOS Swift IMK shell, and ctypes test drivers.
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+ior-config = { path = "../ior-config" }
+llm = { path = "../llm" }
+net = { path = "../net" }
+voice = { path = "../voice" }
+t2s = { path = "../t2s" }

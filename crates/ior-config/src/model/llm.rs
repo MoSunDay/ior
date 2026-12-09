@@ -9,8 +9,8 @@ use crate::value::{Table, Value};
 /// value is a precise schema error instead of a silent guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApiProtocol {
-    /// `"openai"`: OpenAI-compatible HTTP (`/v1/audio/transcriptions`,
-    /// `/v1/chat/completions`) over plain `http://`.
+    /// `"openai"`: OpenAI-compatible HTTP(S) (`/v1/audio/transcriptions`,
+    /// `/v1/chat/completions`).
     #[default]
     OpenAi,
 }
@@ -41,7 +41,7 @@ impl ApiProtocol {
 pub struct Asr {
     /// Wire protocol (only `"openai"`).
     pub protocol: ApiProtocol,
-    /// Service URL, `http://` only (see docs/NODE04-DEPLOY.md).
+    /// Service URL (`http://` or `https://`).
     pub endpoint: String,
     /// Model id, `"auto"` (default) probes the service's `/v1/models`
     /// and picks its audio model; any concrete id is sent verbatim.
@@ -123,7 +123,7 @@ pub struct Llm {
     /// Generation cap per request (16..=8192).
     pub max_tokens: u32,
     /// Optional override of the built-in polish system prompt
-    /// (single line; empty = built-in).
+    /// (supports multiline via `\n`; empty = built-in).
     pub system_prompt: String,
     /// Serialize `chat_template_kwargs.enable_thinking = false` for
     /// Qwen3-style thinking models (default true for node04 Qwen3.8-27B).

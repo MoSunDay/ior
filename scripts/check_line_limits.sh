@@ -14,7 +14,7 @@ while IFS= read -r f; do
 		fail=1
 	fi
 done <<FILELIST
-$(find crates -type f \( -name '*.rs' -o -name '*.cpp' -o -name '*.h' -o -name '*.c' \) ! -path '*/build/*')
+$(find crates -type f \( -name '*.rs' -o -name '*.cpp' -o -name '*.h' -o -name '*.c' -o -name '*.swift' \) ! -path '*/build/*')
 FILELIST
 
 # 2) 新增文件 <= 400 行（已跟踪的新增文件 + 尚未 git add 的文件）
@@ -28,7 +28,7 @@ trap 'rm -f "$new_list"' EXIT
 		echo "note: base ref '$base' not found, skip tracked-new-file check" >&2
 	fi
 	git ls-files --others --exclude-standard -- 2>/dev/null || true
-} | grep -E '\.(rs|cpp|h|c)$' | sort -u > "$new_list"
+} | grep -E '\.(rs|cpp|h|c|swift)$' | sort -u > "$new_list"
 while IFS= read -r f; do
 	[ -f "$f" ] || continue
 	lines=$(wc -l < "$f")

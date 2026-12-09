@@ -17,12 +17,7 @@ version = "0.1.0"
 name = "fcitx5-ior"
 version = "0.1.0"
 dependencies = [
- "engine-core",
- "ior-config",
- "llm",
- "net",
- "t2s",
- "voice",
+ "ior-ffi",
 ]
 
 [[package]]
@@ -36,6 +31,18 @@ dependencies = [
 [[package]]
 name = "ior-config"
 version = "0.1.0"
+
+[[package]]
+name = "ior-ffi"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+ "ior-config",
+ "llm",
+ "net",
+ "t2s",
+ "voice",
+]
 
 [[package]]
 name = "llm"

@@ -18,6 +18,18 @@ pub const BITS_PER_SAMPLE: u16 = 16;
 
 /// Candidate argv for `capture_command = "auto"`, in probe order.
 pub fn auto_commands(sample_rate: u32) -> Vec<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_auto_commands(sample_rate)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        linux_auto_commands(sample_rate)
+    }
+}
+
+/// Linux candidate recorders (PipeWire / PulseAudio / ALSA).
+pub fn linux_auto_commands(sample_rate: u32) -> Vec<Vec<String>> {
     let rate = sample_rate.to_string();
     vec![
         // PipeWire: WAV container on stdout (header stripped later).
@@ -54,6 +66,47 @@ pub fn auto_commands(sample_rate: u32) -> Vec<Vec<String>> {
     ]
 }
 
+/// macOS CLI fallback recorders (used only outside native IMK host capture).
+pub fn macos_auto_commands(sample_rate: u32) -> Vec<Vec<String>> {
+    let rate = sample_rate.to_string();
+    vec![
+        // SoX `rec`: raw s16le mono PCM to stdout.
+        vec![
+            "rec".into(),
+            "-q".into(),
+            "-t".into(),
+            "raw".into(),
+            "-e".into(),
+            "signed-integer".into(),
+            "-b".into(),
+            "16".into(),
+            "-c".into(),
+            "1".into(),
+            "-r".into(),
+            rate.clone(),
+            "-".into(),
+        ],
+        // FFmpeg AVFoundation: raw s16le mono PCM to stdout.
+        vec![
+            "ffmpeg".into(),
+            "-nostdin".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-f".into(),
+            "avfoundation".into(),
+            "-i".into(),
+            ":default".into(),
+            "-ac".into(),
+            "1".into(),
+            "-ar".into(),
+            rate,
+            "-f".into(),
+            "s16le".into(),
+            "pipe:1".into(),
+        ],
+    ]
+}
+
 /// Resolves `voice.capture_command`: `"auto"` probes pw-record / parec /
 /// arecord on `PATH`; anything else is an argv split on spaces (lets
 /// tests stub capture with `cat fixture.wav`). `None` when `auto` finds
@@ -67,6 +120,21 @@ pub fn resolve_capture_command(command: &str, sample_rate: u32) -> Option<Vec<St
     }
     let argv: Vec<String> = trimmed.split_whitespace().map(String::from).collect();
     (!argv.is_empty()).then_some(argv)
+}
+
+/// First directory on `PATH` (or `extra_dirs`) containing an executable `name`.
+pub fn find_in_path_or(name: &str, extra_dirs: &[&str]) -> Option<PathBuf> {
+    if let Some(found) = find_in_path(name) {
+        return Some(found);
+    }
+    if name.contains('/') {
+        return None;
+    }
+    extra_dirs
+        .iter()
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| is_executable(path))
 }
 
 /// First directory on `PATH` containing an executable `name`.
@@ -215,11 +283,15 @@ fn kill_process_tree(child: &mut Child) {
     {
         // The child leads its own process group (see [`spawn`]); kill the
         // whole group so descendants holding the stdout pipe cannot keep
-        // the worker's read blocked. `/bin/kill` is procps-ng on the
-        // supported hosts; spawning it keeps the crate dependency-free.
+        // the worker's read blocked. BSD `/bin/kill` on macOS treats `--`
+        // after `-KILL` as an illegal PID, whereas GNU procps-ng expects it.
         let pgid = format!("-{}", child.id());
+        #[cfg(target_os = "macos")]
+        let args = ["-KILL", pgid.as_str()];
+        #[cfg(not(target_os = "macos"))]
+        let args = ["-KILL", "--", pgid.as_str()];
         let _ = Command::new("kill")
-            .args(["-KILL", "--", pgid.as_str()])
+            .args(args)
             .stderr(Stdio::null())
             .status();
     }
@@ -402,13 +474,21 @@ mod tests {
 
     #[test]
     fn auto_commands_carry_the_sample_rate() {
-        let argv = auto_commands(16_000);
-        assert_eq!(argv.len(), 3);
-        assert!(argv[0].contains(&"-".to_string()), "pw-record to stdout");
-        for candidate in argv {
+        let linux = linux_auto_commands(16_000);
+        assert_eq!(linux.len(), 3);
+        assert!(linux[0].contains(&"-".to_string()), "pw-record to stdout");
+        for candidate in linux {
             assert!(
                 candidate.iter().any(|arg| arg == "16000"),
                 "rate missing: {candidate:?}"
+            );
+        }
+        let macos = macos_auto_commands(16_000);
+        assert_eq!(macos.len(), 2);
+        for candidate in macos {
+            assert!(
+                candidate.iter().any(|arg| arg == "16000"),
+                "macos rate missing: {candidate:?}"
             );
         }
     }

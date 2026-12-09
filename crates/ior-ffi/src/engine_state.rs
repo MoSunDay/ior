@@ -1,0 +1,316 @@
+//! Internal engine state behind the C ABI ([`crate::ffi`]).
+//!
+//! [`IorEngine`] owns an engine-core [`Session`], the C-string buffers
+//! backing FFI return pointers, the voice runtime, resolved platform paths,
+//! and the shared cross-platform host controller state ([`crate::host_state`]).
+
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use engine_core::config::EngineConfig;
+use engine_core::dict::Dictionary;
+use engine_core::lm::GramModel;
+use engine_core::session::{self, ProcessResult, Session};
+use engine_core::user_dict::{self, UserDict};
+use ior_config as user_config;
+
+use crate::config_store::{self, ModelConfigBufs};
+use crate::host_state::{self, HostState};
+use crate::paths::{self, RuntimePaths};
+use crate::startup::{
+    startup_dictionary_from, startup_lm_from, startup_user_config_from, to_engine_config,
+};
+use crate::voice;
+
+/// Opaque engine handed to C hosts (Linux fcitx5 and macOS IMK).
+pub struct IorEngine {
+    pub session: Session,
+    pub preedit_buf: CString,
+    pub commit_buf: CString,
+    pub commit_taken: bool,
+    pub candidates_buf: Vec<CString>,
+    pub page_keys: crate::keysym::PageKeys,
+    pub voice: voice::VoiceRuntime,
+    pub paths: RuntimePaths,
+    pub host: HostState,
+    pub user_config: user_config::Config,
+    pub model_config_bufs: ModelConfigBufs,
+}
+
+/// Builds an engine using default platform paths (Linux XDG / macOS App Support).
+pub fn new_engine() -> IorEngine {
+    new_engine_with_dirs(None, None, None)
+}
+
+/// Builds an engine with optional host-provided directory overrides
+/// (e.g. macOS IMK passes `Application Support/ior` and `Bundle.resourcePath`).
+pub fn new_engine_with_dirs(
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    bundle_data_dir: Option<PathBuf>,
+) -> IorEngine {
+    let resolved = paths::resolve_runtime_paths(config_dir, data_dir, bundle_data_dir);
+    let user = startup_user_config_from(&resolved);
+    let mut engine = new_engine_with_user_config(
+        user,
+        startup_dictionary_from(&resolved),
+        startup_lm_from(&resolved),
+    );
+    engine.paths = resolved;
+    engine
+}
+
+/// Builds an engine from an explicit parsed `ior_config::Config`, dictionary
+/// and optional language model.
+pub fn new_engine_with_user_config(
+    user: user_config::Config,
+    dict: Dictionary,
+    lm_model: Option<GramModel>,
+) -> IorEngine {
+    let voice_settings = voice::settings::settings_from_config(&user);
+    let mut engine = new_engine_with_voice(to_engine_config(&user), dict, lm_model, voice_settings);
+    engine.model_config_bufs = config_store::model_config_bufs(&user);
+    engine.user_config = user;
+    engine
+}
+
+/// Builds an engine over caller-supplied config + dictionary without a
+/// language model. Tests use this to stay independent of host data.
+pub fn new_engine_with(engine_config: EngineConfig, dict: Dictionary) -> IorEngine {
+    new_engine_with_lm(engine_config, dict, None)
+}
+
+/// Builds an engine over caller-supplied config, dictionary and optional LM.
+pub fn new_engine_with_lm(
+    engine_config: EngineConfig,
+    dict: Dictionary,
+    lm_model: Option<GramModel>,
+) -> IorEngine {
+    new_engine_with_voice(
+        engine_config,
+        dict,
+        lm_model,
+        voice::settings::settings_from_config(&user_config::Config::default()),
+    )
+}
+
+/// [`new_engine_with_lm`] plus explicit voice settings.
+pub fn new_engine_with_voice(
+    engine_config: EngineConfig,
+    dict: Dictionary,
+    lm_model: Option<GramModel>,
+    voice_settings: voice::VoiceSettings,
+) -> IorEngine {
+    let page_keys = crate::keysym::resolve(&engine_config);
+    let mut session = session::new_session_with(engine_config, dict);
+    session::set_lm(&mut session, lm_model);
+    let default_user = user_config::Config::default();
+    let mut engine = IorEngine {
+        session,
+        preedit_buf: CString::new("").expect("empty CString"),
+        commit_buf: CString::new("").expect("empty CString"),
+        commit_taken: false,
+        candidates_buf: Vec::new(),
+        page_keys,
+        voice: voice::new_runtime(voice_settings),
+        paths: RuntimePaths {
+            config_candidates: Vec::new(),
+            data_dirs: Vec::new(),
+            userdb_path: None,
+        },
+        host: host_state::new_host_state(),
+        model_config_bufs: config_store::model_config_bufs(&default_user),
+        user_config: default_user,
+    };
+    refresh(&mut engine);
+    engine
+}
+
+/// Feeds one mapped character to the session and refreshes display buffers.
+pub fn process_key(engine: &mut IorEngine, ch: char) -> i32 {
+    if engine.session.ascii_mode && !engine.session.full_width && ch.is_ascii_alphabetic() {
+        return 0;
+    }
+    let result = session::process_key(&mut engine.session, ch);
+    apply_result(engine, result)
+}
+
+/// Runs the core Shift transition and refreshes buffers.
+pub fn process_shift(engine: &mut IorEngine) -> i32 {
+    let result = session::process_shift(&mut engine.session);
+    apply_result(engine, result)
+}
+
+/// Clears the editing buffer (and page) and refreshes display buffers.
+pub fn reset(engine: &mut IorEngine) {
+    session::reset(&mut engine.session);
+    refresh(engine);
+}
+
+/// Advances one candidate page (wrapping).
+pub fn page_next(engine: &mut IorEngine) -> bool {
+    let changed = session::next_page(&mut engine.session);
+    refresh(engine);
+    changed
+}
+
+/// Goes back one candidate page (wrapping).
+pub fn page_prev(engine: &mut IorEngine) -> bool {
+    let changed = session::prev_page(&mut engine.session);
+    refresh(engine);
+    changed
+}
+
+/// -1/1/0: whether `keysym` is a configured prev/next page key.
+pub fn page_key_direction(engine: &IorEngine, keysym: u32) -> i32 {
+    crate::keysym::direction(&engine.page_keys, keysym)
+}
+
+/// Packed `(current_page + 1) << 16 | page_count` (0 when no candidates).
+pub fn page_info(engine: &IorEngine) -> u32 {
+    let count = session::page_count(&engine.session);
+    if count == 0 {
+        0
+    } else {
+        ((engine.session.page as u32 + 1) << 16) | count as u32
+    }
+}
+
+/// Commits the candidate at `page_local_index` of the current page.
+pub fn select_page_local(engine: &mut IorEngine, page_local_index: u32) -> bool {
+    let size = engine.session.config.page_size.max(1);
+    if page_local_index as usize >= size {
+        return false;
+    }
+    let flat_index = engine.session.page * size + page_local_index as usize;
+    let result = session::select_flat(&mut engine.session, flat_index);
+    apply_result(engine, result) == 2
+}
+
+/// Removes the learned entry behind the candidate at `page_local_index`.
+pub fn delete_page_local(engine: &mut IorEngine, page_local_index: u32) -> i32 {
+    let size = engine.session.config.page_size.max(1);
+    if page_local_index as usize >= size {
+        return 2;
+    }
+    let flat_index = engine.session.page * size + page_local_index as usize;
+    match session::delete_flat(&mut engine.session, flat_index) {
+        session::DeleteOutcome::Deleted => {
+            refresh(engine);
+            0
+        }
+        session::DeleteOutcome::NotUserWord => 1,
+        session::DeleteOutcome::OutOfRange => 2,
+    }
+}
+
+/// Whether the session is in English (ASCII) mode.
+pub fn ascii_mode(engine: &IorEngine) -> bool {
+    engine.session.ascii_mode
+}
+
+/// Forces Chinese/English mode via the core Shift transition.
+pub fn set_ascii_mode(engine: &mut IorEngine, enable: bool) -> bool {
+    if enable != engine.session.ascii_mode {
+        process_shift(engine);
+    }
+    engine.session.ascii_mode
+}
+
+/// Writes the learned dictionary to `path` as a deterministic snapshot.
+pub fn save_userdb(engine: &IorEngine, path: &Path) -> i32 {
+    let bytes = user_dict::to_snapshot(&engine.session.user_dict);
+    match fs::write(path, bytes) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    }
+}
+
+/// Reads a userdb file and merges it into the live dictionary.
+pub fn load_userdb(engine: &mut IorEngine, path: &Path) -> i32 {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return 1,
+        Err(_) => return 2,
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(_) => return 3,
+    };
+    let loaded = match parse_userdb(text) {
+        Some(loaded) => loaded,
+        None => return 3,
+    };
+    user_dict::absorb(&mut engine.session.user_dict, &loaded);
+    refresh(engine);
+    0
+}
+
+/// Ages learned frequencies by whole halvings of `half_life_secs`.
+pub fn decay_userdb(engine: &mut IorEngine, elapsed_secs: u32, half_life_secs: u32) -> i32 {
+    user_dict::decay(
+        &mut engine.session.user_dict,
+        u64::from(elapsed_secs),
+        u64::from(half_life_secs),
+    );
+    refresh(engine);
+    0
+}
+
+fn parse_userdb(text: &str) -> Option<UserDict> {
+    let has_header = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with("# ior userdb"));
+    let has_log_records = text.lines().any(|line| line.starts_with("L\t"));
+    if has_header {
+        user_dict::from_snapshot(text.as_bytes()).ok()
+    } else if has_log_records {
+        user_dict::replay(text).ok()
+    } else {
+        user_dict::from_snapshot(text.as_bytes()).ok()
+    }
+}
+
+fn apply_result(engine: &mut IorEngine, result: ProcessResult) -> i32 {
+    refresh(engine);
+    match result {
+        ProcessResult::Forwarded => 0,
+        ProcessResult::Editing => 1,
+        ProcessResult::Committed(text) => {
+            engine.commit_buf = to_cstring(&text);
+            engine.commit_taken = false;
+            2
+        }
+    }
+}
+
+/// Recomputes preedit and current-page candidate buffers from session state.
+pub fn refresh(engine: &mut IorEngine) {
+    engine.preedit_buf = to_cstring(&session::preedit(&engine.session));
+    engine.candidates_buf = session::current_page(&engine.session)
+        .iter()
+        .map(|cand| to_cstring(&cand.text))
+        .collect();
+}
+
+/// Hands out pending commit text once.
+pub fn take_commit(engine: &mut IorEngine) -> bool {
+    let pending = !engine.commit_taken && !engine.commit_buf.as_bytes().is_empty();
+    engine.commit_taken = true;
+    pending
+}
+
+/// NUL-terminates a Rust string for C without ever panicking.
+pub(crate) fn to_cstring(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| {
+        let cleaned: String = s.chars().filter(|c| *c != '\0').collect();
+        CString::new(cleaned).expect("NUL bytes already removed")
+    })
+}
+
+#[cfg(test)]
+#[path = "engine_state_tests.rs"]
+mod tests;

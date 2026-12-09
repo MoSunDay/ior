@@ -119,9 +119,9 @@ fn live_timeout_is_bounded_by_the_final_budget() {
 
 #[test]
 fn an_invalid_endpoint_reports_the_url_rule() {
-    let client = ChatClient::new("https://node02/v1/chat/completions", "m", "K", 1_000, 8);
+    let client = ChatClient::new("ftp://node02/v1/chat/completions", "m", "K", 1_000, 8);
     let err = client.complete(&session(), 1_000).unwrap_err();
-    assert!(err.contains("http:// only"), "{err}");
+    assert!(err.contains("http:// or https:// only"), "{err}");
 }
 
 /// Accepts one connection, drains the request and streams `events`

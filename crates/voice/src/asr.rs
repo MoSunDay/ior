@@ -11,7 +11,7 @@ use net::{auth, json};
 /// addon copies the fields across).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsrSettings {
-    /// `http://host:port/v1/audio/transcriptions`.
+    /// `http://` or `https://` `/v1/audio/transcriptions` URL.
     pub endpoint: String,
     /// Model id, e.g. `Qwen/Qwen3-ASR-1.7B`.
     pub model: String,
@@ -149,13 +149,19 @@ pub const MODEL_FALLBACK: &str = "Qwen/Qwen3-ASR-1.7B";
 const MODEL_PROBE_TIMEOUT_MS: u64 = 1_500;
 
 /// The `/v1/models` URL of the service behind a transcriptions
-/// `endpoint` (scheme/host/port kept, path replaced).
+/// `endpoint` (scheme/host/port kept; any prefix before `/v1/` is kept,
+/// otherwise the path becomes `/v1/models`).
 pub fn models_url(endpoint: &str) -> Result<Url, String> {
     let url = http::parse_url(endpoint)?;
+    let path = match url.path.find("/v1/") {
+        Some(idx) => format!("{}/v1/models", &url.path[..idx]),
+        None => "/v1/models".to_string(),
+    };
     Ok(Url {
+        https: url.https,
         host: url.host,
         port: url.port,
-        path: "/v1/models".to_string(),
+        path,
     })
 }
 
@@ -266,10 +272,20 @@ mod tests {
     #[test]
     fn models_url_keeps_the_service_and_swaps_the_path() {
         let url = models_url("http://node02:8000/v1/audio/transcriptions").unwrap();
+        assert!(!url.https);
         assert_eq!(url.host, "node02");
         assert_eq!(url.port, 8000);
         assert_eq!(url.path, "/v1/models");
-        assert!(models_url("https://node02/x").is_err());
+
+        let https =
+            models_url("https://dashscope.aliyuncs.com/compatible-mode/v1/audio/transcriptions")
+                .unwrap();
+        assert!(https.https);
+        assert_eq!(https.host, "dashscope.aliyuncs.com");
+        assert_eq!(https.port, 443);
+        assert_eq!(https.path, "/compatible-mode/v1/models");
+
+        assert!(models_url("ftp://node02/x").is_err());
     }
 
     #[test]
@@ -554,7 +570,7 @@ mod tests {
         assert!(err.contains("connect"), "{err}");
 
         let err =
-            transcribe(&settings("https://node02/v1/audio/transcriptions"), b"RIFF").unwrap_err();
-        assert!(err.contains("http:// only"), "{err}");
+            transcribe(&settings("ftp://node02/v1/audio/transcriptions"), b"RIFF").unwrap_err();
+        assert!(err.contains("http:// or https:// only"), "{err}");
     }
 }

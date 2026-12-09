@@ -14,7 +14,7 @@ use net::http::{self, Post};
 /// `[llm]` config section (the crate stays dependency-free beyond `net`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatClient {
-    /// `http://host:port/v1/chat/completions`.
+    /// `http://` or `https://` `/v1/chat/completions` URL.
     pub endpoint: String,
     /// Model id, e.g. `Qwen/Qwen2.5-7B-Instruct`.
     pub model: String,

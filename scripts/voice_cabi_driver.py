@@ -218,6 +218,7 @@ def spin_state(lib, engine, want, budget_s):
 def new_engine(lib, config_root):
     """Creates an engine under `config_root`; returns (engine, journal)."""
     os.environ["XDG_CONFIG_HOME"] = config_root
+    os.environ["IOR_CONFIG_DIR"] = os.path.join(config_root, "fcitx5", "ior")
     return capture_stderr(lambda: lib.ior_engine_new())
 
 
@@ -793,7 +794,8 @@ def run_checks(lib, args, wav, tmp):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    ap.add_argument("--engine", default=os.path.join(root, "target", "release", "libior_engine.so"))
+    lib_ext = "dylib" if sys.platform == "darwin" else "so"
+    ap.add_argument("--engine", default=os.path.join(root, "target", "release", f"libior_engine.{lib_ext}"))
     ap.add_argument("--endpoint", default="http://node02:8000/v1/audio/transcriptions")
     ap.add_argument("--llm-endpoint", default="",
                     help="chat completions URL; omitted = the real-LLM round is skipped with WARN")

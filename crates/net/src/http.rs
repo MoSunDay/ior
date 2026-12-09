@@ -1,31 +1,60 @@
-//! Minimal HTTP/1.1 client over `std::net`: enough for one-shot POSTs to
-//! a LAN ASR/LLM box. Plain `http://` only (no TLS; the services are
-//! trusted-LAN by design, see docs/NODE04-DEPLOY.md). Requests are pure
-//! byte builders and response parsing is a pure function, so both are
-//! unit-testable without a server.
+//! Minimal HTTP/1.1 client over `std::net` for `http://` endpoints, with
+//! `https://` delegated to [`crate::https`] (system `curl`, keeping this
+//! crate zero-dependency and `unsafe`-free). Requests are pure byte builders
+//! and response parsing is a pure function, so both are unit-testable
+//! without a server.
 
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// Parsed `http://host[:port]/path` URL.
+/// Parsed `http://` or `https://` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
+    /// True for `https://`, false for `http://`.
+    pub https: bool,
     /// Host name or IP (no scheme, no port).
     pub host: String,
-    /// Port, 80 when absent in the URL.
+    /// Port, 80 (http) or 443 (https) when absent in the URL.
     pub port: u16,
     /// Request target including the query string, `/` when absent.
     pub path: String,
 }
 
-/// Parses an `http://` URL. `https://` is rejected: this client has no
-/// TLS and failing loudly beats silently downgrading.
+impl Url {
+    /// Canonical string form (`http(s)://host[:port]/path`), omitting default
+    /// ports 80/443.
+    pub fn to_url_string(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        let default_port = if self.https { 443 } else { 80 };
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_port {
+            format!("{scheme}://{host}{}", self.path)
+        } else {
+            format!("{scheme}://{host}:{}{}", self.port, self.path)
+        }
+    }
+}
+
+/// Parses an `http://` or `https://` URL.
 pub fn parse_url(url: &str) -> Result<Url, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("http client speaks http:// only, got {url:?}"))?;
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("invalid whitespace or control char in {url:?}"));
+    }
+    let (https, default_port, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        (false, 80u16, rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        (true, 443u16, rest)
+    } else {
+        return Err(format!(
+            "http client speaks http:// or https:// only, got {url:?}"
+        ));
+    };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -34,18 +63,34 @@ pub fn parse_url(url: &str) -> Result<Url, String> {
         .rsplit_once('@')
         .map(|(_, host)| host)
         .unwrap_or(authority); // drop userinfo if present
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (
-            host,
-            port.parse::<u16>()
-                .map_err(|_| format!("bad port in {url:?}"))?,
-        ),
-        None => (authority, 80),
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = bracketed.split_once(']') else {
+            return Err(format!("unclosed IPv6 host in {url:?}"));
+        };
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("bad port in {url:?}"))?
+        } else {
+            return Err(format!("bad authority in {url:?}"));
+        };
+        (ipv6, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (
+                host,
+                port.parse::<u16>()
+                    .map_err(|_| format!("bad port in {url:?}"))?,
+            ),
+            None => (authority, default_port),
+        }
     };
     if host.is_empty() {
         return Err(format!("missing host in {url:?}"));
     }
     Ok(Url {
+        https,
         host: host.to_string(),
         port,
         path: path.to_string(),
@@ -55,7 +100,7 @@ pub fn parse_url(url: &str) -> Result<Url, String> {
 /// One POST request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Post {
-    /// Target URL (http:// only).
+    /// Target URL (`http://` or `https://`).
     pub url: Url,
     /// `Content-Type` header value.
     pub content_type: String,
@@ -109,6 +154,9 @@ pub fn post(req: &Post) -> Result<Response, String> {
 /// (≤200 ms) so cancellation or recording stop interrupts a slow server
 /// promptly instead of waiting for `timeout_ms`.
 pub fn post_until(req: &Post, should_stop: &mut dyn FnMut() -> bool) -> Result<Response, String> {
+    if req.url.https {
+        return crate::https::post_until(req, should_stop);
+    }
     let request = build_request_bytes(&req.url, &req.content_type, &req.headers, &req.body);
     exchange_until(&req.url, &request, req.timeout_ms, should_stop)
 }
@@ -173,6 +221,9 @@ pub fn post_stream_until(
     on_body: &mut dyn FnMut(&[u8]) -> bool,
     should_stop: &mut dyn FnMut() -> bool,
 ) -> Result<Response, String> {
+    if req.url.https {
+        return crate::https::post_stream_until(req, on_body, should_stop);
+    }
     let request = build_request_bytes(&req.url, &req.content_type, &req.headers, &req.body);
     let deadline = deadline_after(req.timeout_ms);
     let addr = (req.url.host.as_str(), req.url.port)
@@ -478,6 +529,9 @@ impl BodyDecoder {
 /// One GET request with extra headers and no body (e.g. `/v1/models`
 /// discovery). Same error style as [`post`].
 pub fn get(url: &Url, headers: &[(String, String)], timeout_ms: u64) -> Result<Response, String> {
+    if url.https {
+        return crate::https::get(url, headers, timeout_ms);
+    }
     let host = if url.port == 80 {
         url.host.clone()
     } else {

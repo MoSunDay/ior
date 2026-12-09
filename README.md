@@ -2,39 +2,40 @@
 
 # ior
 
-对标搜狗输入法本地能力的 Rust 输入法：**引擎纯 Rust、fcitx5 薄壳**。
-目标是 Linux 下开箱即用的拼音输入（词库、整句、自学习、双拼/模糊音），
-二期再叠加本地语音与本地 LLM 润色。
+对标搜狗输入法本地能力的跨平台 Rust 输入法：**共享纯 Rust 核心 + Linux fcitx5 / macOS InputMethodKit 双原生薄壳**。
+目标是 Linux 与 macOS 双端能力完全对齐：开箱即用的拼音输入（词库、整句、自学习、双拼/模糊音），
+叠加本地/远端语音输入与可配 LLM 润色。
 
 ## 架构
 
 ```
-应用 (GTK / Qt / XIM)
-        │
-        ▼
-    fcitx5  ──加载──►  ior C++ 薄壳 (≤800 行, crates/fcitx5-addon/cpp)
-                          │  C ABI (extern "C")
-                          ▼
-                  ior_engine (Rust cdylib/staticlib)
-                  └─ engine-core  纯函数引擎：切分 / 词库 / 解码 / 自学习
-                          │
-                          ├── voice  语音输入: ctrl+` 一按开始、再按结束→本地 SenseVoice / node02 远端 ASR
-                          ├── llm    润色: 录音中 ctrl+1 开关，未开启不调用
-                          └── net    零依赖 http/multipart/json + bearer 认证（api_key / api_key_env）
+Linux:  应用 (GTK / Qt / XIM) ──► fcitx5 ──► C++ 薄壳 (crates/fcitx5-addon/cpp)
+                                                     │
+                                                     ▼  统一 C ABI v3 (crates/ior-ffi/include/ior_engine.h)
+                                            ior-ffi / ior_engine (Rust staticlib + cdylib)
+                                            ├─ 共享宿主控制器 (Shift/语音热键/删词/面板/配置热重载/30天衰减)
+                                            ├─ engine-core  纯函数引擎：切分 / 词库 / 解码 / 自学习
+                                            ├─ voice        双模采集 (子进程 / 宿主原生 PCM) + 本地/远端 ASR
+                                            ├─ llm          润色 (录音中 ctrl+1 开关，未开启不调用)
+                                            └─ net          零依赖 http/https(curl)/multipart/json + bearer 认证
+                                                     ▲
+macOS:  应用 (Cocoa / 终端 / Electron) ──► IMK ──► Swift 薄壳 (crates/macos-imk: NSPanel + AVAudioEngine + 设置窗)
 ```
 
 ## crates 一览
 
-| crate | 职责 |
-|-------|------|
+| crate / 目录 | 职责 |
+|--------------|------|
 | `engine-core` | 纯 Rust 引擎：拼音切分、词库、词级/整句 beam 解码、用户自学习（无 UI、headless 可测） |
 | `dict-tools` | 独立词库工具链：TSV / rime `dict.yaml` ↔ `.ior` v2，build/inspect/export/merge/compile/validate/train；`compile --simplify` 用 vendored OpenCC t2s 表输出简体 |
-| `ior-config` | 零依赖极简 TOML 子集 + 配置 schema/default/patch/校验（addon 启动加载） |
-| `bench` | 自研计时的性能与端到端互锁基准（编译/加载/查询/整句解码） |
-| `fcitx5-ior` (fcitx5-addon) | C ABI 桥（Rust，staticlib/cdylib）+ ≤800 行 C++ 薄壳接入 fcitx5 |
-| `voice` | 语音输入：热键解析、录音采集（pw-record/parec/arecord）、WAV 封装、本地 SenseVoice（shell out sherpa-onnx-offline）、OpenAI 兼容远端转写（Qwen3-ASR）、多引擎降级链 |
+| `ior-config` | 零依赖极简 TOML 子集 + 配置 schema/default/patch/校验 |
+| `ior-ffi` (`ior_engine`) | **跨平台共享运行时 + 统一宿主控制器 + C ABI v3**（staticlib/cdylib + `include/ior_engine.h`），被 Linux 与 macOS 双端共同链接 |
+| `fcitx5-ior` (`fcitx5-addon`) | Linux fcitx5 薄 C++ 壳（`ioraddon.cpp` + `voice_panel.cpp` + `config_ui.cpp`）+ 兼容 re-export |
+| `crates/macos-imk` | macOS 原生 InputMethodKit Swift 薄壳（`ior.app`：`IMKInputController` + 自绘 `NSPanel` + `AVAudioEngine` + 原生设置窗） |
+| `voice` | 语音输入：热键解析、双模采集（Linux `pw-record/parec/arecord`、macOS 原生 `pcm_stream` / `rec/ffmpeg`）、WAV 封装、本地 SenseVoice、远端 OpenAI 兼容 ASR、多引擎降级链 |
 | `llm` | 润色：chat 消息模型（一条 system prompt + 当前转写，无历史、无光标上下文）、内置润色提示词、OpenAI 兼容 chat-completions 客户端（超时/max_tokens、api_key 鉴权）；失败降级为原文转写 |
-| `net` | 零依赖网络底座：http 客户端、multipart、极简 JSON 抽取、bearer 认证（`api_key` 优先于 `api_key_env` 环境变量；仅 http://） |
+| `net` | 零依赖网络底座：http 客户端（`https://` 经系统 `curl` 支持，密钥仅走 stdin 管道不进命令行）、multipart、极简 JSON 抽取、bearer 认证（`api_key` 优先于 `api_key_env`） |
+| `bench` | 自研计时的性能与端到端互锁基准（编译/加载/查询/整句解码） |
 
 ## 快速开始
 
@@ -73,7 +74,7 @@ scripts/deploy-asr-node04.sh root@node04
 
 - 系统依赖（Ubuntu noble 实测）：`libfcitx5core-dev libfcitx5utils-dev
   libfcitx5config-dev cmake ninja-build pkg-config`。
-- Rust 侧由 CMake 自动驱动（`cargo build --release -p fcitx5-ior`），产出
+- Rust 侧由 CMake 自动驱动（`cargo build --release -p ior-ffi`），产出
   `target/release/libior_engine.a`（staticlib，链入薄壳）与
   `libior_engine.so`（cdylib，供独立宿主复用）。
 - 构建 + 系统安装（fcitx5 5.1.7 实测通过，详见
@@ -92,10 +93,29 @@ scripts/deploy-asr-node04.sh root@node04
   `[Groups/0/Items/*]` 段补一条 `Name=ior` 并重启 fcitx5（`fcitx5-remote -r`
   不重载 profile）；`fcitx5-remote -n` 报 `ior` 即切换成功。
 
+## macOS InputMethodKit 构建说明
+
+- 依赖：Xcode Command Line Tools（`xcode-select --install`）与 Rust stable（零第三方包）。
+- 一键编译 `ior-ffi` + Swift 壳并安装到 `~/Library/Input Methods/ior.app`（自动内置 `core.ior` / `core.gram`，免 `sudo`，详见 `crates/macos-imk/README.md`）：
+
+  ```sh
+  crates/macos-imk/scripts/build-macos.sh --install
+  # 或构建 Apple Silicon + Intel 通用二进制：
+  crates/macos-imk/scripts/build-macos.sh --universal --install
+  ```
+
 ## 配置
 
-用户配置：`${XDG_CONFIG_HOME:-~/.config}/fcitx5/ior/config.toml`。文件缺失或
-非法时回退默认值（warning 输出到 stderr），修改后重启 fcitx5 生效。
+用户配置：Linux 默认 `${XDG_CONFIG_HOME:-~/.config}/fcitx5/ior/config.toml`
+（若仅存在 `~/.config/ior/config.toml` 也会读写该文件），macOS 默认
+`~/Library/Application Support/ior/config.toml`（并兼容 `~/.config/ior/config.toml`
+与 `IOR_CONFIG_DIR` 覆盖）。文件缺失或非法时回退默认值（warning 输出到 stderr）。
+语音识别与润色的模型配置（URL、模型名称、验证密钥，以及预填内置内容、可自由编辑
+的润色提示词）也可直接在 **fcitx5 配置界面（`fcitx5-configtool` → 输入法 / 附加
+组件 → ior → 配置）** 中修改，保存后同步持久化写入用户家目录下的 `config.toml`
+（保留其余配置与注释，权限 `0600`）并**立即热生效**，无需重启 fcitx5；清空提示词
+或重置可恢复内置提示词；手动编辑 `config.toml` 后也可用 `fcitx5-remote -r`（或
+托盘「重新加载配置」）热重载。
 
 ```toml
 [engine]
@@ -144,7 +164,7 @@ timeout_ms = 20000
 
 [asr]                     # 远端转写（OpenAI 兼容 /v1/audio/transcriptions；原 [llm.asr] 已弃用）
 protocol = "openai"       # 目前仅支持 openai
-endpoint = "http://node02:8000/v1/audio/transcriptions"  # 完整 URL，仅 http://；node04 部署则为 http://node04:18000/...
+endpoint = "http://node02:8000/v1/audio/transcriptions"  # 完整 URL，支持 http:// 和 https://；node04 部署则为 http://node04:18000/...
 model = "auto"            # "auto" 启动时探测 /v1/models（现网 → Qwen/Qwen3-ASR-1.7B）；也可写具体 id（0.6B/1.7B，无 4B）
 language = "zh"           # ISO 639-1 语言提示；留空或 "auto" = 请求不带 language 字段（vLLM 对 "auto" 返回 400）
 timeout_ms = 15000        # 单次转写的整体预算（连接 + 响应体一起计），默认 15000；live 预览轮压到 ≤ max(3×live_interval_ms, 2000)
@@ -181,8 +201,9 @@ terminator-rust 实例验 XIM 链），清单见 `docs/VOICE-E2E-V3.md`。远端
 最近 30 s 音频做实时预览（客户端合成预览，非原生流式 ASR；同一时刻最多一个
 live 请求）；若已用 `ctrl+1` 开启润色，每个 live 轮额外发**一次**
 chat-completions（一条 system prompt + 当前转写，无历史、无光标上下文，失败只
-记 journal、保留上一条润色），面板 preedit 显示润色结果（未润色则显示转写），
-aux 行显示「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 · Esc 取消」。再按一次
+记 journal、保留上一条润色），面板顶部行显示状态与热键提示（如「录音中 · 再按
+`` ctrl+` `` 上屏 · ctrl+1 润色 · Esc 取消」），下方独立纵向区域按列宽折行实时
+展示转写（润色开启后分块展示「润色：…」与「原文：…」）。再按一次
 `` ctrl+` `` 结束录音：对**完整**录音重新转写（live 只看尾部 30 s，长录音不丢
 开头）→（已开启润色则）一轮润色 → 上屏；润色失败则清空预览、上屏原文转写。
 松开热键不再结束录音（50 ms 宽限只用来吞 X11 自动重复的 release+press 对）。
@@ -194,9 +215,10 @@ aux 行显示「再按 `` ctrl+` `` 上屏 · ctrl+1 取消润色 · Esc 取消�
 **鉴权与安全**：`[asr]` / `[llm]` 的鉴权优先级为 `api_key`（去空白后非空）
 优先于 `api_key_env` 指向的环境变量，两者都没有则不带 `Authorization` 头。
 `api_key` 只应写在用户本地的 `$XDG_CONFIG_HOME/fcitx5/ior/config.toml`
-（建议 `chmod 600`），绝不提交入库；运行时 Debug 输出与 `voice-doctor.sh`
-只报已设/未设、从不回显。能用环境变量就优先用环境变量。端点仅支持
-`http://`（无 TLS，`net` 零依赖），直连 `https://api.openai.com` 本批不支持。
+（建议 `chmod 600`，通过配置界面保存时自动设为 `0600`），绝不提交入库；运行时
+Debug 输出与 `voice-doctor.sh` 只报已设/未设、从不回显。能用环境变量就优先用环境
+变量。端点同时支持 `http://`（内网零依赖直连）与 `https://`（经系统 `curl` 走
+系统 CA 校验，密钥仅通过 stdin `-K -` 传入、不出现在进程命令行参数中）。
 
 `[switches]` / `[punct]` 已被解析保留，但尚未驱动会话（P4 收尾项）。
 

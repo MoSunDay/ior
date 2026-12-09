@@ -10,7 +10,11 @@
 
 set -euo pipefail
 
-MODELS_DIR="${IOR_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ior/models}"
+if [ "$(uname -s)" = "Darwin" ] && [ -z "${IOR_MODELS_DIR:-}" ] && [ -z "${XDG_DATA_HOME:-}" ]; then
+	MODELS_DIR="$HOME/Library/Application Support/ior/models"
+else
+	MODELS_DIR="${IOR_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ior/models}"
+fi
 SENSEVOICE_NAME="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
 SENSEVOICE_DIR="$MODELS_DIR/sensevoice-small"
 SENSEVOICE_URLS=(
