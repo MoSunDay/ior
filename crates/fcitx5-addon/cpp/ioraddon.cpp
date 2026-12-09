@@ -14,14 +14,41 @@
 #include <fcitx/statusarea.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
 constexpr uint64_t kVoicePollUsec = 50'000;
 constexpr uint64_t kVoiceErrorUsec = 8'000'000;
+
+// Detach-launch the standalone `ior-settings` GUI without blocking fcitx5's
+// event loop or leaving zombie children behind.
+void launchSettingsApp() {
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        return;
+    }
+    if (pid == 0) {
+        ::setsid();
+        const pid_t grand = ::fork();
+        if (grand == 0) {
+            ::execlp("ior-settings", "ior-settings", static_cast<char*>(nullptr));
+            ::execl("/usr/bin/ior-settings", "ior-settings",
+                    static_cast<char*>(nullptr));
+            ::execl("/usr/local/bin/ior-settings", "ior-settings",
+                    static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+        ::_exit(0);
+    }
+    while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+}
 
 fcitx::Text spansToFcitxText(const std::vector<ior::VoiceTextSpan>& spans) {
     fcitx::Text out;
@@ -65,6 +92,15 @@ IorEngine::IorEngine(fcitx::Instance* instance, fcitx::EventLoop* eventLoop)
             });
         deleteAction_->registerAction("ior-delword",
                                       &instance_->userInterfaceManager());
+
+        settingsAction_ = std::make_unique<fcitx::SimpleAction>();
+        settingsAction_->setIcon("preferences-system");
+        settingsAction_->setShortText("设置…");
+        settingsAction_->setLongText("打开 ior 独立设置界面（模型与润色提示词）");
+        settingsAction_->connect<fcitx::SimpleAction::Activated>(
+            [](fcitx::InputContext*) { launchSettingsApp(); });
+        settingsAction_->registerAction("ior-settings",
+                                        &instance_->userInterfaceManager());
     }
 
     syncConfigFromEngine();
@@ -138,6 +174,10 @@ void IorEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
     if (deleteAction_ != nullptr) {
         ic->statusArea().addAction(fcitx::StatusGroup::InputMethod,
                                    deleteAction_.get());
+    }
+    if (settingsAction_ != nullptr) {
+        ic->statusArea().addAction(fcitx::StatusGroup::InputMethod,
+                                   settingsAction_.get());
     }
 }
 

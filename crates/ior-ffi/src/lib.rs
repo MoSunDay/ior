@@ -23,6 +23,7 @@ pub mod config_store;
 pub mod engine_state;
 pub mod ffi;
 pub mod ffi_config;
+pub mod ffi_config_store;
 pub mod ffi_host;
 pub mod ffi_userdict;
 pub mod ffi_voice;

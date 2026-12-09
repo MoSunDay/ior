@@ -8,6 +8,7 @@ set(IOR_WORKSPACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." CACHE PATH
 set(IOR_FFI_DIR "${IOR_WORKSPACE_DIR}/crates/ior-ffi" CACHE PATH
     "Directory of the shared ior-ffi cargo package")
 set(IOR_RUST_STATICLIB "${IOR_WORKSPACE_DIR}/target/release/libior_engine.a")
+set(IOR_RUST_CDYLIB "${IOR_WORKSPACE_DIR}/target/release/libior_engine.so")
 
 find_package(Fcitx5Core REQUIRED)
 find_package(Fcitx5Config REQUIRED)
@@ -18,8 +19,8 @@ add_custom_target(
   ior_rust ALL
   COMMAND cargo build --release -p ior-ffi
   WORKING_DIRECTORY "${IOR_WORKSPACE_DIR}"
-  BYPRODUCTS "${IOR_RUST_STATICLIB}"
-  COMMENT "Building shared ior Rust engine (libior_engine.a)"
+  BYPRODUCTS "${IOR_RUST_STATICLIB}" "${IOR_RUST_CDYLIB}"
+  COMMENT "Building shared ior Rust engine (libior_engine.a + libior_engine.so)"
   VERBATIM)
 
 add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp)
@@ -54,3 +55,12 @@ install(FILES "${IOR_WORKSPACE_DIR}/assets/ior.svg"
 install(FILES "${IOR_WORKSPACE_DIR}/assets/ior-48.png"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps"
         RENAME ior.png)
+
+install(FILES "${IOR_RUST_CDYLIB}"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/ior")
+install(FILES "${IOR_WORKSPACE_DIR}/scripts/ior_settings_backend.py"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/ior")
+install(PROGRAMS "${IOR_WORKSPACE_DIR}/scripts/ior-settings"
+        DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES ior-settings.desktop
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
