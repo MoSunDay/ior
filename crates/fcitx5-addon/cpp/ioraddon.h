@@ -16,9 +16,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <unordered_set>
 
 namespace fcitx {
 class EventLoop;
+class EventSource;
 class EventSourceTime;
 class InputContext;
 class Instance;
@@ -56,6 +60,10 @@ private:
     void updateUI(fcitx::InputContext& ic);
     void armHintTimer(fcitx::InputContext& ic, uint64_t usec);
     void armVoiceErrorTimer(fcitx::InputContext& ic);
+    void scheduleUserdbSave();
+    void flushPendingWaylandCommit();
+    void clearPendingWaylandCommit();
+    bool needsWayfireFocusCommitGuard(fcitx::InputContext& ic);
     void pollVoice();
 
     IorEngineC* raw_;
@@ -66,9 +74,16 @@ private:
     ior::VoicePanelLayout voiceLayout_;
     fcitx::TrackableObjectReference<fcitx::InputContext> voiceLayoutIc_;
     bool hasVoiceLayout_ = false;
-    bool waylandFocusWarmup_ = false;
+    std::optional<bool> wayfireFocusCommitGuard_;
+    std::string pendingWaylandCommit_;
+    fcitx::TrackableObjectReference<fcitx::InputContext> pendingCommitIc_;
+    bool pendingWaylandUiUpdate_ = false;
+    bool userdbDirty_ = false;
+    std::unordered_set<uint32_t> consumedKeycodes_;
     fcitx::EventLoop* eventLoop_ = nullptr;
     fcitx::Instance* instance_ = nullptr;
+    std::unique_ptr<fcitx::EventSource> commitDeferEvent_;
+    std::unique_ptr<fcitx::EventSourceTime> saveUserdbEvent_;
     std::unique_ptr<fcitx::EventSourceTime> voicePollEvent_;
     std::unique_ptr<fcitx::EventSourceTime> modeHintEvent_;
     std::unique_ptr<fcitx::EventSourceTime> voiceErrorEvent_;

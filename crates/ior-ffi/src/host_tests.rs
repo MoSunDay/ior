@@ -450,3 +450,22 @@ fn pin_mode_promotes_candidate_to_non_decaying_personal_lexicon_and_voice() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn staged_span_with_empty_raw_commits_on_space_and_clears_on_escape() {
+    let mut e = engine_with_voice("cat /dev/null", "http://127.0.0.1:1/x", false);
+    e.session.staged.push(("ni".to_string(), "你".to_string()));
+    assert!(e.session.raw.is_empty());
+
+    // Space must pass the idle gate and commit the staged hanzi instead of forwarding.
+    let acts = handle_key_event(&mut e, b' ' as u32, 0, false, false);
+    assert_ne!(acts & (ACT_CONSUMED | ACT_COMMIT), 0);
+    assert_eq!(host_state::take_commit(&mut e.host), "你");
+    assert!(e.session.staged.is_empty());
+
+    // Escape must also pass the idle gate and clear staged hanzi cleanly.
+    e.session.staged.push(("ni".to_string(), "你".to_string()));
+    let esc = handle_key_event(&mut e, XK_ESCAPE, 0, false, false);
+    assert_ne!(esc & (ACT_CONSUMED | ACT_UPDATE_UI), 0);
+    assert!(e.session.staged.is_empty());
+}
