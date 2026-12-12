@@ -136,7 +136,7 @@ pub fn handle_key_event(
     };
     if result == 0 {
         let mut actions = prefix_actions;
-        if !engine.session.raw.is_empty() {
+        if !engine.session.raw.is_empty() || !engine.session.staged.is_empty() {
             engine_state::reset(engine);
             actions |= ACT_UPDATE_UI | host_panel::refresh_panel(engine);
         } else if actions != 0 {
@@ -328,7 +328,7 @@ fn take_repeat_window(released_at: &mut Option<Instant>) -> bool {
 }
 
 fn passes_idle_gate(engine: &IorEngine, sym: u32) -> bool {
-    if !engine.session.raw.is_empty() {
+    if !engine.session.raw.is_empty() || !engine.session.staged.is_empty() {
         return true;
     }
     if may_start_composition(sym) {

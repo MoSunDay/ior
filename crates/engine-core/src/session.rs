@@ -185,7 +185,7 @@ pub fn process_key(s: &mut Session, ch: char) -> ProcessResult {
             }
         }
         '\u{1b}' => {
-            if s.raw.is_empty() {
+            if s.raw.is_empty() && s.staged.is_empty() {
                 ProcessResult::Forwarded
             } else {
                 reset_composition(s);
@@ -369,7 +369,8 @@ fn uncovered_remainder(s: &Session, cand: &Candidate) -> Option<String> {
     }
     // double-pinyin: two typed code letters per covered syllable.
     let raw_pos = (2 * syllables).min(s.raw.len());
-    Some(s.raw[raw_pos..].to_string())
+    let raw_rest = s.raw[raw_pos..].trim_start_matches('\'');
+    (!raw_rest.is_empty()).then(|| raw_rest.to_string())
 }
 
 /// Drops the composition: raw buffer, staged spans and page index. Shared
@@ -536,7 +537,11 @@ fn handle_punct(s: &mut Session, ch: char) -> ProcessResult {
                     // hanzi buffered, which the punctuation carries out.
                     let mut text = match commit_candidate(s, cand) {
                         ProcessResult::Committed(text) => text,
-                        _ => staged_text(s),
+                        _ => {
+                            let flushed = staged_text(s);
+                            reset_composition(s);
+                            flushed
+                        }
                     };
                     text.push_str(&t);
                     ProcessResult::Committed(text)

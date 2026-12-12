@@ -211,3 +211,21 @@ fn shift_candidate_path_flushes_staged_when_best_is_a_span() {
         .iter()
         .any(|(h, _)| h == "姐"));
 }
+
+/// Punctuation when `cands.first()` only covers a leading prefix span must
+/// still flush and clear both `staged` and `raw` so nothing double-commits.
+#[test]
+fn punctuation_resets_composition_even_when_top_candidate_is_a_prefix_span() {
+    let mut s = staged_session();
+    typed(&mut s, "panjiewo");
+    stage_pick(&mut s, "盼");
+    // Remainder `jiewo` has only prefix span `jie` -> `姐`.
+    let r = process_key(&mut s, ',');
+    assert_eq!(r, ProcessResult::Committed("盼姐，".into()));
+    assert!(
+        s.raw.is_empty() && s.staged.is_empty(),
+        "composition must clear after punct commit: raw={:?} staged={:?}",
+        s.raw,
+        s.staged
+    );
+}
