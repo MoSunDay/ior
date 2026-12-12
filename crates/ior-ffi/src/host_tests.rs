@@ -4,21 +4,22 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
-use ::voice::hotkey::{KEY_GRAVE, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
+use ::voice::hotkey::{KEY_GRAVE, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 use engine_core::config::EngineConfig;
 use engine_core::dict::Dictionary;
+use engine_core::lexicon;
 use ior_config::{AsrEngineMode, Config};
 
 use crate::engine_state::{self, IorEngine};
 use crate::host_keys::handle_key_event;
 use crate::host_panel::{
     clear_hint, dismiss_voice_error, poll_voice, reset, select_candidate, toggle_delete_mode,
-    toggle_full_width,
+    toggle_full_width, toggle_pin_mode,
 };
 use crate::host_state::{
     self, ACT_CAPTURE_START, ACT_CAPTURE_STOP, ACT_COMMIT, ACT_CONSUMED, ACT_DELETE_CHANGED,
-    ACT_ERROR_TIMER, ACT_FILTER_ONLY, ACT_HINT_TIMER, ACT_SAVE_USERDB, ACT_UPDATE_UI,
-    ACT_WIDTH_CHANGED,
+    ACT_ERROR_TIMER, ACT_FILTER_ONLY, ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_QUICK_ADD,
+    ACT_SAVE_USERDB, ACT_UPDATE_UI, ACT_WIDTH_CHANGED,
 };
 use crate::keysym::{XK_ESCAPE, XK_SHIFT_L};
 use crate::voice::{
@@ -352,4 +353,100 @@ fn poll_voice_coalesces_mid_stream_deltas_and_flushes_after_window() {
         paints.len() <= 3,
         "burst tokens within 100ms coalesce instead of painting every delta: {paints:?}"
     );
+}
+
+#[test]
+fn quick_add_hotkey_respects_conflict_rules_and_preserves_shift_and_voice_invariants() {
+    let voice_hk = (KEY_GRAVE, MOD_CTRL);
+    let polish_hk = (KEY_GRAVE, MOD_CTRL | MOD_SHIFT);
+
+    // Valid default resolves; "none"/empty disables; plain/conflicting rejected.
+    assert_eq!(
+        host_state::resolve_quick_add_hotkey("ctrl+alt+w", voice_hk, polish_hk),
+        (b'w' as u32, MOD_CTRL | MOD_ALT)
+    );
+    assert_eq!(
+        host_state::resolve_quick_add_hotkey("none", voice_hk, polish_hk),
+        (0, 0)
+    );
+    assert_eq!(
+        host_state::resolve_quick_add_hotkey("shift+w", voice_hk, polish_hk),
+        (0, 0),
+        "shift-only must be rejected to protect typing"
+    );
+    assert_eq!(
+        host_state::resolve_quick_add_hotkey("ctrl+grave", voice_hk, polish_hk),
+        (0, 0),
+        "conflict with voice hotkey must be rejected"
+    );
+    assert_eq!(
+        host_state::resolve_quick_add_hotkey("ctrl+shift+grave", voice_hk, polish_hk),
+        (0, 0),
+        "conflict with polish hotkey must be rejected"
+    );
+
+    // Shift-bearing quick-add hotkey triggers ACT_QUICK_ADD and does NOT flip ASCII mode.
+    let mut e = engine_with_voice("cat /dev/null", "http://127.0.0.1:1/x", false);
+    e.host.quick_add_hotkey = (b'w' as u32, MOD_CTRL | MOD_SHIFT);
+    handle_key_event(&mut e, XK_SHIFT_L, 0, false, false);
+    let press = handle_key_event(&mut e, b'W' as u32, MOD_CTRL | MOD_SHIFT, false, false);
+    assert_eq!(press, ACT_CONSUMED | ACT_QUICK_ADD);
+    let repeat = handle_key_event(&mut e, b'W' as u32, MOD_CTRL | MOD_SHIFT, false, true);
+    assert_eq!(repeat, ACT_CONSUMED);
+    let rel_shift = handle_key_event(&mut e, XK_SHIFT_L, 0, true, false);
+    assert_ne!(rel_shift & ACT_FILTER_ONLY, 0);
+    assert!(!engine_state::ascii_mode(&e));
+
+    // Paging while composing still works untouched.
+    for ch in *b"ni" {
+        handle_key_event(&mut e, u32::from(ch), 0, false, false);
+    }
+    let page = handle_key_event(&mut e, b'=' as u32, 0, false, false);
+    assert_ne!(page & ACT_CONSUMED, 0);
+}
+
+#[test]
+fn pin_mode_promotes_candidate_to_non_decaying_personal_lexicon_and_voice() {
+    let dir = std::env::temp_dir().join(format!("ior-host-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let mut e = engine_state::new_engine_with_dirs(Some(dir.clone()), Some(dir.clone()), None);
+    for ch in *b"nihao" {
+        handle_key_event(&mut e, u32::from(ch), 0, false, false);
+    }
+    assert!(!e.candidates_buf.is_empty());
+
+    // Pin mode and delete mode are mutually exclusive; Esc exits pin mode cleanly.
+    let pm = toggle_pin_mode(&mut e);
+    assert_ne!(pm & ACT_PIN_CHANGED, 0);
+    assert!(e.host.pin_mode);
+    let dm = toggle_delete_mode(&mut e);
+    assert_ne!(dm & (ACT_DELETE_CHANGED | ACT_PIN_CHANGED), 0);
+    assert!(!e.host.pin_mode);
+    assert!(e.host.delete_mode);
+
+    let pm2 = toggle_pin_mode(&mut e);
+    assert_ne!(pm2 & (ACT_PIN_CHANGED | ACT_DELETE_CHANGED), 0);
+    assert!(e.host.pin_mode);
+    let esc = handle_key_event(&mut e, XK_ESCAPE, 0, false, false);
+    assert_ne!(esc & (ACT_CONSUMED | ACT_PIN_CHANGED), 0);
+    assert!(!e.host.pin_mode);
+
+    // Pin candidate 0 -> persisted to lexicon.tsv and active across pinyin + voice.
+    toggle_pin_mode(&mut e);
+    let pinned_word = e.candidates_buf[0].to_str().unwrap().to_string();
+    let res = select_candidate(&mut e, 0);
+    assert_ne!(res & (ACT_PIN_CHANGED | ACT_UPDATE_UI | ACT_HINT_TIMER), 0);
+    assert!(!e.host.pin_mode);
+
+    let entry = lexicon::get(&e.session.lexicon, &pinned_word).expect("pinned in lexicon");
+    assert!(entry.pinned);
+    assert!(entry.enabled);
+    assert!(entry.scope.pinyin && entry.scope.voice_asr && entry.scope.voice_llm);
+    assert!(
+        dir.join("lexicon.tsv").is_file(),
+        "pin_candidate must persist lexicon.tsv atomically"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

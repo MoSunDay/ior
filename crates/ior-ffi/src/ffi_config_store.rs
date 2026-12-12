@@ -16,6 +16,7 @@ pub struct IorConfigStore {
     paths: RuntimePaths,
     path_buf: CString,
     bufs: ModelConfigBufs,
+    dict_packs_buf: CString,
     last_error: CString,
 }
 
@@ -80,6 +81,7 @@ pub unsafe extern "C" fn ior_config_store_open(config_dir: *const c_char) -> *mu
         paths: resolved,
         path_buf: engine_state::to_cstring(&path),
         bufs: config_store::model_config_bufs(&cfg),
+        dict_packs_buf: engine_state::to_cstring(""),
         last_error: engine_state::to_cstring(""),
     }))
 }
@@ -249,6 +251,83 @@ pub unsafe extern "C" fn ior_config_store_save_model(
     }
 }
 
+/// Active `[dict].layers` formatted as a `|`-separated list (e.g. `"core.ior|domain-it-ai.ior"`).
+///
+/// # Safety
+///
+/// `store` must be null or a live pointer from `ior_config_store_open`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_config_store_dict_layers(
+    store: *const IorConfigStore,
+) -> *const c_char {
+    as_ref(store).map_or(empty_ptr(), |s| s.bufs.dict_layers.as_ptr())
+}
+
+/// Validates and atomically persists `[dict].layers` (`|`-separated) with mode `0600`.
+/// Returns `0` ok, `-1` null, `1` invalid, `2` IO.
+///
+/// # Safety
+///
+/// `store` and `layers_pipe` must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn ior_config_store_save_dict_layers(
+    store: *mut IorConfigStore,
+    layers_pipe: *const c_char,
+) -> i32 {
+    let Some(store) = as_mut(store) else {
+        return -1;
+    };
+    let Some(path) = paths::active_config_path(&store.paths) else {
+        store.last_error = engine_state::to_cstring("unable to resolve config.toml path");
+        return 2;
+    };
+    let parsed = match config_store::parse_layers_pipe(&c_str_lossy(layers_pipe)) {
+        Ok(list) => list,
+        Err(err) => {
+            store.last_error = engine_state::to_cstring(&err);
+            return 1;
+        }
+    };
+    match config_store::save_dict_layers_to(&path, &parsed) {
+        Ok(_) => {
+            refresh_from_disk(store);
+            0
+        }
+        Err(ConfigSaveError::Invalid(err)) => {
+            store.last_error = engine_state::to_cstring(&err);
+            1
+        }
+        Err(ConfigSaveError::Io(err)) => {
+            store.last_error = engine_state::to_cstring(&err);
+            2
+        }
+    }
+}
+
+/// Lists installed `*.ior` dictionary packs (`name<TAB>size_bytes<TAB>enabled<TAB>path`
+/// lines) using `data_dir` override (when non-empty) plus platform search dirs.
+///
+/// # Safety
+///
+/// `store` and `data_dir` must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn ior_config_store_available_dict_packs(
+    store: *mut IorConfigStore,
+    data_dir: *const c_char,
+) -> *const c_char {
+    let Some(store) = as_mut(store) else {
+        return empty_ptr();
+    };
+    let cfg = startup_user_config_from(&store.paths);
+    let scan_paths = match c_str_opt(data_dir) {
+        Some(dir) => paths::resolve_runtime_paths(None, Some(PathBuf::from(dir)), None),
+        None => store.paths.clone(),
+    };
+    let rendered = config_store::format_available_dict_packs(&scan_paths, &cfg.dict);
+    store.dict_packs_buf = engine_state::to_cstring(&rendered);
+    store.dict_packs_buf.as_ptr()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +390,28 @@ mod tests {
             assert!(!read(ior_config_store_last_error(store)).is_empty());
             assert_eq!(ior_config_store_reload(store), 0);
             assert_eq!(read(ior_config_store_asr_model(store)), "whisper-1");
+
+            // Dict layers & installed .ior pack discovery + comment-preserving save.
+            assert_eq!(read(ior_config_store_dict_layers(store)), "core.ior");
+            std::fs::write(dir.join("domain-it-ai.ior"), b"dummy-ior").expect("pack");
+            let packs = read(ior_config_store_available_dict_packs(store, c_dir.as_ptr()));
+            assert!(packs.contains("domain-it-ai.ior\t9\t0\t"), "{packs}");
+            let next_layers = CString::new("core.ior|domain-it-ai.ior").unwrap();
+            assert_eq!(
+                ior_config_store_save_dict_layers(store, next_layers.as_ptr()),
+                0
+            );
+            assert_eq!(
+                read(ior_config_store_dict_layers(store)),
+                "core.ior|domain-it-ai.ior"
+            );
+            let packs2 = read(ior_config_store_available_dict_packs(store, c_dir.as_ptr()));
+            assert!(packs2.contains("domain-it-ai.ior\t9\t1\t"), "{packs2}");
+            let empty_layers = CString::new("   ").unwrap();
+            assert_eq!(
+                ior_config_store_save_dict_layers(store, empty_layers.as_ptr()),
+                1
+            );
             ior_config_store_free(store);
         }
         let _ = std::fs::remove_dir_all(&dir);

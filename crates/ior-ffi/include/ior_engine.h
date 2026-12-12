@@ -49,6 +49,8 @@ typedef struct IorEngineC IorEngineC;
 #define IOR_HOST_ACT_CAPTURE_STOP   0x0100u
 #define IOR_HOST_ACT_WIDTH_CHANGED  0x0200u
 #define IOR_HOST_ACT_DELETE_CHANGED 0x0400u
+#define IOR_HOST_ACT_QUICK_ADD      0x0800u
+#define IOR_HOST_ACT_PIN_CHANGED    0x1000u
 
 // ---------------------------------------------------------------------------
 // Core engine ABI v3 (39 symbols, backwards compatible)
@@ -91,6 +93,8 @@ const char* ior_engine_voice_partial_text(const IorEngineC* engine);
 const char* ior_engine_voice_transcript_text(const IorEngineC* engine);
 const char* ior_engine_voice_take_text(IorEngineC* engine);
 const char* ior_engine_voice_last_error(const IorEngineC* engine);
+const char* ior_engine_voice_last_committed(const IorEngineC* engine);
+void ior_engine_voice_clear_last_committed(IorEngineC* engine);
 
 // Voice polish hotkey symbols (ABI v3, additive)
 uint32_t ior_engine_voice_polish_hotkey_keysym(const IorEngineC* engine);
@@ -117,6 +121,9 @@ int32_t ior_engine_set_model_config(IorEngineC* engine,
                                     const char* llm_api_key,
                                     const char* llm_system_prompt);
 int32_t ior_engine_reload_config(IorEngineC* engine);
+const char* ior_engine_config_dict_layers(const IorEngineC* engine);
+int32_t ior_engine_set_dict_layers(IorEngineC* engine, const char* layers_pipe);
+const char* ior_engine_available_dict_packs(IorEngineC* engine);
 
 // Standalone lightweight configuration store (ABI v3, additive): reads and
 // persists config.toml without loading dictionaries or probing ASR endpoints.
@@ -141,6 +148,11 @@ int32_t ior_config_store_save_model(IorConfigStoreC* store,
                                     const char* llm_model,
                                     const char* llm_api_key,
                                     const char* llm_system_prompt);
+const char* ior_config_store_dict_layers(const IorConfigStoreC* store);
+int32_t ior_config_store_save_dict_layers(IorConfigStoreC* store,
+                                          const char* layers_pipe);
+const char* ior_config_store_available_dict_packs(IorConfigStoreC* store,
+                                                  const char* data_dir);
 
 // ---------------------------------------------------------------------------
 // Unified cross-platform host controller & native capture (ABI v3, additive)
@@ -156,6 +168,8 @@ uint32_t ior_host_key_event(IorEngineC* engine, uint32_t keysym, uint32_t mods,
 uint32_t ior_host_select_candidate(IorEngineC* engine, uint32_t page_local_index);
 uint32_t ior_host_toggle_full_width(IorEngineC* engine);
 uint32_t ior_host_toggle_delete_mode(IorEngineC* engine);
+uint32_t ior_host_toggle_pin_mode(IorEngineC* engine);
+uint32_t ior_host_pin_candidate(IorEngineC* engine, uint32_t page_local_index);
 uint32_t ior_host_reset(IorEngineC* engine);
 uint32_t ior_host_poll_voice(IorEngineC* engine);
 uint32_t ior_host_clear_hint(IorEngineC* engine);
@@ -168,6 +182,7 @@ uint32_t ior_host_panel_visible(const IorEngineC* engine);
 uint32_t ior_host_panel_candidates_visible(const IorEngineC* engine);
 uint32_t ior_host_hint_duration_ms(const IorEngineC* engine);
 uint32_t ior_host_delete_mode(const IorEngineC* engine);
+uint32_t ior_host_pin_mode(const IorEngineC* engine);
 
 void ior_host_voice_set_host_capture(IorEngineC* engine, uint32_t enable);
 uint32_t ior_host_voice_uses_host_capture(const IorEngineC* engine);
@@ -176,6 +191,93 @@ uint32_t ior_host_voice_push_pcm(const IorEngineC* engine, const uint8_t* data,
 void ior_host_voice_host_capture_eof(const IorEngineC* engine,
                                      const char* error_utf8);
 uint32_t ior_host_voice_sample_rate(const IorEngineC* engine);
+
+// ---------------------------------------------------------------------------
+// Personal lexicon store & live hot-reload (ABI v3, additive)
+// ---------------------------------------------------------------------------
+typedef struct IorLexiconStoreC IorLexiconStoreC;
+IorLexiconStoreC* ior_lexicon_store_open(const char* data_dir,
+                                         const char* bundle_data_dir);
+void ior_lexicon_store_free(IorLexiconStoreC* store);
+int32_t ior_lexicon_store_reload(IorLexiconStoreC* store);
+const char* ior_lexicon_store_path(const IorLexiconStoreC* store);
+const char* ior_lexicon_store_last_error(const IorLexiconStoreC* store);
+uint32_t ior_lexicon_store_count(const IorLexiconStoreC* store);
+const char* ior_lexicon_store_list_tsv(IorLexiconStoreC* store,
+                                       const char* query, const char* tag);
+const char* ior_lexicon_store_tags(IorLexiconStoreC* store);
+const char* ior_lexicon_store_stats(IorLexiconStoreC* store);
+const char* ior_lexicon_store_annotate(IorLexiconStoreC* store,
+                                       const char* term);
+int32_t ior_lexicon_store_upsert(IorLexiconStoreC* store, const char* term,
+                                 const char* pinyins_pipe,
+                                 const char* aliases_pipe,
+                                 const char* tags_pipe,
+                                 const char* description, uint32_t priority,
+                                 const char* flags_csv);
+int32_t ior_lexicon_store_update(IorLexiconStoreC* store, const char* old_term,
+                                 const char* new_term,
+                                 const char* pinyins_pipe,
+                                 const char* aliases_pipe,
+                                 const char* tags_pipe,
+                                 const char* description, uint32_t priority,
+                                 const char* flags_csv);
+int32_t ior_lexicon_store_remove(IorLexiconStoreC* store, const char* term);
+int32_t ior_lexicon_store_set_enabled(IorLexiconStoreC* store, const char* term,
+                                      uint32_t enabled);
+int32_t ior_lexicon_store_add_alias(IorLexiconStoreC* store, const char* term,
+                                    const char* alias);
+int32_t ior_lexicon_store_register_misheard(IorLexiconStoreC* store,
+                                            const char* term,
+                                            const char* misheard,
+                                            const char* description);
+const char* ior_lexicon_store_import_text(IorLexiconStoreC* store,
+                                          const char* raw_text,
+                                          const char* strategy,
+                                          const char* default_tag,
+                                          uint32_t default_priority,
+                                          uint32_t dry_run);
+const char* ior_lexicon_store_recommendations(IorLexiconStoreC* store,
+                                              uint32_t min_freq);
+
+int32_t ior_engine_reload_lexicon(IorEngineC* engine);
+int32_t ior_engine_sync_lexicon(IorEngineC* engine);
+const char* ior_engine_lexicon_path(const IorEngineC* engine);
+const char* ior_engine_lexicon_last_error(const IorEngineC* engine);
+uint32_t ior_engine_lexicon_count(const IorEngineC* engine);
+const char* ior_engine_lexicon_list_tsv(IorEngineC* engine, const char* query,
+                                        const char* tag);
+const char* ior_engine_lexicon_tags(IorEngineC* engine);
+const char* ior_engine_lexicon_stats(IorEngineC* engine);
+const char* ior_engine_lexicon_annotate(IorEngineC* engine, const char* term);
+int32_t ior_engine_lexicon_upsert(IorEngineC* engine, const char* term,
+                                  const char* pinyins_pipe,
+                                  const char* aliases_pipe,
+                                  const char* tags_pipe,
+                                  const char* description, uint32_t priority,
+                                  const char* flags_csv);
+int32_t ior_engine_lexicon_update(IorEngineC* engine, const char* old_term,
+                                  const char* new_term,
+                                  const char* pinyins_pipe,
+                                  const char* aliases_pipe,
+                                  const char* tags_pipe,
+                                  const char* description, uint32_t priority,
+                                  const char* flags_csv);
+int32_t ior_engine_lexicon_remove(IorEngineC* engine, const char* term);
+int32_t ior_engine_lexicon_set_enabled(IorEngineC* engine, const char* term,
+                                       uint32_t enabled);
+const char* ior_engine_lexicon_recommendations(IorEngineC* engine,
+                                               uint32_t min_freq);
+int32_t ior_engine_lexicon_register_misheard(IorEngineC* engine,
+                                             const char* term,
+                                             const char* misheard,
+                                             const char* description);
+const char* ior_engine_lexicon_import_text(IorEngineC* engine,
+                                           const char* raw_text,
+                                           const char* strategy,
+                                           const char* default_tag,
+                                           uint32_t default_priority,
+                                           uint32_t dry_run);
 
 #ifdef __cplusplus
 } // extern "C"

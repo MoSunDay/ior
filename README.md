@@ -26,8 +26,8 @@ macOS:  应用 (Cocoa / 终端 / Electron) ──► IMK ──► Swift 薄壳 
 
 | crate / 目录 | 职责 |
 |--------------|------|
-| `engine-core` | 纯 Rust 引擎：拼音切分、词库、词级/整句 beam 解码、用户自学习（无 UI、headless 可测） |
-| `dict-tools` | 独立词库工具链：TSV / rime `dict.yaml` ↔ `.ior` v2，build/inspect/export/merge/compile/validate/train；`compile --simplify` 用 vendored OpenCC t2s 表输出简体 |
+| `engine-core` | 纯 Rust 引擎：拼音切分、多层 `.ior` 词库、统一个人词库（`lexicon` / 自动注音 / 语义合并 / 语音确定性纠偏 `voice_correct` / `lexicon_rag`）、整句 beam 解码与自动造词 |
+| `dict-tools` | 独立词库工具链：TSV / rime `dict.yaml` ↔ `.ior` v2；`build/inspect/export/merge/compile/validate/train/bundle/import` 及个人词库 CLI `lex`（含 `alias`/`recommend`/`merge`/`backup`/`restore`） |
 | `ior-config` | 零依赖极简 TOML 子集 + 配置 schema/default/patch/校验 |
 | `ior-ffi` (`ior_engine`) | **跨平台共享运行时 + 统一宿主控制器 + C ABI v3**（staticlib/cdylib + `include/ior_engine.h`），被 Linux 与 macOS 双端共同链接 |
 | `fcitx5-ior` (`fcitx5-addon`) | Linux fcitx5 薄 C++ 壳（`ioraddon.cpp` + `voice_panel.cpp` + `config_ui.cpp`）+ 兼容 re-export |
@@ -53,8 +53,23 @@ cargo run -p dict-tools -- export /tmp/extra.ior /tmp/extra-back.tsv
 cargo run -p dict-tools -- merge  /tmp/extra.ior /tmp/extra.ior -o /tmp/merged.ior
 cargo run -p dict-tools -- --help
 
-# 全量词库：安装入库的预编译 core.ior / core.gram（--user 装到用户目录）
-scripts/install-core-dict.sh
+# 全量词库：安装入库的预编译 core.ior / core.gram 与领域词包（--user 装到用户目录）
+scripts/install-core-dict.sh --with-domains --user
+
+# 个人词库 CLI（可查看、可原地修改/改名、0600 原子落盘并实时热生效，拼音 + 语音共享）
+scripts/ior-lex add 仙盟问道 --alias 先蒙问道 --desc "全 Rust 仙侠回合制 MMO" --pin
+scripts/ior-lex alias Opencoder 欧鹏扣德 --desc "多节点 AI Agent 编排控制台"
+scripts/ior-lex list
+scripts/ior-lex edit Opencoder --desc "多节点编排控制台"
+scripts/ior-lex recommend --promote       # 高频自学习词转正至拼音+语音个人词库
+scripts/ior-lex merge remote.tsv --base base.tsv  # 跨设备三向安全合并
+scripts/ior-lex backup ~/ior-backup.bundle --include-config  # 无凭证备份（自动剥离 API Key）
+
+# 图形化管理页 / 快捷录词弹窗 / 语音误听快修 / 本地语料掘词
+scripts/ior-settings --page lexicon
+scripts/ior-settings --quick-add
+scripts/ior-settings --fix-voice
+scripts/ior-mine ~/notes --apply --interactive
 
 # 本地 SenseVoice 模型（可选，V1.5；未装时 auto 仍走 node02 远端）
 scripts/download_models.sh --sensevoice
@@ -143,6 +158,13 @@ an_ang = true
 # ctrl+1 开关 LLM 润色（未开启则全程不调用 LLM）；Esc / 失焦取消，不上屏、
 # 不落盘。示例走现网 node02:vLLM Qwen3-ASR-1.7B + node04 llama.cpp 润色；装好本地 SenseVoice 后可用
 # engine="auto" 本地优先
+[dict]                    # 多层 .ior 词包叠加与个人词库开关
+layers = ["core.ior", "domain-it-ai.ior", "domain-office.ior"]
+extra_dirs = []
+personal_lexicon = true   # 个人词库 lexicon.tsv（免衰减、可查看/修改、250ms 自动同步 + D-Bus 实时生效）
+auto_learn_sentence = true
+quick_add_hotkey = "ctrl+alt+w"   # 快捷录词热键（"none" 关闭）
+
 [voice]
 enabled = true            # false 时热键完全透传
 hotkey = "ctrl+grave"     # 第一次按开始，第二次按结束并上屏；"none" 关闭热键
@@ -153,6 +175,7 @@ sample_rate = 16000
 max_duration_ms = 60000   # 单次上限，到点自动结束并进入最终轮
 live = true               # 实时预览转写（润色开启时含润色结果），默认开
 live_interval_ms = 2000   # live 预览节奏，500..=10000 ms
+lexicon_correction = true # 开箱启用纯 Rust 拼音/模糊音/别名确定性纠偏（无 LLM 亦生效）
 
 [voice.asr]               # 本地引擎链：auto = 本地 SenseVoice → 远端兜底
 engine = "remote"         # auto | sensevoice | remote（remote 固定走远端，不试本地）
@@ -170,6 +193,8 @@ language = "zh"           # ISO 639-1 语言提示；留空或 "auto" = 请求�
 timeout_ms = 15000        # 单次转写的整体预算（连接 + 响应体一起计），默认 15000；live 预览轮压到 ≤ max(3×live_interval_ms, 2000)
 api_key = ""              # 可直接写密钥（空 = 不用）；非空时优先于 api_key_env，只放本地文件
 api_key_env = "IOR_ASR_API_KEY"  # 密钥环境变量名；无鉴权内网则不设该变量
+hotwords_mode = "auto"    # auto（Fun-ASR 发 hotwords，严禁向 Qwen3-ASR prompt 盲塞防回显）| hotwords | prompt | off
+hotwords_max_count = 50   # 最多发送热词条数（0..=500）
 
 [llm]                     # 润色（OpenAI 兼容 chat/completions），默认开；失败降级为原文转写
 enabled = true            # false 时 ctrl+1 无效、面板无润色提示
@@ -181,7 +206,9 @@ api_key_env = "IOR_LLM_API_KEY"  # 无鉴权内网则不设该环境变量
 timeout_ms = 30000        # 润色超时，100..=600000
 max_tokens = 512          # 润色上限，16..=8192
 disable_thinking = true   # 思考模型：加 chat_template_kwargs.enable_thinking=false
-system_prompt = ""        # 留空用内置润色提示词（纯润色：不作答、不臆造、只输出文本）
+system_prompt = ""        # 留空用内置润色提示词（支持 {{LEXICON}} 占位符动态注入个人词库语境）
+lexicon_max_entries = 24  # Lexicon-RAG 单次最多注入条数（0..=100）
+lexicon_max_chars = 1200  # Lexicon-RAG 单次最多注入字符数（0..=8000）
 ```
 
 本地模型是可选的：未安装时 `engine = "auto"` 仍只走远端，现有用户行为
@@ -229,9 +256,10 @@ Debug 输出与 `voice-doctor.sh` 只报已设/未设、从不回显。能用环
 | **M0 ✅ 完成** | 骨架 + 薄壳 + 词级转换打通，GTK/Qt/XIM 三前端实测通过（2026-10-31） |
 | **M1 ✅ 完成** | `.ior` v2 + engine-core 加载/多词典叠加；luna + essay preset 经 OpenCC t2s 后 427,661 简体词条 / 9.4 MB，真机验证通过 |
 | **M2a ✅ 完成** | 查询侧模糊音/简拼 + 自然碼/小鶴/微軟三套内置双拼，`config.toml` 可选 |
-| M2b 🟡 词表模型可用 | `.gram` trigram + beam + bench/互锁 ✅；安装脚本训练/安装 `core.gram`，addon 启动加载，整句真机通过；真实语料模型与准确率基线待做 |
-| M3 🟡 部分 | 用户词典持久化（append-log+snapshot、时间衰减、TSV 备份）✅ 真机实测；选词即学习即落盘（键盘/点选四路）；候选窗 🗑 删除自造词 ✅；整句自动造词待实现 |
-| M3.5 🟡 部分 | `ior-config` TOML/schema/patch + 启动映射 ✅；switches/punct 生效、热重载、配置 UI 待做 |
+| **M2b ✅ 完成** | `.gram` trigram + beam + 现代词库扩容（`core.ior` 608,480 keys / 689,480 词条 + `domain-it-ai.ior` / `domain-office.ior` + 重训 `core.gram` 6.43 MiB）；现代整句字准确率 98.0% |
+| **M3 ✅ 完成** | 用户词典持久化（append-log+snapshot、30 天衰减）、候选窗 🗑 删词 + 📌 固定转正、整句自动造词过滤与高频未登录词推荐（`recommend_promotions`） |
+| **M3.5 ✅ 完成** | `ior-config` 全节配置 + 多层 `[dict]` 热重载 + Linux GTK3 / macOS IMK 双端设置窗（模型配置 + 个人词库与词包，0600 原子保存即时热生效） |
+| **个人词库与语音语义理解 ✅ 完成** | 统一个人词库 `lexicon.tsv`（可查看/原地修改含改名/双通道实时热生效）+ 离线自动注音 + `ior-lex` / 快捷键快录 / 离线语料掘词 `ior-mine` + 引擎感知 ASR 热词 + 纯 Rust 确定性同音/模糊音/别名纠偏（<1ms）+ LLM 润色 Lexicon-RAG（`node04` 实测专词召回 38/38 = 100%、负样本 0 幻觉、Δp95 +115.6 ms，见 `docs/LEXICON-RAG-EVAL.md`）+ 隐私优先纠错反哺 + 三向合并与无凭证备份恢复 |
 | M4 🟡 部分 | 分页/标点/Shift 中英/FFI v2 ✅ 真机实测；以词定字/符号面板/per-IC/状态区/联想待做 |
 | M4+/M5 | 编译期简体（OpenCC t2s）✅、评测体系（CI 门禁）✅；运行时简繁切换、反查与码表方案为 backlog |
 | 二期 V1 ✅ 远端先行 | 按键说话→采集→远端 Qwen3-ASR 转写：voice crate、FFI 语音符号、C++ 热键/轮询/上屏；现网部署见 `docs/NODE04-DEPLOY.md` |

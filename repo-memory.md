@@ -1,4 +1,4 @@
-最后验证：2026-12-09 ·（V1.8 语音交互深度审查修复 + 全量真机验收通过：cargo test --workspace 525 项全绿、fmt/clippy/行数门禁 OK、cmake 壳构建并安装、fcitx5 已重启、`voice-doctor.sh --full` 0 failing、宿主直驱 4 句语料 39 PASS / 关键词 6/6 + 43 s 长录音 34 PASS、真机 GUI E2E C01–C20 + D01/D02 + terminator-rust XIM T0–T2 共 27/27 PASS）
+最后验证：2026-12-12 ·（个人词库、现代词库扩容、语音热词/确定性纠偏、LLM Lexicon-RAG 语义理解、纠错反哺、Linux/macOS 双端 UI 与跨设备三向合并/无凭证备份 24/24 全链路验收通过：cargo test --workspace 638 项全绿、fmt/clippy/行数门禁 OK、ior-bench 100k 编译 95.1 ms / 查询 P99 0.425 µs、CMake libior.so 构建通过、`voice-doctor.sh --full` 42/42 PASS 0 failing、node04 Lexicon-RAG 专词召回 38/38=100% 负样本 0 幻觉 Δp95 +115.6 ms、macOS 12 Swift / 65 C ABI 符号对齐校验通过）
 
 # ior 仓库记忆
 
@@ -10,18 +10,20 @@
 ## 组件地图（crates/，9 个 workspace 成员，见 Cargo.toml）
 | crate | 职责 | 关键源 |
 |-------|------|--------|
-| engine-core | 纯 Rust 引擎：拼音切分 / 词库 / 词级+整句 beam 解码 / 用户自学习 | src/{segmenter,decoder,beam_search,session,user_dict,punct,width}.rs |
-| dict-tools | 词库工具链 CLI：TSV / rime dict.yaml ↔ `.ior` v2；build/inspect/export/merge/compile/validate/train | src/{cli,format,gram,simplify,preset}.rs |
-| ior-config | 零依赖 TOML 子集解析 + schema/default/patch | src/{parser,schema,model,patch}.rs |
-| fcitx5-addon | C ABI 桥 v3（staticlib+cdylib）+ C++ 薄壳接入 fcitx5；`src/voice/` 为语音会话运行时（state/worker/live/settings，点按开关） | src/ffi*.rs（5 个）、src/engine_state.rs、src/voice/{mod,worker,live,settings}.rs、cpp/{ioraddon,voice_keys}.cpp |
+| engine-core | 纯 Rust 引擎：拼音切分 / 多层 `.ior` 词库 / 个人词库（`lexicon`/`lexicon_store`/`annotator`/`lexicon_import`/`voice_correct`/`lexicon_rag`）/ 整句 beam 解码与自动造词 | src/{segmenter,decoder,beam_search,session,user_dict,lexicon,voice_correct,lexicon_rag,annotator}.rs |
+| dict-tools | 词库工具链 CLI：TSV / rime dict.yaml ↔ `.ior` v2；`build/inspect/export/merge/compile/validate/train/bundle/import` 及个人词库 `lex` 子命令族（含 `alias`/`recommend`/`merge`/`backup`/`restore`） | src/{cli,format,gram,simplify,preset,bundle,import_cmd,lex_cmd}.rs |
+| ior-config | 零依赖 TOML 子集解析 + schema/default/patch（含 `[dict]`、`[asr].hotwords_*`、`[voice].lexicon_correction`、`[llm].lexicon_max_*`） | src/{parser,schema,model,patch}.rs |
+| ior-ffi | **跨平台共享运行时 + 统一宿主控制器 + C ABI v3**（staticlib+cdylib + `include/ior_engine.h`），Linux fcitx5 与 macOS IMK 双端共用；含 `lexicon_store`（0600 + 250ms 热同步）与 `voice/lexicon_snapshot`（无锁 `Arc` 热替换） | src/ffi*.rs、src/{engine_state,host_keys,host_panel,config_store,lexicon_store}.rs、src/voice/{mod,worker,live,settings,lexicon_snapshot}.rs |
+| fcitx5-addon | Linux fcitx5 C++ 薄壳（`cpp/{ioraddon,voice_panel,config_ui}.cpp`）+ 独立 GTK3 设置/词库管理 UI（`scripts/ior-settings`、`ior_lexicon_*.py`、`ior_quick_add.py`） | cpp/{ioraddon,voice_panel,config_ui}.cpp、cpp/CMakeLists.txt |
+| macos-imk | macOS 原生 InputMethodKit Swift 薄壳（`ior.app`：`NSTabView` 双标签设置窗对齐模型配置与个人词库/词包） | Sources/{IorEngineHost,PreferencesWindow,LexiconBridge,LexiconSheets,LexiconPreferencesView}.swift |
 | voice | 语音：热键 / pw-record 采集 / WAV / 本地 SenseVoice（shell-out）/ 多引擎降级链 / 远端 OpenAI 兼容 ASR / `context::tail_chars` | src/{asr,capture,engine,sensevoice,temp_wav,hotkey,context}.rs |
 | net | 零依赖网络底座：http 客户端、multipart、极简 JSON 抽取、bearer 认证（`auth::Secret` 不打印密钥；`bearer_headers_for`：api_key 优先于 api_key_env） | src/{http,json,auth}.rs |
 | t2s | 繁→简汉字转换（vendored OpenCC 表，dict-tools 与 fcitx5-addon 语音路径共享） | src/lib.rs |
 | llm | chat 会话/消息模型 + 纯润色 system prompt（无光标上下文）+ OpenAI 兼容 chat-completions 客户端（流式最终轮、超时/max_tokens/live 预算） | src/{message,session,prompt,request,client,client_tests}.rs |
 | bench | 自研计时基准：编译/加载/查询/整句解码 | src/main.rs |
 
-- 数据：`data/dicts/`（预编译 `core.ior`+`core.gram` 已入库直接加载；`sample-extra.tsv` 冒烟用）、`data/double-pinyin/*.tsv`、`data/opencc/`（vendored t2s，Apache-2.0）。
-- 文档：`docs/NODE04-DEPLOY.md`（node04 部署 + 客户端配置）、`docs/ASR-MODEL-EVAL.md`（远端 ASR 选型：AISHELL-200 上 Qwen3-ASR-1.7B 保留为主、Fun-ASR-Nano 备选（只认 `hotwords`、Turing 需 fp32）、GLM-ASR-Nano 不推荐；基准脚本 `scripts/asr_cer_bench.py`；样本 / 结果 / 探针脚本及其语料与脚本副本备份在 node04 `/home/vllm/eval/asr-2026-12-06/`）、`docs/VOICE-E2E-V3.md`（语音 E2E 计划/清单/锚点/执行记录；`--with-terminator` 用私有 terminator-rust 实例验 XIM 链。注意：重启 fcitx5 会让已开着的 egui-winit 客户端的 XIM IC 永久失联，跑回归要先于 terminator-rust 迁移）；历史 M0/M1/M2/VOICE-VERIFY/NODE02/SENSEVOICE 验证文档已删除（相关约束沉淀在 README 与 cpp/README）。
+- 数据：`data/dicts/`（现代扩容 `core.ior` 608k keys + `core.gram` 6.43 MiB + MIT 领域词包 `domain-it-ai.ior`/`domain-office.ior`；`sample-extra.tsv` 冒烟用）、`data/double-pinyin/*.tsv`、`data/opencc/`（vendored t2s，Apache-2.0）。
+- 文档：`docs/NODE04-DEPLOY.md`、`docs/ASR-MODEL-EVAL.md`（含 Qwen3-ASR prompt 回显实证与 Fun-ASR/sherpa 热词边界）、`docs/LEXICON-RAG-EVAL.md`（node04 Qwen3.8-27B 34 句三档评测：38/38 专词 100% 召回、0/10 幻觉、Δp95 +115.6 ms）、`docs/VOICE-E2E-V3.md`（含 2026-12-12 个人词库 + 语音 C ABI 42/42 PASS 回归记录）。
 
 ## 架构与关键不变量（含证据）
 - **FFI ABI**：`ior_engine_abi_version()` 版本门禁；共 39 个 `ior_` extern "C" 符号（ffi.rs / ffi_userdict.rs / ffi_voice.rs / ffi_voice_polish.rs / ffi_width.rs；voice 17 个），改动须 Rust 与 `cpp/ioraddon.h` + `cpp/voice_keys.cpp` 双端同步；惯例为**纯增补**（不删不改签名）。`ior_engine_select` 语义：选中 span 候选时返回**空串**且状态 Editing（组句暂存，commit 推迟到整段组合上屏）——C++ 端须守卫空串勿清 preedit。

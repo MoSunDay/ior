@@ -22,7 +22,7 @@ use crate::ffi::keysym_to_char;
 use crate::host_panel;
 use crate::host_state::{
     self, ACT_CAPTURE_START, ACT_CAPTURE_STOP, ACT_CONSUMED, ACT_DELETE_CHANGED, ACT_FILTER_ONLY,
-    ACT_HINT_TIMER, ACT_SAVE_USERDB, ACT_UPDATE_UI, MODE_HINT_MS,
+    ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_QUICK_ADD, ACT_SAVE_USERDB, ACT_UPDATE_UI, MODE_HINT_MS,
 };
 use crate::keysym::{XK_ESCAPE, XK_SHIFT_L, XK_SHIFT_R};
 use crate::voice::{self, STATE_FINALIZING, STATE_RECORDING};
@@ -53,6 +53,9 @@ pub fn handle_key_event(
     if let Some(actions) = handle_voice_polish_key(engine, keysym, mods, is_release, is_repeat) {
         return actions;
     }
+    if let Some(actions) = handle_quick_add_hotkey(engine, keysym, mods, is_release, is_repeat) {
+        return actions;
+    }
 
     // Escape aborts an active voice session (recording, finalizing, or error).
     if keysym == XK_ESCAPE && !is_release && voice::phase(&engine.voice) != 0 {
@@ -64,12 +67,18 @@ pub fn handle_key_event(
         return actions;
     }
 
-    // One-shot delete mode ends on the first key press: Esc is consumed,
+    // One-shot delete or pin mode ends on the first key press: Esc is consumed,
     // all other keys fall through to normal processing.
     let mut prefix_actions = 0u32;
-    if engine.host.delete_mode && !is_release {
-        engine.host.delete_mode = false;
-        prefix_actions |= ACT_DELETE_CHANGED | ACT_UPDATE_UI;
+    if (engine.host.delete_mode || engine.host.pin_mode) && !is_release {
+        if engine.host.delete_mode {
+            engine.host.delete_mode = false;
+            prefix_actions |= ACT_DELETE_CHANGED | ACT_UPDATE_UI;
+        }
+        if engine.host.pin_mode {
+            engine.host.pin_mode = false;
+            prefix_actions |= ACT_PIN_CHANGED | ACT_UPDATE_UI;
+        }
         if keysym == XK_ESCAPE {
             engine.host.transient_hint.clear();
             let ui = host_panel::refresh_panel(engine);
@@ -191,6 +200,7 @@ fn handle_voice_hotkey(
         actions |= stop_host_capture(engine);
         voice::cancel(&mut engine.voice);
     } else {
+        crate::lexicon_store::sync_engine_lexicon(engine, true);
         let next = voice::start(&mut engine.voice, None, 0);
         if next == STATE_RECORDING && voice::uses_host_capture(&engine.voice) {
             engine.host.host_capture_active = true;
@@ -244,6 +254,31 @@ fn handle_voice_polish_key(
     actions |= host_panel::poll_voice(engine);
     actions |= host_panel::refresh_panel(engine);
     Some(actions)
+}
+
+fn handle_quick_add_hotkey(
+    engine: &mut IorEngine,
+    sym: u32,
+    mods: u32,
+    is_release: bool,
+    is_repeat: bool,
+) -> Option<u32> {
+    let (qa_sym, qa_mods) = engine.host.quick_add_hotkey;
+    if qa_sym == 0 || sym == 0 {
+        return None;
+    }
+    let norm_sym = if (b'A' as u32..=b'Z' as u32).contains(&sym) {
+        sym + 32
+    } else {
+        sym
+    };
+    if norm_sym != qa_sym || (mods & MOD_MASK) != qa_mods {
+        return None;
+    }
+    if is_release || is_repeat {
+        return Some(ACT_CONSUMED);
+    }
+    Some(ACT_CONSUMED | ACT_QUICK_ADD)
 }
 
 fn handle_shift_key(engine: &mut IorEngine, is_release: bool) -> u32 {

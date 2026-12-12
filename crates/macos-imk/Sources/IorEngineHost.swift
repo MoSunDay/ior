@@ -58,6 +58,11 @@ final class IorEngineHost {
         return ior_host_delete_mode(raw) != 0
     }
 
+    func pinMode() -> Bool {
+        guard let raw = raw else { return false }
+        return ior_host_pin_mode(raw) != 0
+    }
+
     func handleKey(_ key: TranslatedKey, controller: IorInputController, client: Any?) -> Bool {
         guard let raw = raw else { return false }
         setActiveController(controller)
@@ -87,6 +92,11 @@ final class IorEngineHost {
         applyActions(ior_host_toggle_delete_mode(raw), client: currentClient())
     }
 
+    func togglePinMode() {
+        guard let raw = raw else { return }
+        applyActions(ior_host_toggle_pin_mode(raw), client: currentClient())
+    }
+
     func toggleAsciiMode() {
         guard let raw = raw else { return }
         // Synthesize a clean Shift tap so pending preedit commits identically.
@@ -109,7 +119,7 @@ final class IorEngineHost {
         updateUI(client: currentClient())
     }
 
-    func openPreferences() {
+    func openPreferences(initialTab: Int = 0) {
         prefsWindow.onLoad = { [weak self] in self?.readModelConfig() ?? ModelConfigValues(
             asrEndpoint: "", asrModel: "", asrApiKey: "",
             llmEndpoint: "", llmModel: "", llmApiKey: "", llmSystemPrompt: ""
@@ -120,7 +130,13 @@ final class IorEngineHost {
         prefsWindow.onSave = { [weak self] values in
             self?.saveModelConfig(values) ?? -1
         }
-        prefsWindow.showAndPopulate()
+        if let raw = raw {
+            prefsWindow.lexiconActions = LexiconBridge.makeActions(raw: raw) { [weak self] in
+                guard let self = self else { return }
+                self.updateUI(client: self.currentClient())
+            }
+        }
+        prefsWindow.showAndPopulate(initialTab: initialTab)
     }
 
     private func readModelConfig() -> ModelConfigValues {
@@ -271,6 +287,15 @@ final class IorEngineHost {
         }
         if (actions & UInt32(IOR_HOST_ACT_SAVE_USERDB)) != 0 {
             _ = ior_host_save_default_userdb(raw)
+        }
+        if (actions & UInt32(IOR_HOST_ACT_QUICK_ADD)) != 0 {
+            if let raw = self.raw {
+                prefsWindow.lexiconActions = LexiconBridge.makeActions(raw: raw) { [weak self] in
+                    guard let self = self else { return }
+                    self.updateUI(client: self.currentClient())
+                }
+            }
+            prefsWindow.openQuickAddInLexiconTab()
         }
     }
 

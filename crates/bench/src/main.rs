@@ -13,6 +13,7 @@
 //! Timing uses `std::time::Instant` with median-of-runs / percentile
 //! statistics; there are no external dependencies (no criterion).
 
+mod modern_sentence;
 mod sentence;
 mod synth;
 
@@ -27,6 +28,9 @@ ior-bench: hand-timed performance scenarios for the dictionary stack
 
 USAGE:
     ior-bench [--help]
+    ior-bench --dict <path.ior>   benchmark cold-load and lookup on a real .ior file
+    ior-bench --sentence <gram> <dict1.ior> [dict2.ior ...]
+                                  benchmark modern whole-sentence decode accuracy & latency
 
 OPTIONS:
     -h, --help    print this help and exit
@@ -68,6 +72,33 @@ fn main() {
             println!("{USAGE}");
             return;
         }
+        Some("--dict") => {
+            let Some(path) = args.get(1) else {
+                eprintln!("ior-bench: --dict requires a file path");
+                std::process::exit(2);
+            };
+            bench_real_dict(path);
+            return;
+        }
+        Some("--sentence") => {
+            if args.len() < 3 {
+                eprintln!("ior-bench: --sentence requires <gram> <dict1.ior> [dict2.ior ...]");
+                std::process::exit(2);
+            }
+            let gram = std::path::Path::new(&args[1]);
+            let dicts: Vec<&std::path::Path> = args[2..].iter().map(std::path::Path::new).collect();
+            match modern_sentence::run_suite(&dicts, gram) {
+                Ok(report) => {
+                    println!("modern whole-sentence benchmark ({})", gram.display());
+                    print_rows(&report.rows);
+                }
+                Err(err) => {
+                    eprintln!("ior-bench: {err}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
         Some(other) => {
             eprintln!("ior-bench: unknown argument '{other}' (try --help)");
             std::process::exit(2);
@@ -77,7 +108,15 @@ fn main() {
     let (load, dict, bytes) = scenario_load(&compile.output_bytes);
     let decode = scenario_decode(&dict);
     let sentence = sentence::scenario();
-    print_report(&compile.rows, &load, &decode, &sentence, &bytes);
+    let modern = modern_sentence::default_repo_scenario();
+    print_report(
+        &compile.rows,
+        &load,
+        &decode,
+        &sentence,
+        modern.as_deref(),
+        &bytes,
+    );
 }
 
 /// One scenario's report rows plus artifacts later scenarios consume.
@@ -271,6 +310,7 @@ fn print_report(
     load: &LoadOutcome,
     decode: &[Vec<(String, String)>],
     sentence: &[(String, String)],
+    modern: Option<&[(String, String)]>,
     bytes: &[u8],
 ) {
     println!("ior-bench  (std-only timing, medians/percentiles over Instant)");
@@ -291,6 +331,61 @@ fn print_report(
     println!();
     println!("[4] P2/M2b sentence decode - beam search with a dict-tools .gram model");
     print_rows(sentence);
+    if let Some(modern_rows) = modern {
+        println!();
+        println!("[5] Modern whole-sentence decode (real core.ior + domains + core.gram)");
+        print_rows(modern_rows);
+    }
+}
+
+/// Benchmarks cold load, lazy secondary index init, and lookup on a real `.ior`.
+fn bench_real_dict(path: &str) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("ior-bench: cannot read '{path}': {e}");
+        std::process::exit(2);
+    });
+    let mut load_secs = Vec::with_capacity(LOAD_RUNS);
+    let mut dict = Dictionary::from_ior_bytes(&bytes).expect("valid .ior");
+    for _ in 0..LOAD_RUNS {
+        let (secs, loaded) = timed(|| Dictionary::from_ior_bytes(&bytes));
+        load_secs.push(secs);
+        dict = loaded.expect("valid .ior");
+    }
+    let (init_secs, _) = timed(|| dict.lookup_initials("nh", 10));
+    let (pref_secs, _) = timed(|| dict.lookup_prefix("nih", 10));
+    let entries: usize = dict.iter().map(|(_, v)| v.len()).sum();
+    let median_load = synth::median(&load_secs);
+    println!("real dict: {path}");
+    print_rows(&[
+        (
+            "file size".into(),
+            format!(
+                "{} bytes ({:.2} MiB)",
+                bytes.len(),
+                bytes.len() as f64 / (1024.0 * 1024.0)
+            ),
+        ),
+        (
+            "keys / entries".into(),
+            format!("{} keys / {} entries", dict.len(), entries),
+        ),
+        (
+            format!("cold load (median of {LOAD_RUNS})"),
+            format!(
+                "{} ms  (target < 150 ms: {})",
+                synth::millis(median_load),
+                verdict(median_load < 0.150)
+            ),
+        ),
+        (
+            "first lookup_initials".into(),
+            synth::millis(init_secs) + " ms",
+        ),
+        (
+            "first lookup_prefix".into(),
+            synth::millis(pref_secs) + " ms",
+        ),
+    ]);
 }
 
 /// Print one `label | value` table with aligned columns.

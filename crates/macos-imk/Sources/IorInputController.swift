@@ -50,9 +50,18 @@ final class IorInputController: IMKInputController {
         deleteItem.state = IorEngineHost.shared.deleteMode() ? .on : .off
         menu.addItem(deleteItem)
 
+        let pinItem = NSMenuItem(title: "固定候选到个人词库 / Pin word", action: #selector(onTogglePinMode(_:)), keyEquivalent: "")
+        pinItem.target = self
+        pinItem.state = IorEngineHost.shared.pinMode() ? .on : .off
+        menu.addItem(pinItem)
+
         menu.addItem(NSMenuItem.separator())
 
-        let prefsItem = NSMenuItem(title: "模型与提示词设置 / Settings…", action: #selector(onOpenPreferences(_:)), keyEquivalent: "")
+        let lexItem = NSMenuItem(title: "个人词库与词包 / Personal Lexicon…", action: #selector(onOpenLexicon(_:)), keyEquivalent: "")
+        lexItem.target = self
+        menu.addItem(lexItem)
+
+        let prefsItem = NSMenuItem(title: "模型与润色设置 / Settings…", action: #selector(onOpenPreferences(_:)), keyEquivalent: "")
         prefsItem.target = self
         menu.addItem(prefsItem)
 
@@ -79,8 +88,16 @@ final class IorInputController: IMKInputController {
         IorEngineHost.shared.toggleDeleteMode()
     }
 
+    @objc private func onTogglePinMode(_ sender: Any?) {
+        IorEngineHost.shared.togglePinMode()
+    }
+
+    @objc private func onOpenLexicon(_ sender: Any?) {
+        IorEngineHost.shared.openPreferences(initialTab: 1)
+    }
+
     @objc private func onOpenPreferences(_ sender: Any?) {
-        IorEngineHost.shared.openPreferences()
+        IorEngineHost.shared.openPreferences(initialTab: 0)
     }
 
     @objc private func onReloadConfig(_ sender: Any?) {

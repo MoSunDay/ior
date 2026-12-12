@@ -25,6 +25,8 @@ pub const ACT_CAPTURE_START: u32 = 1 << 7;
 pub const ACT_CAPTURE_STOP: u32 = 1 << 8;
 pub const ACT_WIDTH_CHANGED: u32 = 1 << 9;
 pub const ACT_DELETE_CHANGED: u32 = 1 << 10;
+pub const ACT_QUICK_ADD: u32 = 1 << 11;
+pub const ACT_PIN_CHANGED: u32 = 1 << 12;
 
 /// Default transient hint duration (1s for mode toggles / delete feedback).
 pub const MODE_HINT_MS: u32 = 1_000;
@@ -53,6 +55,10 @@ pub struct HostState {
     pub hint_duration_ms: u32,
     /// One-shot "delete learned word" mode.
     pub delete_mode: bool,
+    /// One-shot "pin candidate to personal lexicon" mode (exempt from decay).
+    pub pin_mode: bool,
+    /// Resolved `[dict].quick_add_hotkey` as `(keysym, mods)`; `(0, 0)` = disabled.
+    pub quick_add_hotkey: (u32, u32),
     /// Single-tap Shift toggle tracking.
     pub shift_down: bool,
     pub shift_used: bool,
@@ -85,6 +91,8 @@ pub fn new_host_state() -> HostState {
         transient_hint: String::new(),
         hint_duration_ms: 0,
         delete_mode: false,
+        pin_mode: false,
+        quick_add_hotkey: (0, 0),
         shift_down: false,
         shift_used: false,
         voice_hotkey_down: false,
@@ -159,4 +167,37 @@ pub fn save_default_userdb(engine: &IorEngine) -> i32 {
 
 pub(crate) fn empty_cstring() -> CString {
     CString::new("").expect("empty CString")
+}
+
+/// Resolves `[dict].quick_add_hotkey` into `(keysym, mods)` while enforcing
+/// conflict invariants: requires a non-Shift modifier (`Ctrl`/`Alt`/`Super`)
+/// and must not collide with `voice_hk` or `polish_hk`. Returns `(0, 0)` when
+/// disabled (`""` / `"none"`) or invalid/conflicting.
+pub fn resolve_quick_add_hotkey(
+    spec: &str,
+    voice_hk: (u32, u32),
+    polish_hk: (u32, u32),
+) -> (u32, u32) {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return (0, 0);
+    }
+    let Some(parsed) = ::voice::hotkey::parse_hotkey(trimmed) else {
+        eprintln!("ior: dict.quick_add_hotkey: invalid hotkey '{trimmed}', disabled");
+        return (0, 0);
+    };
+    let non_shift_mods =
+        ::voice::hotkey::MOD_CTRL | ::voice::hotkey::MOD_ALT | ::voice::hotkey::MOD_SUPER;
+    if (parsed.mods & non_shift_mods) == 0 {
+        eprintln!(
+            "ior: dict.quick_add_hotkey: '{trimmed}' must include ctrl/alt/super to avoid typing conflict, disabled"
+        );
+        return (0, 0);
+    }
+    let pair = (parsed.keysym, parsed.mods);
+    if (voice_hk.0 != 0 && pair == voice_hk) || (polish_hk.0 != 0 && pair == polish_hk) {
+        eprintln!("ior: dict.quick_add_hotkey: '{trimmed}' conflicts with voice hotkey, disabled");
+        return (0, 0);
+    }
+    pair
 }

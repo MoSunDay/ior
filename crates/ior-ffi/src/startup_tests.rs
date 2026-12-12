@@ -150,5 +150,107 @@ fn failing_sections_parse_from_dotted_paths() {
     assert_eq!(failing_section("llm.asr.model: x"), Some("llm".into()));
     assert_eq!(failing_section("llm.api_key_env: x"), Some("llm".into()));
     assert_eq!(failing_section("engine: x"), Some("engine".into()));
+    assert_eq!(failing_section("dict.layers: x"), Some("dict".into()));
     assert_eq!(failing_section(""), None);
+}
+
+fn make_ior_v2(groups: &[(&str, &[(&str, u32)])]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut value: u32) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                return;
+            }
+        }
+    }
+    let total: usize = groups.iter().map(|(_, v)| v.len()).sum();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"IORD");
+    out.push(2);
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(groups.len() as u32).to_le_bytes());
+    for &(key, vals) in groups {
+        varint(&mut out, key.len() as u32);
+        out.extend_from_slice(key.as_bytes());
+        varint(&mut out, vals.len() as u32);
+    }
+    for &(_, vals) in groups {
+        for &(hanzi, freq) in vals {
+            varint(&mut out, hanzi.len() as u32);
+            out.extend_from_slice(hanzi.as_bytes());
+            varint(&mut out, freq);
+        }
+    }
+    out
+}
+
+#[test]
+fn multi_layer_ior_overlays_sum_skip_corrupt_and_hot_reload() {
+    let dir = std::env::temp_dir().join(format!("ior-layers-test-{}", std::process::id()));
+    let extra = dir.join("extra");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&extra).expect("mkdir");
+
+    fs::write(
+        dir.join("core.ior"),
+        make_ior_v2(&[("ce'shi", &[("测试", 100)])]),
+    )
+    .expect("core");
+    fs::write(
+        extra.join("domain-ai.ior"),
+        make_ior_v2(&[
+            ("ce'shi", &[("测试", 50)]),
+            ("da'mo'xing", &[("大模型", 500)]),
+        ]),
+    )
+    .expect("domain");
+    fs::write(dir.join("broken.ior"), b"NOT_IORD").expect("broken");
+
+    let cfg_path = dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[dict]\nlayers = [\"core.ior\", \"broken.ior\", \"missing.ior\", \"domain-ai.ior\"]\n\
+             extra_dirs = [\"{}\"]\n",
+            extra.display()
+        ),
+    )
+    .expect("cfg");
+
+    let mut engine =
+        crate::engine_state::new_engine_with_dirs(Some(dir.clone()), Some(dir.clone()), None);
+    // Base + extra domain layer summed, corrupt & missing layers gracefully skipped.
+    assert_eq!(
+        engine.session.dict.lookup("ce'shi").unwrap()[0],
+        ("测试".to_string(), 150)
+    );
+    assert_eq!(
+        engine.session.dict.lookup("da'mo'xing").unwrap()[0],
+        ("大模型".to_string(), 500)
+    );
+
+    // Hot-reload drops domain-ai.ior without restarting engine.
+    fs::write(&cfg_path, "[dict]\nlayers = [\"core.ior\"]\n").expect("cfg2");
+    assert_eq!(crate::config_store::reload_config(&mut engine), 0);
+    assert!(engine.session.dict.lookup("da'mo'xing").is_none());
+    assert_eq!(
+        engine.session.dict.lookup("ce'shi").unwrap()[0],
+        ("测试".to_string(), 100)
+    );
+
+    // Broken [dict] section resets only [dict], preserving [engine].
+    let broken_cfg = write_config(
+        "bad-dict.toml",
+        "[engine]\npage_size = 7\n[dict]\nlayers = [\"\"]\n",
+    );
+    let salvaged = read_user_config(&broken_cfg).expect("salvaged");
+    assert_eq!(salvaged.engine.page_size, 7);
+    assert_eq!(salvaged.dict, user_config::Dict::default());
+    let _ = fs::remove_dir_all(broken_cfg.parent().expect("parent"));
+    let _ = fs::remove_dir_all(&dir);
 }

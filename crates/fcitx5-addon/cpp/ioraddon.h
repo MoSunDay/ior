@@ -66,6 +66,7 @@ private:
     ior::VoicePanelLayout voiceLayout_;
     fcitx::TrackableObjectReference<fcitx::InputContext> voiceLayoutIc_;
     bool hasVoiceLayout_ = false;
+    bool waylandFocusWarmup_ = false;
     fcitx::EventLoop* eventLoop_ = nullptr;
     fcitx::Instance* instance_ = nullptr;
     std::unique_ptr<fcitx::EventSourceTime> voicePollEvent_;
@@ -73,6 +74,7 @@ private:
     std::unique_ptr<fcitx::EventSourceTime> voiceErrorEvent_;
     std::unique_ptr<fcitx::SimpleAction> widthAction_;
     std::unique_ptr<fcitx::SimpleAction> deleteAction_;
+    std::unique_ptr<fcitx::SimpleAction> pinAction_;
     std::unique_ptr<fcitx::SimpleAction> settingsAction_;
 };
 

@@ -16,11 +16,27 @@
 //! engine-core itself never touches files: it only produces and consumes
 //! bytes; reading/writing them belongs to the host (addon) layer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use crate::annotator;
+use crate::dict::Dictionary;
+use crate::lexicon::{self, Lexicon};
 
 pub use crate::user_dict_store::{
     compact, export_tsv, from_snapshot, import_tsv, log_line, replay, to_snapshot, SNAPSHOT_HEADER,
 };
+
+/// Default minimum frequency before a self-learned phrase is recommended for
+/// promotion into the permanent personal lexicon.
+pub const DEFAULT_PROMOTE_MIN_FREQ: u32 = 3;
+
+/// One high-frequency self-learned unlogged phrase surfaced for promotion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionCandidate {
+    pub pinyin: String,
+    pub term: String,
+    pub freq: u32,
+}
 
 /// Learned `(hanzi, freq)` entries per normalized pinyin key,
 /// kept sorted by frequency descending (hanzi ascending on ties).
@@ -136,6 +152,67 @@ pub fn len(u: &UserDict) -> usize {
 /// True when nothing has been learned yet.
 pub fn is_empty(u: &UserDict) -> bool {
     u.entries.is_empty()
+}
+
+/// Pure analyzer returning high-frequency self-learned multi-character CJK
+/// words (`freq >= threshold`, 2–8 chars) not present in `static_dict` (for
+/// that pinyin) and not yet promoted into `lexicon`.
+///
+/// Passing `min_freq == 0` uses [`DEFAULT_PROMOTE_MIN_FREQ`] (`3`). Deduplicates
+/// by surface `term` (keeping the highest-frequency pinyin) and sorts by
+/// `freq` descending, then `term` ascending, then `pinyin` ascending.
+pub fn recommend_promotions(
+    user: &UserDict,
+    static_dict: &Dictionary,
+    lexicon: &Lexicon,
+    min_freq: u32,
+) -> Vec<PromotionCandidate> {
+    let threshold = if min_freq == 0 {
+        DEFAULT_PROMOTE_MIN_FREQ
+    } else {
+        min_freq
+    };
+    let mut best_by_term: BTreeMap<&str, (&str, u32)> = BTreeMap::new();
+    for (key, vals) in &user.entries {
+        let static_hits = static_dict.lookup(key);
+        for (hanzi, freq) in vals {
+            if *freq < threshold {
+                continue;
+            }
+            let chars = hanzi.chars().count();
+            if !(2..=8).contains(&chars) || !hanzi.chars().all(annotator::is_cjk_ideograph) {
+                continue;
+            }
+            if lexicon::get(lexicon, hanzi).is_some() {
+                continue;
+            }
+            if static_hits.is_some_and(|hits| hits.iter().any(|(h, _)| h == hanzi)) {
+                continue;
+            }
+            match best_by_term.get(hanzi.as_str()) {
+                Some(&(prev_key, prev_freq))
+                    if prev_freq > *freq || (prev_freq == *freq && prev_key <= key.as_str()) => {}
+                _ => {
+                    best_by_term.insert(hanzi.as_str(), (key.as_str(), *freq));
+                }
+            }
+        }
+    }
+    let mut out: Vec<PromotionCandidate> = best_by_term
+        .into_iter()
+        .map(|(term, (pinyin, freq))| PromotionCandidate {
+            pinyin: pinyin.to_string(),
+            term: term.to_string(),
+            freq,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.freq
+            .cmp(&a.freq)
+            .then_with(|| a.term.cmp(&b.term))
+            .then_with(|| a.pinyin.cmp(&b.pinyin))
+    });
+    out
 }
 
 /// Sorts one key's entries by the invariant order: frequency descending,

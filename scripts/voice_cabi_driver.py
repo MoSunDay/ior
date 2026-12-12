@@ -50,6 +50,7 @@ from voice_cabi_stubs import (authorization, start_asr_stub, start_llm_stub,
                               system_prompt, user_content)
 from voice_cabi_media import (direct_transcribe, ensure_wav, normalize_text,
                               write_replay_script)
+from voice_cabi_lexicon import check_personal_lexicon
 
 VOICE_SYMBOLS = (
     "ior_engine_voice_hotkey_keysym",
@@ -786,6 +787,12 @@ def run_checks(lib, args, wav, tmp):
     check_live(lib, args, wav, tmp, report)
     check_live_answer(lib, args, wav, tmp, report)
     check_final_streaming_preview(lib, args, wav, tmp, report)
+    check_personal_lexicon(
+        lib, args, wav, tmp, report,
+        engine_configured=engine_configured,
+        run_lifecycle=run_lifecycle,
+        polish_hotkey=POLISH_HOTKEY,
+    )
     if os.path.isdir(args.wav):
         check_corpus(lib, args, args.wav, tmp, report)
     return failed

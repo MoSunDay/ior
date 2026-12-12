@@ -7,15 +7,21 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const ATTEMPTS: u32 = 100;
 
-/// Writes `bytes` to a new process-unique file under the system temp dir.
+/// Writes `bytes` to a new process-unique `.wav` file under the system temp dir.
 /// On Unix the file is created with mode 0600; `create_new` refuses to
 /// follow a pre-existing file or symlink.
 pub fn write(bytes: &[u8]) -> io::Result<PathBuf> {
+    write_named("ior-sensevoice", "wav", bytes)
+}
+
+/// Writes `bytes` to a new mode-0600, process-unique temp file
+/// (`{prefix}-{pid}-{seq}.{ext}`), refusing pre-existing files and symlinks.
+pub(crate) fn write_named(prefix: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir();
     for _ in 0..ATTEMPTS {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("ior-sensevoice-{}-{seq}.wav", std::process::id()));
+        let path = dir.join(format!("{prefix}-{}-{seq}.{ext}", std::process::id()));
         match write_new(&path, bytes) {
             Ok(()) => return Ok(path),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -24,7 +30,7 @@ pub fn write(bytes: &[u8]) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "could not create a unique temp wav",
+        format!("could not create a unique temp .{ext} file"),
     ))
 }
 

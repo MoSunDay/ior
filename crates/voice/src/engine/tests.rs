@@ -27,6 +27,8 @@ fn remote(endpoint: &str) -> AsrSettings {
         api_key_env: "IOR_ASR_TEST_KEY".to_string(),
         language: "zh".to_string(),
         timeout_ms: 2_000,
+        hotwords_mode: asr::HotwordsMode::Auto,
+        hotwords_max_count: asr::DEFAULT_HOTWORDS_MAX_COUNT,
     }
 }
 
@@ -115,6 +117,7 @@ fn transcribe_best_falls_back_and_journals() {
         model_dir: dir.clone(),
         num_threads: 1,
         timeout_ms: 2_000,
+        hotwords_support: sherpa_hotwords::detect_model_support(&dir),
     });
     let result =
         transcribe_best_with_prompt(&chain, b"RIFF-stub", "上一句上下文").expect("remote fallback");
@@ -142,6 +145,7 @@ fn cancellation_between_engines_skips_the_remote_fallback() {
             model_dir: dir.clone(),
             num_threads: 1,
             timeout_ms: 2_000,
+            hotwords_support: sherpa_hotwords::detect_model_support(&dir),
         }),
         EngineConfig::Remote(remote(&format!(
             "http://127.0.0.1:{port}/v1/audio/transcriptions"
@@ -167,6 +171,7 @@ fn transcribe_best_reports_every_failure() {
         model_dir: dir.clone(),
         num_threads: 1,
         timeout_ms: 2_000,
+        hotwords_support: sherpa_hotwords::detect_model_support(&dir),
     })];
     let err = transcribe_best(&chain, b"RIFF-stub").unwrap_err();
     assert!(err.contains("all ASR engines failed"), "{err}");

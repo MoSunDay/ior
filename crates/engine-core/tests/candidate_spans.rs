@@ -65,11 +65,17 @@ fn partial_span_pick_stages_until_full_commit() {
     assert_eq!(s.raw, "hao");
     assert_eq!(s.staged, vec![("ni".to_string(), "你".to_string())]);
     assert_eq!(session::preedit(&s), "你hao");
-    // the remainder keeps decoding on its own; the final pick commits
-    // the composed string and learns it under the composed key
+    // the remainder keeps decoding on its own; picking a non-static-top-1
+    // combination (你 + 号 -> 你号) commits the composed string and learns it
+    // under the composed key (while existing static rank-1 words like 你好
+    // are intentionally not duplicated into user_dict).
+    let hao_idx = session::candidates(&s, 50)
+        .iter()
+        .position(|c| c.text == "号")
+        .expect("remainder candidate 号");
     assert_eq!(
-        process_key(&mut s, ' '),
-        ProcessResult::Committed("你好".to_string())
+        select_flat(&mut s, hao_idx),
+        ProcessResult::Committed("你号".to_string())
     );
     assert!(s.raw.is_empty() && s.staged.is_empty());
     // span key learned (resurfaces early next round)...
@@ -79,7 +85,7 @@ fn partial_span_pick_stages_until_full_commit() {
     // ...and so is the composed whole-word key
     assert!(user_dict::lookup(&s.user_dict, "ni'hao")
         .iter()
-        .any(|(h, _)| h == "你好"));
+        .any(|(h, _)| h == "你号"));
 }
 
 /// A typed `'` separator at the commit boundary is consumed with the

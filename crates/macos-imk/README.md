@@ -14,8 +14,12 @@
 | `Sources/AudioCapture.swift` | `AVAudioEngine` 原生麦克风采集并重采样为 16 kHz s16le mono PCM，处理 TCC 授权 |
 | `Sources/CaretLocator.swift` | 多屏 / 全屏 / Electron / 终端光标坐标计算与防溢出定位 |
 | `Sources/CandidatePanel.swift` | 自绘无焦点 `NSPanel`（preedit、aux 双行语音/错误/模式/删词提示、候选与页码、悬停与点击） |
-| `Sources/IorEngineHost.swift` | 进程内共享单实例 `IorEngineC*`、动作位分发、50 ms 轮询与 1 s / 8 s 定时器 |
-| `Sources/IorInputController.swift` | `IMKInputController` 入口与系统输入法菜单（中英/全半角/删词/重载配置/打开配置目录） |
+| `Sources/LexiconBridge.swift` | 纯函数/值类型 C ABI 个人词库与词包桥接（`ior_engine_lexicon_*` / `ior_engine_*_dict_*`） |
+| `Sources/LexiconSheets.swift` | 纯函数 AppKit 弹窗（增改含改名+自动注音、语音误听快修、批量导入导出、高频自学习推荐） |
+| `Sources/LexiconPreferencesView.swift` | 纯函数 AppKit「个人词库与词包」标签页布局、词条行渲染与 `.ior` 词包勾选区 |
+| `Sources/PreferencesWindow.swift` | 原生双标签设置窗（「模型与润色」+「个人词库与词包」，保存即刻热生效） |
+| `Sources/IorEngineHost.swift` | 进程内共享单实例 `IorEngineC*`、动作位分发（含快录与固定词条）、50 ms 轮询与 1 s / 8 s 定时器 |
+| `Sources/IorInputController.swift` | `IMKInputController` 入口与系统输入法菜单（中英/全半角/删词/固定候选/个人词库/设置/重载配置/打开配置目录） |
 | `Sources/main.swift` | `NSApplication` + `IMKServer` 启动与退出落盘 |
 
 ## 构建与安装
@@ -35,8 +39,9 @@ crates/macos-imk/scripts/build-macos.sh --universal
 ## 配置与数据路径
 
 - 配置文件：`~/Library/Application Support/ior/config.toml`（与 Linux 相同 schema，也兼容读取 `~/.config/ior/config.toml`）
+- 个人词库：`~/Library/Application Support/ior/lexicon.tsv`（`0600` 原子写，拼音 + 语音识别/润色共享，零重启热生效）
 - 用户自学习词典：`~/Library/Application Support/ior/userdb.tsv`
-- 预编译词库 / 语言模型：已打包进 `ior.app/Contents/Resources/{core.ior,core.gram}`；放到 `~/Library/Application Support/ior/` 可覆写
+- 预编译词库 / 领域词包 / 语言模型：已打包进 `ior.app/Contents/Resources/{core.ior,domain-*.ior,core.gram}`；放到 `~/Library/Application Support/ior/` 可覆写，并在「个人词库与词包」标签页勾选即时热重载
 - 本地 SenseVoice 模型：`~/Library/Application Support/ior/models/sensevoice-small/`（或 `scripts/download_models.sh --sensevoice`），自动探测 `PATH`、`/opt/homebrew/bin`、`/usr/local/bin` 中的 `sherpa-onnx-offline`
 
 ## macOS 权限与快捷键说明

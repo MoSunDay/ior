@@ -15,7 +15,7 @@ use ior_config as user_config;
 use crate::config_patch;
 use crate::engine_state::{self, IorEngine};
 use crate::paths;
-use crate::startup::{startup_user_config_from, to_engine_config};
+use crate::startup::{startup_dictionary_for, startup_user_config_from, to_engine_config};
 use crate::voice;
 
 /// Editable ASR + LLM fields exposed in Linux and macOS settings UIs.
@@ -55,6 +55,7 @@ pub struct ModelConfigBufs {
     pub llm_model: CString,
     pub llm_api_key: CString,
     pub llm_system_prompt: CString,
+    pub dict_layers: CString,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub fn model_config_bufs(cfg: &user_config::Config) -> ModelConfigBufs {
         llm_model: engine_state::to_cstring(&cfg.llm.model),
         llm_api_key: engine_state::to_cstring(&cfg.llm.api_key),
         llm_system_prompt: engine_state::to_cstring(prompt),
+        dict_layers: engine_state::to_cstring(&cfg.dict.layers.join("|")),
     }
 }
 
@@ -178,6 +180,7 @@ pub fn set_model_config(engine: &mut IorEngine, raw: &ModelConfig) -> i32 {
     voice::reload_settings(&mut engine.voice, settings);
     engine.model_config_bufs = model_config_bufs(&next_user);
     engine.user_config = next_user;
+    crate::lexicon_store::sync_voice_lexicon(engine);
     0
 }
 
@@ -192,10 +195,159 @@ pub fn reload_config(engine: &mut IorEngine) -> i32 {
     engine.session.dp_table = double_pinyin::builtin(eng_cfg.double_pinyin);
     engine.session.full_width = eng_cfg.full_width;
     engine.session.config = eng_cfg;
+    let dict_changed = fresh.dict.layers != engine.user_config.dict.layers
+        || fresh.dict.extra_dirs != engine.user_config.dict.extra_dirs;
+    if dict_changed {
+        engine.session.dict = startup_dictionary_for(&engine.paths, &fresh.dict);
+        engine.lexicon_annotator = None;
+        engine.voice_dict_arc = None;
+    }
     engine.model_config_bufs = model_config_bufs(&fresh);
+    engine.host.quick_add_hotkey = crate::host_state::resolve_quick_add_hotkey(
+        &fresh.dict.quick_add_hotkey,
+        voice::hotkey(&engine.voice),
+        voice::polish_hotkey(&engine.voice),
+    );
     engine.user_config = fresh;
+    let _ = crate::lexicon_store::reload_engine_lexicon(engine);
     engine_state::refresh(engine);
     0
+}
+
+/// Parses a `|`-separated `[dict].layers` list (deduplicated, order-preserving).
+pub fn parse_layers_pipe(raw: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for seg in raw.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+        if seg.chars().any(char::is_control) {
+            return Err(format!("dict.layers: invalid layer name `{seg}`"));
+        }
+        if !out.iter().any(|existing| existing == seg) {
+            out.push(seg.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err(
+            "dict.layers: at least one dictionary layer (e.g. core.ior) is required".into(),
+        );
+    }
+    Ok(out)
+}
+
+/// Validates and atomically persists `[dict].layers` to `path` with mode `0600`.
+pub fn save_dict_layers_to(path: &Path, layers: &[String]) -> Result<Vec<String>, ConfigSaveError> {
+    let clean = parse_layers_pipe(&layers.join("|")).map_err(ConfigSaveError::Invalid)?;
+    let mut probe = user_config::Table::new();
+    let mut dict_tbl = user_config::Table::new();
+    dict_tbl.insert(
+        "layers".into(),
+        user_config::Value::Array(clean.iter().cloned().map(user_config::Value::Str).collect()),
+    );
+    probe.insert("dict".into(), user_config::Value::Table(dict_tbl));
+    user_config::apply(&user_config::default_table(), &probe).map_err(ConfigSaveError::Invalid)?;
+
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(ConfigSaveError::Io(err.to_string())),
+    };
+    let updated =
+        config_patch::patch_dict_layers(&existing, &clean).map_err(ConfigSaveError::Io)?;
+    write_private_atomic(path, updated.as_bytes())
+        .map_err(|e| ConfigSaveError::Io(e.to_string()))?;
+    Ok(clean)
+}
+
+/// Persists `[dict].layers` (`|`-separated) and hot-reloads the live engine's
+/// multi-layer `.ior` dictionary + annotator + voice snapshot without restart.
+pub fn set_dict_layers(engine: &mut IorEngine, layers_pipe: &str) -> i32 {
+    let parsed = match parse_layers_pipe(layers_pipe) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("ior: config: {err}");
+            return 1;
+        }
+    };
+    if let Some(path) = paths::active_config_path(&engine.paths) {
+        match save_dict_layers_to(&path, &parsed) {
+            Ok(_) => {}
+            Err(ConfigSaveError::Invalid(err)) => {
+                eprintln!("ior: config: {err}");
+                return 1;
+            }
+            Err(ConfigSaveError::Io(err)) => {
+                eprintln!("ior: config: failed saving {}: {err}", path.display());
+                return 2;
+            }
+        }
+    }
+    engine.user_config.dict.layers = parsed;
+    engine.model_config_bufs = model_config_bufs(&engine.user_config);
+    engine.session.dict = startup_dictionary_for(&engine.paths, &engine.user_config.dict);
+    engine.lexicon_annotator = None;
+    engine.voice_dict_arc = None;
+    crate::lexicon_store::sync_voice_lexicon(engine);
+    engine_state::refresh(engine);
+    0
+}
+
+/// Discovers installed `*.ior` dictionary packs across `extra_dirs` and
+/// `resolved.data_dirs` (plus any configured layer missing on disk) and formats
+/// deterministic `name<TAB>size_bytes<TAB>enabled<TAB>path` lines.
+pub fn format_available_dict_packs(
+    resolved: &paths::RuntimePaths,
+    dict_cfg: &user_config::Dict,
+) -> String {
+    let dirs = crate::startup::build_dict_search_dirs(resolved, &dict_cfg.extra_dirs);
+    let mut found: std::collections::BTreeMap<String, (u64, String)> =
+        std::collections::BTreeMap::new();
+    for dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ior") || !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            found
+                .entry(name.to_string())
+                .or_insert_with(|| (size, path.display().to_string()));
+        }
+    }
+    for layer in &dict_cfg.layers {
+        let p = Path::new(layer);
+        if p.is_absolute() {
+            let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            found
+                .entry(layer.clone())
+                .or_insert_with(|| (size, p.display().to_string()));
+        } else {
+            found
+                .entry(layer.clone())
+                .or_insert_with(|| (0, String::new()));
+        }
+    }
+    let mut ordered: Vec<(String, u64, String)> = found
+        .into_iter()
+        .map(|(name, (size, path))| (name, size, path))
+        .collect();
+    ordered.sort_by(|a, b| {
+        let a_core = a.0 == "core.ior";
+        let b_core = b.0 == "core.ior";
+        b_core.cmp(&a_core).then_with(|| a.0.cmp(&b.0))
+    });
+    ordered
+        .into_iter()
+        .map(|(name, size, path)| {
+            let enabled = u32::from(dict_cfg.layers.iter().any(|l| l == &name));
+            format!("{name}\t{size}\t{enabled}\t{path}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

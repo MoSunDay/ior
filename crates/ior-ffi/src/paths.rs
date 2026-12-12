@@ -25,6 +25,8 @@ pub struct RuntimePaths {
     pub data_dirs: Vec<PathBuf>,
     /// Default location for `userdb.tsv` persistence.
     pub userdb_path: Option<PathBuf>,
+    /// Default location for personal `lexicon.tsv` persistence.
+    pub lexicon_path: Option<PathBuf>,
 }
 
 /// Platform environment snapshot for pure path resolution.
@@ -64,6 +66,7 @@ pub fn resolve_from_env(env: &PathEnv) -> RuntimePaths {
         config_candidates: config_candidates(env),
         data_dirs: data_dirs(env),
         userdb_path: userdb_path(env),
+        lexicon_path: lexicon_path(env),
     }
 }
 
@@ -182,16 +185,24 @@ fn data_dirs(env: &PathEnv) -> Vec<PathBuf> {
 }
 
 fn userdb_path(env: &PathEnv) -> Option<PathBuf> {
+    data_file_path(env, "userdb.tsv")
+}
+
+fn lexicon_path(env: &PathEnv) -> Option<PathBuf> {
+    data_file_path(env, "lexicon.tsv")
+}
+
+fn data_file_path(env: &PathEnv, filename: &str) -> Option<PathBuf> {
     if let Some(dir) = &env.ior_data_dir {
-        return Some(dir.join("userdb.tsv"));
+        return Some(dir.join(filename));
     }
     if env.is_macos {
         return env
             .home
             .as_ref()
-            .map(|h| macos_app_support(h).join("userdb.tsv"));
+            .map(|h| macos_app_support(h).join(filename));
     }
-    xdg_data_base(env).map(|base| base.join("fcitx5").join("ior").join("userdb.tsv"))
+    xdg_data_base(env).map(|base| base.join("fcitx5").join("ior").join(filename))
 }
 
 #[cfg(test)]
@@ -221,6 +232,10 @@ mod tests {
         assert_eq!(
             paths.userdb_path,
             Some(PathBuf::from("/xdg-data/fcitx5/ior/userdb.tsv"))
+        );
+        assert_eq!(
+            paths.lexicon_path,
+            Some(PathBuf::from("/xdg-data/fcitx5/ior/lexicon.tsv"))
         );
     }
 
@@ -256,6 +271,12 @@ mod tests {
                 "/Users/u/Library/Application Support/ior/userdb.tsv"
             ))
         );
+        assert_eq!(
+            paths.lexicon_path,
+            Some(PathBuf::from(
+                "/Users/u/Library/Application Support/ior/lexicon.tsv"
+            ))
+        );
     }
 
     #[test]
@@ -275,6 +296,10 @@ mod tests {
         assert_eq!(
             paths.userdb_path,
             Some(PathBuf::from("/custom/data/userdb.tsv"))
+        );
+        assert_eq!(
+            paths.lexicon_path,
+            Some(PathBuf::from("/custom/data/lexicon.tsv"))
         );
         assert_eq!(
             active_config_path(&paths),

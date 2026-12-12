@@ -75,6 +75,9 @@ pub struct EngineConfig {
     pub double_pinyin: DoublePinyin,
     /// Whether committing a candidate feeds the user dictionary.
     pub user_learning: bool,
+    /// Whether multi-span sentence compositions auto-form new phrases (2–8
+    /// pure CJK chars, no backspace noise, non-top-1 in static dict).
+    pub auto_learn_sentence: bool,
     /// Candidate page size (used by frontends, not by core decoding).
     pub page_size: usize,
     /// Keysym names frontends treat as paging-while-composing keys
@@ -106,6 +109,7 @@ impl Default for EngineConfig {
             fuzzy: FuzzyConfig::default(),
             double_pinyin: DoublePinyin::Off,
             user_learning: true,
+            auto_learn_sentence: true,
             page_size: 5,
             prev_page_keys: vec!["Page_Up".into(), "minus".into()],
             next_page_keys: vec!["Page_Down".into(), "equal".into()],

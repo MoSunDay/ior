@@ -10,6 +10,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::capture;
+use crate::sherpa_hotwords::{
+    self, HotwordSupport, SherpaHotwordEntry, DEFAULT_HOTWORDS_SCORE, DEFAULT_LOCAL_HOTWORDS_MAX,
+};
 use crate::temp_wav;
 use net::json;
 
@@ -65,6 +68,8 @@ pub struct SenseVoiceSettings {
     pub num_threads: u32,
     /// Wall-clock timeout for one CLI invocation, milliseconds.
     pub timeout_ms: u64,
+    /// Whether this model directory natively supports `--hotwords-file`.
+    pub hotwords_support: HotwordSupport,
 }
 
 /// Resolves raw knobs into a runnable engine, or `None` when either the
@@ -72,11 +77,13 @@ pub struct SenseVoiceSettings {
 pub fn resolve(config: &SenseVoiceConfig) -> Option<SenseVoiceSettings> {
     let model_dir = probe_model_dir(&config.model_dir)?;
     let argv = resolve_command(&config.command)?;
+    let hotwords_support = sherpa_hotwords::detect_model_support(&model_dir);
     Some(SenseVoiceSettings {
         argv,
         model_dir,
         num_threads: config.num_threads,
         timeout_ms: config.timeout_ms,
+        hotwords_support,
     })
 }
 
@@ -181,9 +188,21 @@ pub fn resolve_command(command: &str) -> Option<Vec<String>> {
     (!argv.is_empty()).then_some(argv)
 }
 
-/// Builds the exact CLI argv. Pure, so the flag order is pinned by a
-/// byte-exact test.
+/// Builds the exact CLI argv without hotword flags. Pure, so the flag order
+/// is pinned by a byte-exact test.
 pub fn build_argv(settings: &SenseVoiceSettings, wav_path: &Path) -> Vec<String> {
+    build_argv_with_hotwords(settings, wav_path, None, DEFAULT_HOTWORDS_SCORE)
+}
+
+/// Builds CLI argv, inserting `sherpa-onnx` hotwords flags before `wav_path`
+/// ONLY when `hotwords_file` is `Some` AND `settings.hotwords_support` is
+/// [`HotwordSupport::Supported`].
+pub fn build_argv_with_hotwords(
+    settings: &SenseVoiceSettings,
+    wav_path: &Path,
+    hotwords_file: Option<&Path>,
+    default_score: f32,
+) -> Vec<String> {
     let mut argv = settings.argv.clone();
     argv.push(format!(
         "--sense-voice-model={}",
@@ -194,23 +213,62 @@ pub fn build_argv(settings: &SenseVoiceSettings, wav_path: &Path) -> Vec<String>
         settings.model_dir.join(TOKENS_FILE).display()
     ));
     argv.push(format!("--num-threads={}", settings.num_threads));
+    if let Some(hw_path) = hotwords_file {
+        sherpa_hotwords::append_hotwords_argv(
+            &mut argv,
+            &settings.hotwords_support,
+            hw_path,
+            default_score,
+        );
+    }
     argv.push(wav_path.to_string_lossy().into_owned());
     argv
 }
 
-/// Runs one transcription. The WAV is staged in a mode-0600,
-/// process-unique temp file and removed best-effort afterwards; child
-/// stdout/stderr are drained on helper threads so a long token list can
-/// never deadlock the process while the timeout monitor waits.
+/// Runs one transcription without hotwords.
 pub fn transcribe(settings: &SenseVoiceSettings, wav: &[u8]) -> Result<String, String> {
+    transcribe_with_hotwords(settings, wav, &[])
+}
+
+/// Runs one local transcription with optional personal-lexicon hotwords.
+///
+/// The WAV (and optional hotwords file when `settings.hotwords_support` is
+/// supported) are staged in mode-0600, process-unique temp files and removed
+/// best-effort afterwards. Unsupported models (SenseVoice) skip hotword flags
+/// with zero errors.
+pub fn transcribe_with_hotwords(
+    settings: &SenseVoiceSettings,
+    wav: &[u8],
+    hotwords: &[SherpaHotwordEntry],
+) -> Result<String, String> {
     let wav_path = temp_wav::write(wav).map_err(|err| format!("sensevoice temp wav: {err}"))?;
-    let result = run_offline(settings, &wav_path);
+    let hw_path = if settings.hotwords_support.is_supported() && !hotwords.is_empty() {
+        let formatted = sherpa_hotwords::format_hotwords_file(hotwords, DEFAULT_LOCAL_HOTWORDS_MAX);
+        if formatted.is_empty() {
+            None
+        } else {
+            Some(
+                sherpa_hotwords::write_private_hotwords_file(&formatted)
+                    .map_err(|err| format!("sensevoice temp hotwords: {err}"))?,
+            )
+        }
+    } else {
+        None
+    };
+    let result = run_offline(settings, &wav_path, hw_path.as_deref());
     let _ = fs::remove_file(&wav_path);
+    if let Some(path) = hw_path {
+        let _ = fs::remove_file(&path);
+    }
     result
 }
 
-fn run_offline(settings: &SenseVoiceSettings, wav_path: &Path) -> Result<String, String> {
-    let argv = build_argv(settings, wav_path);
+fn run_offline(
+    settings: &SenseVoiceSettings,
+    wav_path: &Path,
+    hotwords_file: Option<&Path>,
+) -> Result<String, String> {
+    let argv = build_argv_with_hotwords(settings, wav_path, hotwords_file, DEFAULT_HOTWORDS_SCORE);
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())

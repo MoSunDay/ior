@@ -93,7 +93,7 @@ hotwords（即使传整段转写）后除「的」外全对；GLM say2 / say4 �
 
 | 模型 | `prompt` | `hotwords` |
 |------|----------|------------|
-| Qwen3-ASR-1.7B | 生效（vLLM ≥ 0.24） | 未单独验证 |
+| Qwen3-ASR-1.7B | 生效（vLLM ≥ 0.24，但静音/短音频会原样回显词表） | 2026-12-12 实测：HTTP 200 零报错、零 echo，但服务端忽略 |
 | Fun-ASR-Nano | 忽略 | 生效，无 echo |
 | GLM-ASR-Nano | 忽略 | 忽略 |
 
@@ -192,3 +192,26 @@ python3 $B/asr_cer_bench.py http://127.0.0.1:18001/v1/audio/transcriptions \
 - 并发与长期稳定性未压测（ior 同一时刻最多 1 个 live + 1 个最终请求）。
 - 200 条仍是小子集：去数字口径 Qwen 与 Fun-ASR 只差 7 个错字（31 vs 38），
   排序方向可信，数值会有波动。
+
+## 个人词库热词协议实测（2026-12-12，`node02:8000` `Qwen/Qwen3-ASR-1.7B`）
+
+在现网 `http://node02:8000/v1/audio/transcriptions` 上通过 `scripts/asr_cer_bench.py --hotwords-mode` 对 `hotwords` 与 `prompt` 注入 10–30 个个人专词做了对照验证（16 kHz 合成中文语音 + 1 s 静音探针）：
+
+| 场景 | baseline | `hotwords` 表单字段 | `prompt` 塞词表 |
+|------|----------|---------------------|-----------------|
+| 日常句（「今天天气很好，我们一起去公园散步吧。」） | 100% 准确，0 echo | HTTP 200，100% 准确，0 echo（字段被忽略） | HTTP 200，正常 |
+| 专词句（「请帮我打开仙盟问道查看今天的任务」） | 误听为「《仙门问道》」 | HTTP 200，仍为「《仙门问道》」（字段被忽略） | 纠正为「仙盟问道」，但耗时增至 ~1.0 s |
+| 1 s 静音探针 | 「嗯。」 | HTTP 200，「嗯。」（**0 echo**） | **原样吐出全部 10 个词表**（100% 回显幻觉） |
+
+### 客户端策略结论（已落入 `[asr].hotwords_mode` 与 `crates/voice/src/asr_hotwords.rs`）
+
+1. `[asr].hotwords_mode` 默认 `"auto"`（支持 `"auto"` / `"hotwords"` / `"prompt"` / `"off"`），`[asr].hotwords_max_count` 默认 `50`（上限 `500`）。
+2. **`"auto"` 引擎感知路由**：
+   - 当模型为 `Fun-ASR` / `Paraformer` 时自动透传 multipart `hotwords` 字段（前文已证实有效且零 echo）；
+   - 当模型为 `Qwen3-ASR` / `GLM-ASR` / 未知模型时**绝不往 `prompt` 盲塞词表**，彻底消除静音/短音频回显风险，专词识别由后续确定性拼音纠偏（`voice_corrector`）与 LLM 润色（Lexicon-RAG）兜底；
+   - 仅当用户在自建 Whisper 类服务上显式设置 `hotwords_mode = "prompt"` 或 `"hotwords"` 时才强制透传。
+
+### 本地 `sherpa-onnx-offline` 热词支持边界（04-2）
+
+- **Transducer / Zipformer 模型**（目录含 `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx`）：原生支持 `--decoding-method=modified_beam_search` + `--modeling-unit=cjkchar`（含 `bpe.vocab` 时为 `cjkchar+bpe`）+ `--hotwords-file` + `--hotwords-score`；`crates/voice/src/sherpa_hotwords.rs` 会以 mode `0600` 临时文件导出个人词库并在调用结束后自动清理。
+- **SenseVoice-Small**（`--sense-voice-model=model.int8.onnx`）：非自回归 CTC 架构，上游 `sherpa-onnx-offline` 不支持 `--hotwords-file`；`ior` 自动检测模型能力，启动日志记录一条降级提示并优雅跳过热词参数，离线专词识别交由 `voice_corrector`（`04-3`）兜底，不破坏既有 `voice-doctor.sh` 离线链路。

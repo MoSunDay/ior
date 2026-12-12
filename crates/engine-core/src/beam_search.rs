@@ -12,16 +12,22 @@ use std::collections::BTreeMap;
 
 use crate::beam::BeamParams;
 use crate::config::FuzzyConfig;
-use crate::decoder::{dict_lookup_variants, user_lookup_variants, USER_BOOST};
+use crate::decoder::{dict_lookup_variants, user_lookup_variants, LEXICON_BOOST, USER_BOOST};
 use crate::dict::Dictionary;
+use crate::lexicon::{self, Lexicon};
 use crate::lm::GramModel;
 use crate::user_dict::UserDict;
+
+/// Maximum syllable span probed for long personal-lexicon proper nouns.
+const MAX_LEXICON_SPAN: usize = 12;
 
 /// One word candidate at a lattice slot (0 = not present).
 struct WordCand {
     hanzi: String,
     dict_freq: u32,
     user_freq: u32,
+    lex_priority: u32,
+    lex_pinned: bool,
 }
 
 /// Word candidates per `(start, word length in syllables)`; a start
@@ -50,26 +56,54 @@ pub(crate) type SearchOutcome = (Vec<(String, f64)>, BTreeMap<String, (f64, usiz
 pub(crate) fn build_lattice(
     dict: &Dictionary,
     user: Option<&UserDict>,
+    lex: Option<&Lexicon>,
     fuzzy: &FuzzyConfig,
     syllables: &[String],
     params: &BeamParams,
 ) -> Lattice {
     let count = syllables.len();
+    let lex_max = lex
+        .filter(|l| !lexicon::is_empty(l))
+        .map(|_| MAX_LEXICON_SPAN)
+        .unwrap_or(0);
     let mut slots: Vec<BTreeMap<usize, Vec<WordCand>>> =
         (0..count).map(|_| BTreeMap::new()).collect();
     for start in 0..count {
         let longest = params.max_word_syllables.min(count - start);
         for len in 1..=longest {
             let key = syllables[start..start + len].join("'");
-            let words = slot_words(dict, user, fuzzy, &key, params.candidates_per_slot);
+            let words = slot_words(dict, user, lex, fuzzy, &key, params.candidates_per_slot);
             if !words.is_empty() {
                 slots[start].insert(len, words);
             }
         }
+        if lex_max > params.max_word_syllables {
+            let extra_longest = lex_max.min(count - start);
+            for len in (params.max_word_syllables + 1)..=extra_longest {
+                let key = syllables[start..start + len].join("'");
+                if let Some(l) = lex {
+                    let hits = lexicon::lookup_variants(l, fuzzy, &key);
+                    if !hits.is_empty() {
+                        let words = hits
+                            .into_iter()
+                            .take(params.candidates_per_slot)
+                            .map(|(hanzi, prio, pinned)| WordCand {
+                                hanzi,
+                                dict_freq: 0,
+                                user_freq: 0,
+                                lex_priority: prio.max(1),
+                                lex_pinned: pinned,
+                            })
+                            .collect();
+                        slots[start].insert(len, words);
+                    }
+                }
+            }
+        }
     }
-    if count > params.max_word_syllables {
+    if count > params.max_word_syllables && !slots[0].contains_key(&count) {
         let key = syllables.join("'");
-        let words = slot_words(dict, user, fuzzy, &key, params.candidates_per_slot);
+        let words = slot_words(dict, user, lex, fuzzy, &key, params.candidates_per_slot);
         if !words.is_empty() {
             slots[0].insert(count, words);
         }
@@ -77,23 +111,40 @@ pub(crate) fn build_lattice(
     Lattice { slots }
 }
 
-/// User hits first (frequency desc), then dictionary hits not already
-/// present; a hanzi found in both keeps its maximum dictionary frequency.
+/// Personal lexicon first, then user hits, then dictionary hits; shared
+/// surfaces accumulate their metadata without duplicating entries.
 fn slot_words(
     dict: &Dictionary,
     user: Option<&UserDict>,
+    lex: Option<&Lexicon>,
     fuzzy: &FuzzyConfig,
     key: &str,
     cap: usize,
 ) -> Vec<WordCand> {
     let mut out: Vec<WordCand> = Vec::new();
-    if let Some(u) = user {
-        for (hanzi, freq) in user_lookup_variants(u, fuzzy, key) {
+    if let Some(l) = lex {
+        for (hanzi, prio, pinned) in lexicon::lookup_variants(l, fuzzy, key) {
             out.push(WordCand {
                 hanzi,
                 dict_freq: 0,
-                user_freq: freq,
+                user_freq: 0,
+                lex_priority: prio.max(1),
+                lex_pinned: pinned,
             });
+        }
+    }
+    if let Some(u) = user {
+        for (hanzi, freq) in user_lookup_variants(u, fuzzy, key) {
+            match out.iter_mut().find(|w| w.hanzi == hanzi) {
+                Some(existing) => existing.user_freq = existing.user_freq.max(freq),
+                None => out.push(WordCand {
+                    hanzi,
+                    dict_freq: 0,
+                    user_freq: freq,
+                    lex_priority: 0,
+                    lex_pinned: false,
+                }),
+            }
         }
     }
     for (hanzi, freq) in dict_lookup_variants(dict, fuzzy, key) {
@@ -103,6 +154,8 @@ fn slot_words(
                 hanzi,
                 dict_freq: freq,
                 user_freq: 0,
+                lex_priority: 0,
+                lex_pinned: false,
             }),
         }
     }
@@ -188,7 +241,15 @@ fn expand(
     lm: &GramModel,
     params: &BeamParams,
 ) -> BeamState {
-    let (lm_score, last2, last1) = append_logp(lm, params, state.last2, state.last1, &word.hanzi);
+    let is_lexicon = word.lex_priority > 0 || word.lex_pinned;
+    let (lm_score, last2, last1) = append_logp(
+        lm,
+        params,
+        state.last2,
+        state.last1,
+        &word.hanzi,
+        is_lexicon,
+    );
     let mut text = state.text.clone();
     text.push_str(&word.hanzi);
     BeamState {
@@ -200,6 +261,11 @@ fn expand(
     }
 }
 
+/// Floor applied per character to explicit personal-lexicon words so OOV ASCII
+/// letters or rare proper-noun characters are not crushed by static-corpus OOV
+/// penalties (~ -24 per char in `core.gram`).
+const LEXICON_CHAR_LOGP_FLOOR: f64 = -2.0;
+
 /// LM score of appending `hanzi` to the context `(prev2, prev1)`, plus the
 /// resulting two-char context.
 fn append_logp(
@@ -208,23 +274,40 @@ fn append_logp(
     prev2: Option<char>,
     prev1: Option<char>,
     hanzi: &str,
+    is_lexicon: bool,
 ) -> (f64, Option<char>, Option<char>) {
     let mut total = 0.0;
     let (mut ctx2, mut ctx1) = (prev2, prev1);
     for c in hanzi.chars() {
-        total += params.lm_weight * lm.logp(ctx2, ctx1, c);
+        let lp = lm.logp(ctx2, ctx1, c);
+        let effective = if is_lexicon {
+            lp.max(LEXICON_CHAR_LOGP_FLOOR)
+        } else {
+            lp
+        };
+        total += params.lm_weight * effective;
         ctx2 = ctx1;
         ctx1 = Some(c);
     }
     (total, ctx2, ctx1)
 }
 
-/// Frequency term of one chosen word: dictionary frequency plus the user
-/// boost (learned words outrank static ones, as in the legacy decoder).
+/// Frequency term of one chosen word: dictionary frequency, passive user
+/// boost, and explicit personal-lexicon boost (immune to userdb decay).
+///
+/// Scaled by character length so multi-character words are compared on the
+/// same per-character basis as sequences of single characters.
 fn freq_term(word: &WordCand, params: &BeamParams) -> f64 {
-    let mut score = params.freq_weight * (word.dict_freq.max(1) as f64).ln();
+    let chars = word.hanzi.chars().count().max(1) as f64;
+    let mut score = chars * params.freq_weight * (word.dict_freq.max(1) as f64).ln();
     if word.user_freq > 0 {
-        score += params.user_weight * ((USER_BOOST + word.user_freq) as f64).ln();
+        score += chars * params.user_weight * ((USER_BOOST + word.user_freq) as f64).ln();
+    }
+    if word.lex_priority > 0 || word.lex_pinned {
+        let per_char = params.user_weight
+            * 1.4
+            * (LEXICON_BOOST.saturating_add(word.lex_priority) as f64).ln();
+        score += chars * per_char + if word.lex_pinned { 12.0 } else { 4.0 };
     }
     score
 }
@@ -325,7 +408,14 @@ pub(crate) mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let lattice = build_lattice(&dict, None, &FuzzyConfig::default(), &syllables, &params);
+        let lattice = build_lattice(
+            &dict,
+            None,
+            None,
+            &FuzzyConfig::default(),
+            &syllables,
+            &params,
+        );
         assert!(lattice.slots[0].contains_key(&1)); // 今/金
         assert!(lattice.slots[0].contains_key(&2)); // 今天/金田
         assert!(lattice.slots[2].contains_key(&2)); // 天气
@@ -338,6 +428,7 @@ pub(crate) mod tests {
         let lattice = build_lattice(
             &dict,
             Some(&user),
+            None,
             &FuzzyConfig::default(),
             &syllables,
             &params,
@@ -353,7 +444,14 @@ pub(crate) mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let lattice = build_lattice(&dict, None, &FuzzyConfig::default(), &syllables, &params);
+        let lattice = build_lattice(
+            &dict,
+            None,
+            None,
+            &FuzzyConfig::default(),
+            &syllables,
+            &params,
+        );
         let (complete, partials) = search(&syllables, &lattice, &fixture_gram(), &params);
         assert!(complete.iter().any(|(text, _)| text == "今天天气不错"));
         assert!(partials.contains_key("今天"));
@@ -366,7 +464,14 @@ pub(crate) mod tests {
         for _ in 0..3 {
             crate::user_dict::learn(&mut user, "bu'cuo", "不错");
         }
-        let words = slot_words(&dict, Some(&user), &FuzzyConfig::default(), "bu'cuo", 12);
+        let words = slot_words(
+            &dict,
+            Some(&user),
+            None,
+            &FuzzyConfig::default(),
+            "bu'cuo",
+            12,
+        );
         let cuo: Vec<&WordCand> = words.iter().filter(|w| w.hanzi == "不错").collect();
         assert_eq!(cuo.len(), 1, "user and dict hits merge by hanzi");
         assert_eq!(cuo[0].dict_freq, 2900);

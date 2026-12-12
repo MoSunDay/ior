@@ -3,6 +3,7 @@ name = "ior-bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "ior-bench"
 description = "Hand-timed benchmarks for dict-tools compile and engine-core .ior loading/lookup/decode (std-only, no criterion)"
 
 [[bin]]
@@ -12,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 dict-tools = { path = "../dict-tools" }
 engine-core = { path = "../engine-core" }
+llm = { path = "../llm" }

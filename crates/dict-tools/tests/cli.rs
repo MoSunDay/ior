@@ -520,3 +520,261 @@ fn compile_loads_sibling_essay_for_preset_vocabulary() {
     fs::remove_file(&essay).ok();
     fs::remove_file(&output).ok();
 }
+
+// ---------------------------------------------------------------------------
+// bundle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bundle_cli_cleans_clamps_simplifies_and_respects_exit_codes() {
+    let rime = temp_path("bundle-rime.dict.yaml");
+    let tsv = temp_path("bundle-extra.tsv");
+    let out_ior = temp_path("bundle-out.ior");
+    fs::write(
+        &rime,
+        "---\nname: test\n...\n\
+         \u{5929}\u{6c23}\ttian qi\t200\n\
+         \u{6d4b}\u{8bd5}\tce shi\t9999999\n\
+         \u{5f00}\u{53d1}\tinvalid_syl\t100\n",
+    )
+    .expect("write rime");
+    fs::write(&tsv, format!("kai'fa\t{KAI}\t500\n")).expect("write tsv");
+
+    let mut out = Vec::new();
+    let args = arg_list(&[
+        "bundle",
+        rime.to_str().unwrap(),
+        tsv.to_str().unwrap(),
+        "-o",
+        out_ior.to_str().unwrap(),
+        "--simplify",
+        "--lenient",
+        "--max-len",
+        "6",
+        "--min-freq",
+        "100",
+        "--max-phrase-freq",
+        "600000",
+    ]);
+    assert_eq!(cli::run(&args, &mut out), 0);
+    let report = String::from_utf8(out).expect("utf8 report");
+    assert!(report.contains("bundled "), "{report}");
+    assert!(report.contains("clamped 1"), "{report}");
+    assert!(report.contains("skipped 1 malformed"), "{report}");
+
+    let entries = format::deserialize(&fs::read(&out_ior).expect("read")).expect("valid .ior");
+    assert!(entries.iter().any(|e| e.hanzi == "\u{5929}\u{6c14}")); // 天气
+    let ce = entries.iter().find(|e| e.hanzi == CE).expect("测试");
+    assert_eq!(ce.freq, 600_000);
+    assert!(entries.iter().any(|e| e.hanzi == KAI));
+
+    // Missing input file must report IO exit code 2.
+    let missing = temp_path("bundle-missing.tsv");
+    let mut err_out = Vec::new();
+    let bad_io = arg_list(&[
+        "bundle",
+        missing.to_str().unwrap(),
+        "-o",
+        out_ior.to_str().unwrap(),
+    ]);
+    assert_eq!(cli::run(&bad_io, &mut err_out), cli::EXIT_IO);
+
+    // Missing -o must report usage exit code 1.
+    let mut usage_out = Vec::new();
+    let bad_usage = arg_list(&["bundle", tsv.to_str().unwrap()]);
+    assert_eq!(cli::run(&bad_usage, &mut usage_out), cli::EXIT_USAGE);
+
+    fs::remove_file(&rime).ok();
+    fs::remove_file(&tsv).ok();
+    fs::remove_file(&out_ior).ok();
+}
+
+#[test]
+fn train_cli_accepts_ior_extra_corpus_and_pruning_flags() {
+    let base_tsv = temp_path("train-base.tsv");
+    let base_ior = temp_path("train-base.ior");
+    let extra_tsv = temp_path("train-extra.tsv");
+    let corpus = temp_path("train-corpus.txt");
+    let out_gram = temp_path("train-out.gram");
+
+    fs::write(&base_tsv, format!("kai'fa\t{KAI}\t500\nce'shi\t{CE}\t2\n")).expect("write base");
+    build(&base_tsv, &base_ior);
+    fs::write(&extra_tsv, format!("cheng'xu\t{CHENG}\t400\n")).expect("write extra");
+    fs::write(&corpus, format!("# comment\n{KAI}{CHENG}。\n")).expect("write corpus");
+
+    let mut out = Vec::new();
+    let args = arg_list(&[
+        "train",
+        base_ior.to_str().unwrap(),
+        out_gram.to_str().unwrap(),
+        "--extra",
+        extra_tsv.to_str().unwrap(),
+        "--corpus",
+        corpus.to_str().unwrap(),
+        "--corpus-weight",
+        "100",
+        "--min-bigram",
+        "10",
+        "--min-trigram",
+        "10",
+    ]);
+    assert_eq!(cli::run(&args, &mut out), cli::EXIT_OK);
+    let report = String::from_utf8(out).expect("utf8 report");
+    assert!(report.contains("trained "), "{report}");
+    assert!(report.contains("pruned 1/0"), "{report}");
+
+    let counts =
+        dict_tools::gram::parse_gram(&fs::read(&out_gram).expect("read gram")).expect("valid gram");
+    assert!(dict_tools::gram::bigrams(&counts).contains_key(KAI));
+    assert!(!dict_tools::gram::bigrams(&counts).contains_key(CE));
+    assert!(dict_tools::gram::trigrams(&counts).contains_key("\u{5f00}\u{53d1}\u{7a0b}"));
+
+    fs::remove_file(&base_tsv).ok();
+    fs::remove_file(&base_ior).ok();
+    fs::remove_file(&extra_tsv).ok();
+    fs::remove_file(&corpus).ok();
+    fs::remove_file(&out_gram).ok();
+}
+
+// ---------------------------------------------------------------------------
+// import
+// ---------------------------------------------------------------------------
+
+#[test]
+fn import_cli_handles_plain_tsv_rime_strategies_dry_run_to_ior_and_exit_codes() {
+    let mini_dict = temp_path("import-dict.tsv");
+    let plain_md = temp_path("import-plain.md");
+    let rime_in = temp_path("import-rime.dict.yaml");
+    let lex_out = temp_path("import-lexicon.tsv");
+    let priv_ior = temp_path("import-private.ior");
+    let bad_utf8 = temp_path("import-bad.bin");
+
+    fs::write(
+        &mini_dict,
+        "kai\t\u{5f00}\t500\nfa\t\u{53d1}\t500\ncheng\t\u{7a0b}\t500\nxu\t\u{5e8f}\t500\nce\t\u{6d4b}\t500\nshi\t\u{8bd5}\t500\n",
+    )
+    .expect("write dict");
+    // UTF-8 BOM + CRLF + Markdown bullets + mixed English
+    fs::write(
+        &plain_md,
+        format!("\u{FEFF}# Terms\r\n- {KAI}\r\n1. `{CHENG}`\r\nOpencoder\r\n"),
+    )
+    .expect("write plain");
+    fs::write(
+        &rime_in,
+        format!("---\nname: local\n...\n{KAI}\tkai fa\t500\n{CE}\tce shi\t300\n"),
+    )
+    .expect("write rime");
+    fs::write(&bad_utf8, [0xffu8, 0xfe, 0x00]).expect("write bad bytes");
+
+    // 1. Dry-run must preview without creating lexicon.tsv.
+    let mut out = Vec::new();
+    let args = arg_list(&[
+        "import",
+        plain_md.to_str().unwrap(),
+        "--lexicon",
+        lex_out.to_str().unwrap(),
+        "--dict",
+        mini_dict.to_str().unwrap(),
+        "--tag",
+        "notes",
+        "--dry-run",
+    ]);
+    assert_eq!(cli::run(&args, &mut out), cli::EXIT_OK);
+    let dry_report = String::from_utf8(out).unwrap();
+    assert!(
+        dry_report.contains("dry-run import (plain-wordlist)"),
+        "{dry_report}"
+    );
+    assert!(dry_report.contains("3 added"), "{dry_report}");
+    assert!(!lex_out.exists(), "dry-run must not write lexicon");
+
+    // 2. Real import writes lexicon.tsv with auto-annotated pinyins.
+    let mut out = Vec::new();
+    let args = arg_list(&[
+        "import",
+        plain_md.to_str().unwrap(),
+        "--lexicon",
+        lex_out.to_str().unwrap(),
+        "--dict",
+        mini_dict.to_str().unwrap(),
+        "--tag",
+        "notes",
+    ]);
+    assert_eq!(cli::run(&args, &mut out), cli::EXIT_OK);
+    assert!(lex_out.exists());
+
+    // 3. Rime import with --strategy boost merges existing KAI and adds CE.
+    let mut out = Vec::new();
+    let args = arg_list(&[
+        "import",
+        rime_in.to_str().unwrap(),
+        "--lexicon",
+        lex_out.to_str().unwrap(),
+        "--dict",
+        mini_dict.to_str().unwrap(),
+        "--strategy",
+        "boost",
+    ]);
+    assert_eq!(cli::run(&args, &mut out), cli::EXIT_OK);
+    let rime_report = String::from_utf8(out).unwrap();
+    assert!(rime_report.contains("rime-dict.yaml"), "{rime_report}");
+    assert!(
+        rime_report.contains("1 added, 1 conflict(s)"),
+        "{rime_report}"
+    );
+    let saved = fs::read_to_string(&lex_out).unwrap();
+    assert!(
+        saved.contains("550"),
+        "boosted priority 500+50 expected: {saved}"
+    );
+
+    // 4. --to-ior compiles plain wordlist into a private `.ior` v2 pack.
+    let mut out = Vec::new();
+    let args = arg_list(&[
+        "import",
+        plain_md.to_str().unwrap(),
+        "--to-ior",
+        priv_ior.to_str().unwrap(),
+        "--dict",
+        mini_dict.to_str().unwrap(),
+    ]);
+    assert_eq!(cli::run(&args, &mut out), cli::EXIT_OK);
+    let ior_entries = format::deserialize(&fs::read(&priv_ior).unwrap()).unwrap();
+    assert!(ior_entries
+        .iter()
+        .any(|e| e.hanzi == KAI && e.pinyin == "kai'fa"));
+
+    // 5. Exit codes: 1 usage, 2 IO, 3 format.
+    let mut err_out = Vec::new();
+    assert_eq!(
+        cli::run(
+            &arg_list(&["import", plain_md.to_str().unwrap(), "--strategy", "bogus"]),
+            &mut err_out
+        ),
+        cli::EXIT_USAGE
+    );
+    assert_eq!(
+        cli::run(
+            &arg_list(&["import", temp_path("nope.txt").to_str().unwrap()]),
+            &mut err_out
+        ),
+        cli::EXIT_IO
+    );
+    assert_eq!(
+        cli::run(
+            &arg_list(&[
+                "import",
+                bad_utf8.to_str().unwrap(),
+                "--lexicon",
+                lex_out.to_str().unwrap()
+            ]),
+            &mut err_out
+        ),
+        cli::EXIT_FORMAT
+    );
+
+    for p in [mini_dict, plain_md, rime_in, lex_out, priv_ior, bad_utf8] {
+        fs::remove_file(&p).ok();
+    }
+}

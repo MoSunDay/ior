@@ -244,7 +244,7 @@ mod tests {
             loaded.warnings,
             vec![
                 "unknown key 'engine.typo'".to_string(),
-                "unknown key 'mystery' (known sections: engine, switches, punct, voice, asr, llm)"
+                "unknown key 'mystery' (known sections: engine, dict, switches, punct, voice, asr, llm)"
                     .to_string(),
             ]
         );

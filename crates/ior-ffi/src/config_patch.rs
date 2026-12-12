@@ -22,6 +22,117 @@ pub fn patch_toml_text(existing: &str, cfg: &ModelConfig) -> Result<String, Stri
     Ok(user_config::serialize_table(&parsed))
 }
 
+/// Patches `[dict].layers` in `existing` while preserving comments and other
+/// sections (falling back to canonical serialization for dotted-key files).
+pub fn patch_dict_layers(existing: &str, layers: &[String]) -> Result<String, String> {
+    let mut parsed = user_config::parse(existing).map_err(|err| err.to_string())?;
+    let formatted = format_toml_str_array(layers);
+    let candidate = patch_dict_layers_lines(existing, &formatted);
+    if matches_dict_layers(&candidate, layers) {
+        return Ok(candidate);
+    }
+    if !matches!(parsed.get("dict"), Some(Value::Table(_))) {
+        parsed.insert("dict".to_string(), Value::Table(Table::new()));
+    }
+    let table = parsed.get_table_mut("dict").expect("dict table");
+    table.insert(
+        "layers".to_string(),
+        Value::Array(layers.iter().cloned().map(Value::Str).collect()),
+    );
+    Ok(user_config::serialize_table(&parsed))
+}
+
+fn format_toml_str_array(items: &[String]) -> String {
+    let inner = items
+        .iter()
+        .map(|s| format!("\"{}\"", user_config::escape_string(s)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{inner}]")
+}
+
+fn matches_dict_layers(text: &str, want: &[String]) -> bool {
+    let Ok(table) = user_config::parse(text) else {
+        return false;
+    };
+    let Some(Value::Array(arr)) = table.get_table("dict").and_then(|t| t.get("layers")) else {
+        return false;
+    };
+    arr.len() == want.len()
+        && arr
+            .iter()
+            .zip(want)
+            .all(|(v, w)| matches!(v, Value::Str(s) if s == w))
+}
+
+fn patch_dict_layers_lines(existing: &str, formatted_array: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_dict = false;
+    let mut saw_dict = false;
+    let mut saw_layers = false;
+    let mut indent = String::new();
+
+    for raw in existing.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            if in_dict && !saw_layers {
+                insert_before_trailing_blanks(
+                    &mut out,
+                    format!("{indent}layers = {formatted_array}"),
+                );
+                saw_layers = true;
+            }
+            in_dict = trimmed
+                .find(']')
+                .is_some_and(|c| trimmed[1..c].trim() == "dict");
+            if in_dict {
+                saw_dict = true;
+            }
+            out.push(raw.to_string());
+            continue;
+        }
+        if in_dict {
+            if let Some((ind, key, _rest)) = split_assignment(raw) {
+                if indent.is_empty() && !ind.is_empty() {
+                    indent = ind.to_string();
+                }
+                if key == "layers" {
+                    out.push(format!("{ind}layers = {formatted_array}"));
+                    saw_layers = true;
+                    continue;
+                }
+            }
+        }
+        out.push(raw.to_string());
+    }
+    if in_dict && !saw_layers {
+        insert_before_trailing_blanks(&mut out, format!("{indent}layers = {formatted_array}"));
+        saw_layers = true;
+    }
+    if !saw_dict {
+        if !out.is_empty() && !out.last().is_some_and(|line| line.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.push("[dict]".to_string());
+        out.push(format!("layers = {formatted_array}"));
+    } else if !saw_layers {
+        out.push(format!("layers = {formatted_array}"));
+    }
+    let mut joined = out.join("\n");
+    if !joined.is_empty() && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn insert_before_trailing_blanks(out: &mut Vec<String>, line: String) {
+    let mut pos = out.len();
+    while pos > 0 && out[pos - 1].trim().is_empty() {
+        pos -= 1;
+    }
+    out.insert(pos, line);
+}
+
 /// Inserts the editable model keys into `root`'s `[asr]` and `[llm]` tables.
 pub fn apply_to_table(root: &mut Table, cfg: &ModelConfig) {
     set_section_keys(

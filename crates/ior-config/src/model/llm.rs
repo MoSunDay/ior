@@ -32,6 +32,46 @@ impl ApiProtocol {
     }
 }
 
+/// `[asr].hotwords_mode`: how personal lexicon hotwords are sent to the
+/// remote `/v1/audio/transcriptions` endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HotwordsMode {
+    /// `"auto"` (default): sends `hotwords` only to engines known to honor it
+    /// safely without echo (Fun-ASR / Paraformer), and never stuffs wordlists
+    /// into `prompt` on Qwen3-ASR / Whisper.
+    #[default]
+    Auto,
+    /// `"hotwords"`: always attach a `hotwords` multipart form field.
+    Hotwords,
+    /// `"prompt"`: opt-in wordlist bias via `prompt` (for Whisper-style servers).
+    Prompt,
+    /// `"off"`: never send hotwords to remote ASR.
+    Off,
+}
+
+impl HotwordsMode {
+    /// Canonical TOML string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotwordsMode::Auto => "auto",
+            HotwordsMode::Hotwords => "hotwords",
+            HotwordsMode::Prompt => "prompt",
+            HotwordsMode::Off => "off",
+        }
+    }
+
+    /// Parses `"auto"` | `"hotwords"` | `"prompt"` | `"off"`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(HotwordsMode::Auto),
+            "hotwords" => Some(HotwordsMode::Hotwords),
+            "prompt" => Some(HotwordsMode::Prompt),
+            "off" => Some(HotwordsMode::Off),
+            _ => None,
+        }
+    }
+}
+
 /// The `[asr]` section: the remote transcription service (OpenAI-
 /// compatible `/v1/audio/transcriptions`; the defaults point at the
 /// node02 service, `docs/NODE04-DEPLOY.md` describes the node04 GPU
@@ -56,6 +96,10 @@ pub struct Asr {
     pub language: String,
     /// Per-request network timeout.
     pub timeout_ms: u32,
+    /// Remote hotword injection strategy (`"auto"` | `"hotwords"` | `"prompt"` | `"off"`).
+    pub hotwords_mode: HotwordsMode,
+    /// Maximum number of personal lexicon terms sent per remote ASR request (0..=500).
+    pub hotwords_max_count: u32,
 }
 
 impl Default for Asr {
@@ -68,6 +112,8 @@ impl Default for Asr {
             api_key_env: "IOR_ASR_API_KEY".to_string(),
             language: "zh".to_string(),
             timeout_ms: 15_000,
+            hotwords_mode: HotwordsMode::Auto,
+            hotwords_max_count: 50,
         }
     }
 }
@@ -84,6 +130,8 @@ impl std::fmt::Debug for Asr {
             .field("api_key_env", &self.api_key_env)
             .field("language", &self.language)
             .field("timeout_ms", &self.timeout_ms)
+            .field("hotwords_mode", &self.hotwords_mode)
+            .field("hotwords_max_count", &self.hotwords_max_count)
             .finish()
     }
 }
@@ -128,6 +176,10 @@ pub struct Llm {
     /// Serialize `chat_template_kwargs.enable_thinking = false` for
     /// Qwen3-style thinking models (default true for node04 Qwen3.8-27B).
     pub disable_thinking: bool,
+    /// Maximum personal-lexicon entries retrieved per LLM polish call (0..=100).
+    pub lexicon_max_entries: u32,
+    /// Maximum rendered character budget for the injected lexicon block (0..=8000).
+    pub lexicon_max_chars: u32,
 }
 
 impl Default for Llm {
@@ -143,6 +195,8 @@ impl Default for Llm {
             max_tokens: 1_024,
             system_prompt: String::new(),
             disable_thinking: true,
+            lexicon_max_entries: 24,
+            lexicon_max_chars: 1_200,
         }
     }
 }
@@ -162,11 +216,13 @@ impl std::fmt::Debug for Llm {
             .field("max_tokens", &self.max_tokens)
             .field("system_prompt", &self.system_prompt)
             .field("disable_thinking", &self.disable_thinking)
+            .field("lexicon_max_entries", &self.lexicon_max_entries)
+            .field("lexicon_max_chars", &self.lexicon_max_chars)
             .finish()
     }
 }
 
-/// Renders the `[asr]` section in canonical key order (7 keys).
+/// Renders the `[asr]` section in canonical key order (9 keys).
 pub(super) fn asr_table(asr: &Asr) -> Table {
     let mut table = Table::new();
     table.insert(
@@ -179,6 +235,14 @@ pub(super) fn asr_table(asr: &Asr) -> Table {
     table.insert("api_key_env".into(), Value::Str(asr.api_key_env.clone()));
     table.insert("language".into(), Value::Str(asr.language.clone()));
     table.insert("timeout_ms".into(), Value::Int(i64::from(asr.timeout_ms)));
+    table.insert(
+        "hotwords_mode".into(),
+        Value::Str(asr.hotwords_mode.as_str().to_string()),
+    );
+    table.insert(
+        "hotwords_max_count".into(),
+        Value::Int(i64::from(asr.hotwords_max_count)),
+    );
     table
 }
 
@@ -201,6 +265,14 @@ pub(super) fn llm_table(llm: &Llm) -> Table {
         Value::Str(llm.system_prompt.clone()),
     );
     table.insert("disable_thinking".into(), Value::Bool(llm.disable_thinking));
+    table.insert(
+        "lexicon_max_entries".into(),
+        Value::Int(i64::from(llm.lexicon_max_entries)),
+    );
+    table.insert(
+        "lexicon_max_chars".into(),
+        Value::Int(i64::from(llm.lexicon_max_chars)),
+    );
     table
 }
 
@@ -224,7 +296,7 @@ mod tests {
     #[test]
     fn keys_render_in_canonical_order() {
         let asr = asr_table(&Asr::default());
-        assert_eq!(asr.len(), 7);
+        assert_eq!(asr.len(), 9);
         let keys: Vec<&str> = asr.iter().map(|(key, _)| key).collect();
         assert_eq!(
             keys,
@@ -235,11 +307,13 @@ mod tests {
                 "api_key",
                 "api_key_env",
                 "language",
-                "timeout_ms"
+                "timeout_ms",
+                "hotwords_mode",
+                "hotwords_max_count",
             ]
         );
         let llm = llm_table(&Llm::default());
-        assert_eq!(llm.len(), 10);
+        assert_eq!(llm.len(), 12);
         let keys: Vec<&str> = llm.iter().map(|(key, _)| key).collect();
         assert_eq!(
             keys,
@@ -253,7 +327,9 @@ mod tests {
                 "timeout_ms",
                 "max_tokens",
                 "system_prompt",
-                "disable_thinking"
+                "disable_thinking",
+                "lexicon_max_entries",
+                "lexicon_max_chars",
             ]
         );
     }

@@ -10,10 +10,12 @@
 //! only through `&mut Session`, and reports what the frontend should do
 //! with the key.
 
+use crate::annotator;
 use crate::config::{DoublePinyin, EngineConfig, EnterAction};
 use crate::decoder::{self, Candidate};
 use crate::dict::Dictionary;
 use crate::double_pinyin::{self, DpTable};
+use crate::lexicon::{self, Lexicon};
 use crate::lm::GramModel;
 use crate::punct;
 use crate::segmenter::best_segmentation;
@@ -26,6 +28,10 @@ use crate::width;
 /// with many pages), so the flat window holds ten pages' worth.
 const FLAT_CANDIDATE_LIMIT: usize = 50;
 
+/// Minimum and maximum character lengths for multi-span auto-word formation.
+pub const AUTO_WORD_MIN_CHARS: usize = 2;
+pub const AUTO_WORD_MAX_CHARS: usize = 8;
+
 /// Everything an input method needs per client.
 #[derive(Debug)]
 pub struct Session {
@@ -36,6 +42,9 @@ pub struct Session {
     /// instead of committing; the joined text flushes — and learns under
     /// the composed key — when a later pick covers the whole input.
     pub staged: Vec<(String, String)>,
+    /// True when the user edited/backspaced after staging at least one span;
+    /// suppresses multi-span auto-word formation for that noisy composition.
+    pub staged_dirty: bool,
     /// Engine configuration snapshot for this session.
     pub config: EngineConfig,
     /// Static dictionary (canonical keys; fuzzy matching is query-side).
@@ -50,6 +59,8 @@ pub struct Session {
     pub dp_table: Option<DpTable>,
     /// Learned entries for this user.
     pub user_dict: UserDict,
+    /// Explicit user-supplemented personal lexicon (immune to decay).
+    pub lexicon: Lexicon,
     /// False = Chinese mode, true = English (ASCII) mode. Letters are
     /// forwarded untouched while true; Shift toggles it
     /// (see [`process_shift`]).
@@ -90,11 +101,13 @@ pub fn new_session_with(config: EngineConfig, dict: Dictionary) -> Session {
     Session {
         raw: String::new(),
         staged: Vec::new(),
+        staged_dirty: false,
         config,
         dict,
         lm: None,
         dp_table,
         user_dict: user_dict::new(),
+        lexicon: lexicon::new(),
         ascii_mode: false,
         ascii_punct: false,
         full_width,
@@ -115,6 +128,11 @@ pub fn set_double_pinyin(s: &mut Session, table: Option<DpTable>) {
 /// assembly, so callers can enable this only when a `.gram` file is present.
 pub fn set_lm(s: &mut Session, lm: Option<GramModel>) {
     s.lm = lm;
+}
+
+/// Replaces the session's personal lexicon live (no restart required).
+pub fn set_lexicon(s: &mut Session, lex: Lexicon) {
+    s.lexicon = lex;
 }
 
 /// Feeds one key into the session and reports the outcome.
@@ -146,13 +164,19 @@ pub fn process_key(s: &mut Session, ch: char) -> ProcessResult {
         '\n' | '\r' => handle_enter(s),
         '\u{8}' | '\u{7f}' => {
             if !s.raw.is_empty() {
+                if !s.staged.is_empty() {
+                    s.staged_dirty = true;
+                }
                 s.raw.pop();
                 s.page = 0;
                 ProcessResult::Editing
             } else if let Some((key, _)) = s.staged.pop() {
                 // Undo the newest staged pick: its span key returns to the
-                // raw buffer for re-selection (full-pinyin letters even in
-                // double-pinyin mode; re-typing restores the codes).
+                // raw buffer for re-selection; mark dirty when earlier spans
+                // remain staged so mid-phrase rework doesn't form garbage.
+                if !s.staged.is_empty() {
+                    s.staged_dirty = true;
+                }
                 s.raw = key;
                 s.page = 0;
                 ProcessResult::Editing
@@ -268,16 +292,51 @@ fn commit_candidate(s: &mut Session, cand: &Candidate) -> ProcessResult {
         return ProcessResult::Editing;
     }
     let key = normalized_key(&decode_input(s));
+    let text = composed_text(s, &cand.text);
     if s.config.user_learning {
         if let Some(k) = key {
-            let full = composed_key(s, &k);
-            let text = composed_text(s, &cand.text);
-            user_dict::learn(&mut s.user_dict, &full, &text);
+            if s.staged.is_empty() {
+                user_dict::learn(&mut s.user_dict, &k, &text);
+            } else {
+                let full = composed_key(s, &k);
+                if should_auto_learn_composed(s, &full, &text) {
+                    user_dict::learn(&mut s.user_dict, &full, &text);
+                } else {
+                    // Still learn the final standalone span so picking it wasn't wasted,
+                    // without polluting user_dict with an oversized or noisy full phrase.
+                    user_dict::learn(&mut s.user_dict, &k, &cand.text);
+                }
+            }
         }
     }
-    let text = composed_text(s, &cand.text);
     reset_composition(s);
     ProcessResult::Committed(text)
+}
+
+/// Pure auto-word-formation filter for multi-span staged compositions:
+/// requires `auto_learn_sentence` enabled, no mid-composition backspace noise,
+/// 2..=8 pure CJK characters matching syllable count, and not already the
+/// static dictionary's rank-#1 candidate for `full_key`.
+fn should_auto_learn_composed(s: &Session, full_key: &str, text: &str) -> bool {
+    if !s.config.auto_learn_sentence || s.staged_dirty {
+        return false;
+    }
+    let char_count = text.chars().count();
+    if !(AUTO_WORD_MIN_CHARS..=AUTO_WORD_MAX_CHARS).contains(&char_count) {
+        return false;
+    }
+    if !text.chars().all(annotator::is_cjk_ideograph) {
+        return false;
+    }
+    if full_key.split('\'').count() != char_count {
+        return false;
+    }
+    let static_top = s
+        .dict
+        .lookup(full_key)
+        .and_then(|vals| vals.first())
+        .map(|(h, _)| h.as_str());
+    static_top != Some(text)
 }
 
 /// The still-uncovered tail of the raw buffer when `cand` is a prefix-span
@@ -319,6 +378,7 @@ fn uncovered_remainder(s: &Session, cand: &Candidate) -> Option<String> {
 fn reset_composition(s: &mut Session) {
     s.raw.clear();
     s.staged.clear();
+    s.staged_dirty = false;
     s.page = 0;
 }
 
@@ -506,7 +566,28 @@ pub fn candidates(s: &Session, limit: usize) -> Vec<Candidate> {
         None
     };
     let raw = decode_input(s);
-    decoder::candidates_with_lm(&s.dict, user, s.lm.as_ref(), &s.config.fuzzy, &raw, limit)
+    let lex = (!lexicon::is_empty(&s.lexicon)).then_some(&s.lexicon);
+    let mut out = decoder::candidates_full(
+        &s.dict,
+        user,
+        lex,
+        s.lm.as_ref(),
+        &s.config.fuzzy,
+        &raw,
+        limit,
+    );
+    // In double-pinyin mode, if the raw typed letters directly match an ASCII
+    // personal-lexicon key (e.g. `opencoder`, `vllm`), keep it reachable too.
+    if let Some(l) = lex {
+        if raw != s.raw && out.len() < limit {
+            for cand in lexicon::direct_candidates(l, &s.raw, limit) {
+                if !out.iter().any(|c| c.text == cand.text) && out.len() < limit {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The string decoding operates on: `s.raw` under full pinyin, or its

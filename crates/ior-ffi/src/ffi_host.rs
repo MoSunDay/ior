@@ -106,6 +106,30 @@ pub unsafe extern "C" fn ior_host_toggle_delete_mode(engine: *mut IorEngine) -> 
     as_mut(engine).map_or(0, host_panel::toggle_delete_mode)
 }
 
+/// Toggles one-shot "pin candidate to personal lexicon" mode.
+///
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_host_toggle_pin_mode(engine: *mut IorEngine) -> u32 {
+    as_mut(engine).map_or(0, host_panel::toggle_pin_mode)
+}
+
+/// Promotes the candidate at `page_local_index` into the personal lexicon
+/// (pinned, non-decaying, shared with pinyin + voice) and writes `lexicon.tsv`.
+///
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_host_pin_candidate(
+    engine: *mut IorEngine,
+    page_local_index: u32,
+) -> u32 {
+    as_mut(engine).map_or(0, |e| host_panel::pin_candidate(e, page_local_index))
+}
+
 /// Resets composition and cancels active voice on focus loss / client switch.
 ///
 /// # Safety
@@ -229,6 +253,16 @@ pub unsafe extern "C" fn ior_host_hint_duration_ms(engine: *const IorEngine) -> 
 #[no_mangle]
 pub unsafe extern "C" fn ior_host_delete_mode(engine: *const IorEngine) -> u32 {
     as_ref(engine).map_or(0, |e| u32::from(e.host.delete_mode))
+}
+
+/// 1 while one-shot pin-to-personal-lexicon mode is active, else 0.
+///
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_host_pin_mode(engine: *const IorEngine) -> u32 {
+    as_ref(engine).map_or(0, |e| u32::from(e.host.pin_mode))
 }
 
 /// Enables/disables native host PCM capture (macOS `AVAudioEngine`) for

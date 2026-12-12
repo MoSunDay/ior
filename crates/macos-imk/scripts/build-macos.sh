@@ -52,6 +52,9 @@ SWIFT_SOURCES=(
     "$MACOS_DIR/Sources/CaretLocator.swift"
     "$MACOS_DIR/Sources/CandidatePanel.swift"
     "$MACOS_DIR/Sources/VoicePanelBuilder.swift"
+    "$MACOS_DIR/Sources/LexiconBridge.swift"
+    "$MACOS_DIR/Sources/LexiconSheets.swift"
+    "$MACOS_DIR/Sources/LexiconPreferencesView.swift"
     "$MACOS_DIR/Sources/PreferencesWindow.swift"
     "$MACOS_DIR/Sources/IorEngineHost.swift"
     "$MACOS_DIR/Sources/IorInputController.swift"
@@ -108,6 +111,11 @@ fi
 if [ -f "$ROOT/data/dicts/core.gram" ]; then
     cp "$ROOT/data/dicts/core.gram" "$RESOURCES_DIR/core.gram"
 fi
+for pack in "$ROOT"/data/dicts/domain-*.ior; do
+    if [ -f "$pack" ]; then
+        cp "$pack" "$RESOURCES_DIR/$(basename "$pack")"
+    fi
+done
 
 # Ad-hoc sign so macOS allows InputMethodKit registration and TCC permissions.
 codesign --force --deep --sign - "$APP_DIR"

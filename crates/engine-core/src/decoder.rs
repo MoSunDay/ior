@@ -43,6 +43,7 @@
 use crate::beam::{self, BeamParams};
 use crate::config::FuzzyConfig;
 use crate::dict::Dictionary;
+use crate::lexicon::{self, Lexicon};
 use crate::lm::GramModel;
 use crate::segmenter::segmentations;
 use crate::spelling;
@@ -52,6 +53,10 @@ use std::collections::HashSet;
 /// Frequency boost conceptually added to user-dict entries so they sort
 /// ahead of any static-dictionary candidate.
 pub const USER_BOOST: u32 = 10_000;
+
+/// Frequency boost conceptually added to explicit personal-lexicon entries
+/// (non-decaying) so supplemented words sort ahead of static & passive hits.
+pub const LEXICON_BOOST: u32 = 50_000;
 
 /// Guard for multi-run inputs: cap on enumerated segmentation combinations.
 const MAX_COMBOS: usize = 4096;
@@ -101,6 +106,20 @@ pub fn candidates_with(
     raw: &str,
     limit: usize,
 ) -> Vec<Candidate> {
+    candidates_with_lexicon(dict, user, None, fuzzy, raw, limit)
+}
+
+/// Like [`candidates_with`], overlaying explicit personal-lexicon entries
+/// (`lex`) ahead of passive `user_dict` and static dictionary hits, including
+/// mixed-script/ASCII trigger keys and 简拼/prefix fallback.
+pub fn candidates_with_lexicon(
+    dict: &Dictionary,
+    user: Option<&UserDict>,
+    lex: Option<&Lexicon>,
+    fuzzy: &FuzzyConfig,
+    raw: &str,
+    limit: usize,
+) -> Vec<Candidate> {
     if limit == 0 {
         return Vec::new();
     }
@@ -111,9 +130,15 @@ pub fn candidates_with(
     if !combos.is_empty() {
         let best_key = combos[0].join("'");
 
+        // (a0) explicit personal-lexicon entries (pinned first, then priority)
+        if let Some(l) = lex {
+            for (hanzi, _prio, _pinned) in lexicon::lookup_variants(l, fuzzy, &best_key) {
+                push_unique(&mut out, &mut seen, hanzi, best_key.clone(), limit);
+            }
+        }
+
         // (a) user-learned entries for the best segmentation, boosted by
-        // USER_BOOST: they are pushed first, so they always precede static
-        // hits. Probed over spelling variants, merged by highest frequency.
+        // USER_BOOST: they precede static hits.
         if let Some(u) = user {
             for (hanzi, _freq) in user_lookup_variants(u, fuzzy, &best_key) {
                 push_unique(&mut out, &mut seen, hanzi, best_key.clone(), limit);
@@ -150,14 +175,14 @@ pub fn candidates_with(
         }
 
         // (c2) rime-style prefix spans: words anchored at the start of the
-        // best segmentation that cover only its first `span` syllables,
-        // longest span first (`nihao` -> `ni'hao` phrases, then `ni`
-        // homophones 你/妮/泥...). Committing such a candidate hands over
-        // its hanzi while the uncovered letters stay typed — the session
-        // derives the covered prefix from the candidate's `pinyin` key.
-        // Learned entries of the span key come first, mirroring (a)/(b).
+        // best segmentation that cover only its first `span` syllables.
         for span in (1..combos[0].len()).rev() {
             let key = combos[0][..span].join("'");
+            if let Some(l) = lex {
+                for (hanzi, _prio, _pinned) in lexicon::lookup_variants(l, fuzzy, &key) {
+                    push_unique(&mut out, &mut seen, hanzi, key.clone(), limit);
+                }
+            }
             if let Some(u) = user {
                 for (hanzi, _freq) in user_lookup_variants(u, fuzzy, &key) {
                     push_unique(&mut out, &mut seen, hanzi, key.clone(), limit);
@@ -170,11 +195,18 @@ pub fn candidates_with(
                 return out;
             }
         }
+    } else if let Some(l) = lex {
+        // Direct exact/flat trigger match for non-pinyin personal keys (e.g.
+        // ASCII / mixed terms like `opencoder`, `qwenasr` -> `qwen'asr`).
+        lexicon::push_direct_triggers(l, raw, &mut out, &mut seen, limit);
     }
 
-    // (d) 简拼 candidates: pure initial-letter input, appended after every
-    // full-pinyin candidate, at most one per matching key (freq desc).
+    // (d) 简拼 candidates: pure initial-letter input, personal lexicon first,
+    // then static dictionary (at most one per matching key, freq desc).
     if let Some(prefix) = spelling::initials_prefix(raw) {
+        if let Some(l) = lex {
+            lexicon::push_initials_candidates(l, &prefix, &mut out, &mut seen, limit);
+        }
         let mut picks: Vec<(u32, String, String)> = Vec::new();
         for key in dict.lookup_initials(&prefix, INITIALS_KEY_LIMIT) {
             if let Some((hanzi, freq)) = dict.lookup(key).and_then(|vals| vals.first()) {
@@ -191,12 +223,16 @@ pub fn candidates_with(
         }
     }
 
-    // (e) Prefix fallback: an unfinished trailing syllable (or a bare initial)
-    // usually has no full segmentation. Show the longest vocabulary keys whose
-    // separator-free pinyin begins with what the user has typed. This is only
-    // consulted when nothing above produced a candidate, so complete inputs
-    // keep their existing ordering exactly.
+    // (e) Prefix fallback: unfinished trailing syllable or ASCII prefix.
     if out.is_empty() {
+        if let Some(l) = lex {
+            for (key, term, _prio, _pinned) in lexicon::lookup_prefix(l, raw, limit) {
+                push_unique(&mut out, &mut seen, term, key, limit);
+                if out.len() == limit {
+                    break;
+                }
+            }
+        }
         for (key, hanzi, _freq) in dict.lookup_prefix(raw, limit) {
             push_unique(&mut out, &mut seen, hanzi, key, limit);
             if out.len() == limit {
@@ -223,11 +259,26 @@ pub fn candidates_with_lm(
     raw: &str,
     limit: usize,
 ) -> Vec<Candidate> {
+    candidates_full(dict, user, None, lm, fuzzy, raw, limit)
+}
+
+/// Full decoding entry point: combines static dictionary, user dictionary,
+/// explicit personal lexicon, optional character n-gram LM, and fuzzy rules.
+pub fn candidates_full(
+    dict: &Dictionary,
+    user: Option<&UserDict>,
+    lex: Option<&Lexicon>,
+    lm: Option<&GramModel>,
+    fuzzy: &FuzzyConfig,
+    raw: &str,
+    limit: usize,
+) -> Vec<Candidate> {
     if limit > 0 {
         if let Some(model) = lm {
-            let beam = beam::candidates(
+            let beam = beam::candidates_with_lexicon(
                 dict,
                 user,
+                lex,
                 model,
                 fuzzy,
                 raw,
@@ -239,7 +290,7 @@ pub fn candidates_with_lm(
             }
         }
     }
-    candidates_with(dict, user, fuzzy, raw, limit)
+    candidates_with_lexicon(dict, user, lex, fuzzy, raw, limit)
 }
 
 /// Probes every spelling variant of `key` in the dictionary and merges the

@@ -9,10 +9,13 @@ use ior_config as user_config;
 use llm::ChatClient;
 use net::auth;
 use std::ffi::CString;
-use voice::asr::{self, AsrSettings};
+use std::sync::Arc;
+use voice::asr::{self, AsrSettings, HotwordsMode};
 use voice::engine::{self, EngineConfig, EngineOptions, EnginePolicy};
 use voice::hotkey::{self, Hotkey};
 use voice::sensevoice::SenseVoiceConfig;
+
+use super::lexicon_snapshot::VoiceLexiconSnapshot;
 
 /// Frozen voice settings handed to the worker thread (cloned per session).
 #[derive(Debug, Clone)]
@@ -42,6 +45,9 @@ pub struct VoiceSettings {
     pub live: bool,
     /// `voice.live_interval_ms` between live rounds.
     pub live_interval_ms: u32,
+    /// `voice.lexicon_correction`: deterministic personal-lexicon correction
+    /// after ASR (`04-3` / `04-4`).
+    pub lexicon_correction: bool,
     /// `[voice.asr]`: resolved engine chain, preferred engine first.
     pub asr: Vec<EngineConfig>,
     /// `[llm]` chat client when `llm.enabled = true`; `None` means the
@@ -49,6 +55,13 @@ pub struct VoiceSettings {
     pub llm: Option<ChatClient>,
     /// `llm.system_prompt`: optional override of the built-in polish prompt.
     pub system_prompt: String,
+    /// `llm.lexicon_max_entries`: max RAG entries injected per polish request.
+    pub llm_lexicon_max_entries: usize,
+    /// `llm.lexicon_max_chars`: max rendered chars of injected lexicon block.
+    pub llm_lexicon_max_chars: usize,
+    /// Immutable personal-lexicon snapshot shared lock-free across live/final
+    /// voice rounds (`Arc::clone` per session, hot-swapped on lexicon reload).
+    pub lexicon: Option<Arc<VoiceLexiconSnapshot>>,
 }
 
 /// Copies the config sections into worker settings. `hotkey = "none"`
@@ -86,6 +99,8 @@ pub fn settings_from_config_with(
         api_key_env: config.asr.api_key_env.clone(),
         language: config.asr.language.clone(),
         timeout_ms: u64::from(config.asr.timeout_ms),
+        hotwords_mode: map_hotwords_mode(config.asr.hotwords_mode),
+        hotwords_max_count: config.asr.hotwords_max_count as usize,
     };
     remote.model = resolve_model(remote.model.clone(), &remote, probe);
     let options = EngineOptions {
@@ -113,6 +128,7 @@ pub fn settings_from_config_with(
         max_duration_ms: config.voice.max_duration_ms,
         live: config.voice.live,
         live_interval_ms: config.voice.live_interval_ms,
+        lexicon_correction: config.voice.lexicon_correction,
         asr,
         llm: config.llm.enabled.then(|| {
             let client = ChatClient::new(
@@ -130,6 +146,9 @@ pub fn settings_from_config_with(
             }
         }),
         system_prompt: config.llm.system_prompt.clone(),
+        llm_lexicon_max_entries: config.llm.lexicon_max_entries as usize,
+        llm_lexicon_max_chars: config.llm.lexicon_max_chars as usize,
+        lexicon: None,
     }
 }
 
@@ -204,6 +223,15 @@ fn probe_remote_model(remote: &AsrSettings) -> Result<String, String> {
     asr::resolve_auto_model(remote)
 }
 
+fn map_hotwords_mode(mode: user_config::HotwordsMode) -> HotwordsMode {
+    match mode {
+        user_config::HotwordsMode::Auto => HotwordsMode::Auto,
+        user_config::HotwordsMode::Hotwords => HotwordsMode::Hotwords,
+        user_config::HotwordsMode::Prompt => HotwordsMode::Prompt,
+        user_config::HotwordsMode::Off => HotwordsMode::Off,
+    }
+}
+
 fn engine_policy(mode: user_config::AsrEngineMode) -> EnginePolicy {
     match mode {
         user_config::AsrEngineMode::Auto => EnginePolicy::Auto,
@@ -224,6 +252,13 @@ fn log_engine_chain(chain: &[EngineConfig], mode: user_config::AsrEngineMode) {
         return;
     }
     eprintln!("ior: asr engines: {}", engine::chain_summary(chain));
+    for item in chain {
+        if let EngineConfig::SenseVoice(sv) = item {
+            if let Some(reason) = sv.hotwords_support.unsupported_reason() {
+                eprintln!("ior: asr local sensevoice hotwords skipped ({reason})");
+            }
+        }
+    }
     let has_local = chain
         .iter()
         .any(|engine| matches!(engine, EngineConfig::SenseVoice(_)));

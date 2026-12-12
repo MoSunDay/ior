@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Ergonomic shortcut for `dict-tools lex` (personal lexicon quick entry & live reload).
+#
+# Examples:
+#   ior-lex add 仙盟问道 --tag 游戏 --pin
+#   ior-lex add Opencoder --alias 欧朋扣德 --desc "AI coding platform"
+#   ior-lex edit 仙盟问道 --add-alias 先蒙问道 --priority 300
+#   ior-lex list
+#   ior-lex search opencoder
+#   printf "大模型\n智能体\n" | ior-lex add --from-stdin --tag AI
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ -x "$ROOT/target/release/dict-tools" ]; then
+  exec "$ROOT/target/release/dict-tools" lex "$@"
+elif [ -x "$ROOT/target/debug/dict-tools" ]; then
+  exec "$ROOT/target/debug/dict-tools" lex "$@"
+elif command -v dict-tools >/dev/null 2>&1; then
+  exec dict-tools lex "$@"
+else
+  exec cargo run --quiet --release --manifest-path "$ROOT/Cargo.toml" -p dict-tools -- lex "$@"
+fi
