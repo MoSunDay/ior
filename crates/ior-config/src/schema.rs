@@ -8,6 +8,7 @@ use crate::model::{
 };
 use crate::value::{kind, Table, Value};
 
+mod dict;
 mod llm;
 mod voice;
 
@@ -34,6 +35,7 @@ pub fn from_table(table: &Table) -> Result<Loaded, String> {
         llm::parse_asr(legacy, "llm.asr", &mut warnings)?;
     }
     let mut engine = Engine::default();
+    let mut dict = None;
     let mut switches = None;
     let mut punct = None;
     let mut voice = None;
@@ -42,19 +44,21 @@ pub fn from_table(table: &Table) -> Result<Loaded, String> {
     for (key, value) in table.iter() {
         match key {
             "engine" => engine = parse_engine(value, &mut warnings)?,
+            "dict" => dict = Some(dict::parse_dict(value, &mut warnings)?),
             "switches" => switches = Some(parse_switches(value)?),
             "punct" => punct = Some(parse_punct(value)?),
             "voice" => voice = Some(voice::parse_voice(value, &mut warnings)?),
             "asr" => asr = Some(llm::parse_asr(value, "asr", &mut warnings)?),
             "llm" => llm = Some(llm::parse_llm(value, &mut warnings)?),
             other => warnings.push(format!(
-                "unknown key '{other}' (known sections: engine, switches, punct, voice, asr, llm)"
+                "unknown key '{other}' (known sections: engine, dict, switches, punct, voice, asr, llm)"
             )),
         }
     }
     Ok(Loaded {
         config: Config {
             engine,
+            dict: dict.unwrap_or_default(),
             switches: switches.unwrap_or_else(default_switches),
             punct: punct.unwrap_or_default(),
             voice: voice.unwrap_or_default(),
@@ -228,7 +232,7 @@ fn expect_count(value: &Value, path: &str) -> Result<usize, String> {
 
 /// Array of non-empty strings (keysym names); an empty array disables
 /// that paging direction.
-fn expect_str_array(value: &Value, path: &str) -> Result<Vec<String>, String> {
+pub(super) fn expect_str_array(value: &Value, path: &str) -> Result<Vec<String>, String> {
     match value {
         Value::Array(items) => {
             let mut out = Vec::new();
@@ -480,7 +484,7 @@ mod tests {
             vec![
                 "unknown key 'engine.fuzzy.typo'".to_string(),
                 "unknown key 'engine.whats_this'".to_string(),
-                "unknown key 'mystery' (known sections: engine, switches, punct, voice, asr, llm)"
+                "unknown key 'mystery' (known sections: engine, dict, switches, punct, voice, asr, llm)"
                     .to_string(),
             ]
         );
@@ -612,7 +616,7 @@ mod tests {
         let loaded = from_table(&t).expect("typo is a warning");
         assert_eq!(
             loaded.warnings,
-            vec!["unknown key 'voise' (known sections: engine, switches, punct, voice, asr, llm)"]
+            vec!["unknown key 'voise' (known sections: engine, dict, switches, punct, voice, asr, llm)"]
         );
     }
 }

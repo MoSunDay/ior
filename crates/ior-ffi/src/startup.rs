@@ -122,6 +122,7 @@ pub fn to_engine_config(cfg: &user_config::Config) -> EngineConfig {
         },
         double_pinyin,
         user_learning: cfg.engine.user_learning,
+        auto_learn_sentence: cfg.dict.auto_learn_sentence,
         page_size: cfg.engine.page_size,
         prev_page_keys: cfg.engine.prev_page_keys.clone(),
         next_page_keys: cfg.engine.next_page_keys.clone(),
@@ -140,17 +141,79 @@ pub fn startup_dictionary() -> Dictionary {
 
 /// Installed `core.ior` from `resolved` when present and loadable, builtin otherwise.
 pub fn startup_dictionary_from(resolved: &RuntimePaths) -> Dictionary {
-    for path in paths::asset_paths(resolved, "core.ior") {
+    startup_dictionary_for(resolved, &user_config::Dict::default())
+}
+
+/// Loads and overlays every valid `.ior` layer listed in `dict_cfg.layers`
+/// (in order, using [`Dictionary::from_ior_layers`]). Searches
+/// `dict_cfg.extra_dirs` first, then `resolved.data_dirs`. Missing or corrupt
+/// individual layers log a diagnostic and are skipped; if no valid layer
+/// loads, falls back to [`Dictionary::builtin`].
+pub fn startup_dictionary_for(resolved: &RuntimePaths, dict_cfg: &user_config::Dict) -> Dictionary {
+    let search_dirs = build_dict_search_dirs(resolved, &dict_cfg.extra_dirs);
+    let mut valid_buffers: Vec<Vec<u8>> = Vec::new();
+    for layer in &dict_cfg.layers {
+        if let Some(bytes) = read_layer_bytes(layer, &search_dirs) {
+            valid_buffers.push(bytes);
+        }
+    }
+    if valid_buffers.is_empty() {
+        return Dictionary::builtin();
+    }
+    let refs: Vec<&[u8]> = valid_buffers.iter().map(Vec::as_slice).collect();
+    Dictionary::from_ior_layers(&refs).unwrap_or_else(|err| {
+        eprintln!("ior: dict overlay failed ({err}); falling back to builtin");
+        Dictionary::builtin()
+    })
+}
+
+pub(crate) fn build_dict_search_dirs(
+    resolved: &RuntimePaths,
+    extra_dirs: &[String],
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for raw in extra_dirs {
+        let expanded = expand_tilde(raw, home.as_deref());
+        if !dirs.contains(&expanded) {
+            dirs.push(expanded);
+        }
+    }
+    for dir in &resolved.data_dirs {
+        if !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    dirs
+}
+
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let (Some(rest), Some(h)) = (raw.strip_prefix("~/"), home) {
+        h.join(rest)
+    } else if raw == "~" {
+        home.map_or_else(|| PathBuf::from(raw), Path::to_path_buf)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn read_layer_bytes(layer: &str, search_dirs: &[PathBuf]) -> Option<Vec<u8>> {
+    let candidate_paths: Vec<PathBuf> = if Path::new(layer).is_absolute() {
+        vec![PathBuf::from(layer)]
+    } else {
+        search_dirs.iter().map(|d| d.join(layer)).collect()
+    };
+    for path in candidate_paths {
         match fs::read(&path) {
             Ok(bytes) => match Dictionary::from_ior_bytes(&bytes) {
-                Ok(dict) => return dict,
+                Ok(_) => return Some(bytes),
                 Err(err) => eprintln!("ior: {}: {err}", path.display()),
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => eprintln!("ior: {}: {err}", path.display()),
         }
     }
-    Dictionary::builtin()
+    None
 }
 
 /// Optional language model for a fresh client using default paths.

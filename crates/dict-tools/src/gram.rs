@@ -77,25 +77,176 @@ pub fn total_weight(counts: &GramCounts) -> u64 {
 /// simply count twice, mirroring how word frequency would double-count.
 pub fn train_counts(entries: &[Entry]) -> GramCounts {
     let mut counts = GramCounts::default();
+    add_entries(&mut counts, entries, 1);
+    counts
+}
+
+/// Incrementally accumulates within-word 1/2/3-gram character counts from
+/// `entries`, scaling each entry frequency by `weight_scale` (`>= 1`).
+pub fn add_entries(counts: &mut GramCounts, entries: &[Entry], weight_scale: u64) {
+    let scale = weight_scale.max(1);
     for entry in entries {
-        let weight = u64::from(entry.freq);
+        let weight = u64::from(entry.freq).saturating_mul(scale);
         let chars: Vec<char> = entry.hanzi.chars().collect();
-        for start in 0..chars.len() {
-            for order in 1..=3 {
-                let Some(window) = chars.get(start..start + order) else {
-                    break;
-                };
-                let key: String = window.iter().collect();
-                let slot = match order {
-                    1 => &mut counts.unigrams,
-                    2 => &mut counts.bigrams,
-                    _ => &mut counts.trigrams,
-                };
-                *slot.entry(key).or_insert(0) += weight;
+        accumulate_span(counts, &chars, weight);
+    }
+}
+
+/// Incrementally accumulates cross-word 1/2/3-gram character counts from plain
+/// Chinese UTF-8 text. Lines starting with `#` are ignored; punctuation,
+/// whitespace, and non-CJK characters act as span boundaries.
+pub fn add_corpus_text(counts: &mut GramCounts, text: &str, weight: u64) {
+    if weight == 0 {
+        return;
+    }
+    let mut span: Vec<char> = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        span.clear();
+        for ch in line.chars() {
+            if is_cjk_char(ch) {
+                span.push(ch);
+            } else if !span.is_empty() {
+                accumulate_span(counts, &span, weight);
+                span.clear();
             }
         }
+        if !span.is_empty() {
+            accumulate_span(counts, &span, weight);
+        }
     }
-    counts
+}
+
+/// Drops bigrams with raw count `< min_bigram` and trigrams with raw count
+/// `< min_trigram`, keeping all unigrams intact so single-char smoothing never
+/// loses vocabulary coverage. Returns `(dropped_bigrams, dropped_trigrams)`.
+pub fn prune_rare(counts: &mut GramCounts, min_bigram: u64, min_trigram: u64) -> (usize, usize) {
+    let bi_before = counts.bigrams.len();
+    if min_bigram > 0 {
+        counts.bigrams.retain(|_, v| *v >= min_bigram);
+    }
+    let tri_before = counts.trigrams.len();
+    if min_trigram > 0 {
+        counts.trigrams.retain(|_, v| *v >= min_trigram);
+    }
+    (
+        bi_before - counts.bigrams.len(),
+        tri_before - counts.trigrams.len(),
+    )
+}
+
+/// Options for [`train_from_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainOptions {
+    /// Additional dictionary paths (`.ior`, TSV, or Rime `dict.yaml`) to merge.
+    pub extra_dicts: Vec<String>,
+    /// Plain UTF-8 Chinese corpus text files for cross-word n-gram statistics.
+    pub corpora: Vec<String>,
+    /// Weight per occurrence of each corpus n-gram window (default `5000`).
+    pub corpus_weight: u64,
+    /// Minimum raw count required to retain a bigram (`0` = keep all).
+    pub min_bigram: u64,
+    /// Minimum raw count required to retain a trigram (`0` = keep all).
+    pub min_trigram: u64,
+}
+
+impl Default for TrainOptions {
+    fn default() -> Self {
+        TrainOptions {
+            extra_dicts: Vec::new(),
+            corpora: Vec::new(),
+            corpus_weight: 5_000,
+            min_bigram: 0,
+            min_trigram: 0,
+        }
+    }
+}
+
+/// Summary produced by [`train_from_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainStats {
+    pub unigrams: usize,
+    pub bigrams: usize,
+    pub trigrams: usize,
+    pub dropped_bigrams: usize,
+    pub dropped_trigrams: usize,
+    pub raw_total_weight: u64,
+    pub bytes: usize,
+}
+
+/// Trains a `.gram` v1 model from a primary dictionary (`.ior`, TSV, or Rime
+/// `dict.yaml`), optional extra dictionaries, and optional plain-text Chinese
+/// corpora, pruning low-count higher-order n-grams when requested.
+pub fn train_from_files(
+    primary_dict: &str,
+    output: &str,
+    opts: &TrainOptions,
+) -> Result<TrainStats, crate::bundle::BundleError> {
+    let mut counts = GramCounts::default();
+    for path in std::iter::once(primary_dict).chain(opts.extra_dicts.iter().map(String::as_str)) {
+        let bytes = std::fs::read(path).map_err(|err| {
+            crate::bundle::BundleError::Io(format!("cannot read '{path}': {err}"))
+        })?;
+        let entries = if bytes.starts_with(crate::format::MAGIC) {
+            crate::format::deserialize(&bytes)
+                .map_err(|err| crate::bundle::BundleError::Format(format!("{path}: {err}")))?
+        } else {
+            let text = String::from_utf8(bytes).map_err(|err| {
+                crate::bundle::BundleError::Format(format!("{path}: invalid UTF-8: {err}"))
+            })?;
+            let src = crate::source::load_source(&text)
+                .map_err(|err| crate::bundle::BundleError::Format(format!("{path}: {err}")))?;
+            crate::format::normalize(src.entries)
+        };
+        add_entries(&mut counts, &entries, 1);
+    }
+    for corpus_path in &opts.corpora {
+        let text = std::fs::read_to_string(corpus_path).map_err(|err| {
+            crate::bundle::BundleError::Io(format!("cannot read '{corpus_path}': {err}"))
+        })?;
+        add_corpus_text(&mut counts, &text, opts.corpus_weight);
+    }
+    let (dropped_bigrams, dropped_trigrams) =
+        prune_rare(&mut counts, opts.min_bigram, opts.min_trigram);
+    let raw_total_weight = total_weight(&counts);
+    let bytes = counts.to_gram_bytes();
+    std::fs::write(output, &bytes)
+        .map_err(|err| crate::bundle::BundleError::Io(format!("cannot write '{output}': {err}")))?;
+    Ok(TrainStats {
+        unigrams: counts.unigrams.len(),
+        bigrams: counts.bigrams.len(),
+        trigrams: counts.trigrams.len(),
+        dropped_bigrams,
+        dropped_trigrams,
+        raw_total_weight,
+        bytes: bytes.len(),
+    })
+}
+
+fn accumulate_span(counts: &mut GramCounts, chars: &[char], weight: u64) {
+    for start in 0..chars.len() {
+        for order in 1..=3 {
+            let Some(window) = chars.get(start..start + order) else {
+                break;
+            };
+            let key: String = window.iter().collect();
+            let slot = match order {
+                1 => &mut counts.unigrams,
+                2 => &mut counts.bigrams,
+                _ => &mut counts.trigrams,
+            };
+            *slot.entry(key).or_insert(0) += weight;
+        }
+    }
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
 }
 
 impl GramCounts {
@@ -385,5 +536,32 @@ mod tests {
         let bytes = counts.to_gram_bytes();
         assert_eq!(bytes.len(), HEADER_BYTES);
         assert_eq!(parse_gram(&bytes).expect("round trip"), counts);
+    }
+
+    #[test]
+    fn corpus_text_accumulates_cross_word_ngrams_and_respects_boundaries() {
+        let mut counts = GramCounts::default();
+        add_corpus_text(&mut counts, "# comment line\n大模型，很好！\n", 50);
+        assert_eq!(unigrams(&counts)["大"], 50);
+        assert_eq!(bigrams(&counts)["大模"], 50);
+        assert_eq!(trigrams(&counts)["大模型"], 50);
+        assert_eq!(bigrams(&counts)["很好"], 50);
+        assert!(bigrams(&counts).get("型很").is_none());
+    }
+
+    #[test]
+    fn prune_rare_drops_low_count_higher_orders_only() {
+        let mut counts = train_counts(&[
+            entry("da'mo'xing", "大模型", 100),
+            entry("xi'shao", "稀少词", 2),
+        ]);
+        let (bi_drop, tri_drop) = prune_rare(&mut counts, 10, 10);
+        assert_eq!(bi_drop, 2);
+        assert_eq!(tri_drop, 1);
+        assert!(unigrams(&counts).contains_key("稀"));
+        assert!(bigrams(&counts).contains_key("大模"));
+        assert!(!bigrams(&counts).contains_key("稀少"));
+        assert!(trigrams(&counts).contains_key("大模型"));
+        assert!(!trigrams(&counts).contains_key("稀少词"));
     }
 }

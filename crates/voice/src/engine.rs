@@ -10,9 +10,10 @@
 use std::fs;
 use std::path::Path;
 
-use crate::asr::{self, AsrSettings};
+use crate::asr::{self, AsrRequestOptions, AsrSettings};
 use crate::capture;
 use crate::sensevoice::{self, SenseVoiceConfig, SenseVoiceSettings};
+use crate::sherpa_hotwords;
 
 /// `voice.asr.engine`: which engine(s) to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,7 +133,7 @@ pub struct Transcription {
 /// engine logs one journal line and the next engine is tried; if every
 /// engine fails the returned error carries each attempt once.
 pub fn transcribe_best(chain: &[EngineConfig], wav: &[u8]) -> Result<Transcription, String> {
-    transcribe_best_inner(chain, wav, "", &|| false)
+    transcribe_best_inner(chain, wav, &AsrRequestOptions::default(), &|| false)
 }
 
 /// Like [`transcribe_best`], with a recent-transcript prompt. Only remote
@@ -142,7 +143,15 @@ pub fn transcribe_best_with_prompt(
     wav: &[u8],
     prompt: &str,
 ) -> Result<Transcription, String> {
-    transcribe_best_inner(chain, wav, prompt, &|| false)
+    transcribe_best_inner(
+        chain,
+        wav,
+        &AsrRequestOptions {
+            prompt,
+            hotwords: &[],
+        },
+        &|| false,
+    )
 }
 
 /// Like [`transcribe_best`], but checks `cancelled` before and after each
@@ -153,7 +162,7 @@ pub fn transcribe_best_with_cancel<F: Fn() -> bool>(
     wav: &[u8],
     cancelled: &F,
 ) -> Result<Transcription, String> {
-    transcribe_best_inner(chain, wav, "", cancelled)
+    transcribe_best_inner(chain, wav, &AsrRequestOptions::default(), cancelled)
 }
 
 /// [`transcribe_best_with_prompt`] plus the cancellation check used by the
@@ -164,13 +173,32 @@ pub fn transcribe_best_with_prompt_and_cancel<F: Fn() -> bool>(
     prompt: &str,
     cancelled: &F,
 ) -> Result<Transcription, String> {
-    transcribe_best_inner(chain, wav, prompt, cancelled)
+    transcribe_best_with_options_and_cancel(
+        chain,
+        wav,
+        &AsrRequestOptions {
+            prompt,
+            hotwords: &[],
+        },
+        cancelled,
+    )
+}
+
+/// Runs the chain with optional per-request prompt and personal-lexicon
+/// hotwords plus cancellation polling.
+pub fn transcribe_best_with_options_and_cancel<F: Fn() -> bool>(
+    chain: &[EngineConfig],
+    wav: &[u8],
+    options: &AsrRequestOptions<'_>,
+    cancelled: &F,
+) -> Result<Transcription, String> {
+    transcribe_best_inner(chain, wav, options, cancelled)
 }
 
 fn transcribe_best_inner<F: Fn() -> bool>(
     chain: &[EngineConfig],
     wav: &[u8],
-    prompt: &str,
+    options: &AsrRequestOptions<'_>,
     cancelled: &F,
 ) -> Result<Transcription, String> {
     if chain.is_empty() {
@@ -185,9 +213,15 @@ fn transcribe_best_inner<F: Fn() -> bool>(
             return Err("cancelled".to_string());
         }
         let result = match engine {
-            EngineConfig::SenseVoice(settings) => sensevoice::transcribe(settings, wav),
+            EngineConfig::SenseVoice(settings) => {
+                let hw = sherpa_hotwords::entries_from_terms(
+                    options.hotwords,
+                    sherpa_hotwords::DEFAULT_HOTWORDS_SCORE,
+                );
+                sensevoice::transcribe_with_hotwords(settings, wav, &hw)
+            }
             EngineConfig::Remote(settings) => {
-                asr::transcribe_with_prompt_and_cancel(settings, wav, prompt, cancelled)
+                asr::transcribe_with_options_and_cancel(settings, wav, options, cancelled)
             }
         };
         if cancelled() {

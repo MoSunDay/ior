@@ -33,6 +33,11 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, Gtk, Pango  # noqa: E402
 
+from ior_lexicon_backend import (  # noqa: E402
+    close_lexicon_store,
+    open_lexicon_store,
+)
+from ior_lexicon_page import build_lexicon_page  # noqa: E402
 from ior_settings_backend import (  # noqa: E402
     ConfigStoreBackend,
     ModelSettings,
@@ -252,10 +257,18 @@ class ModelConfigPage(Gtk.Box):
 class IorSettingsWindow(Gtk.ApplicationWindow):
     """Extensible standalone settings window for ior."""
 
-    def __init__(self, app: Gtk.Application, store: ConfigStoreBackend) -> None:
+    def __init__(
+        self,
+        app: Gtk.Application,
+        store: ConfigStoreBackend,
+        lexicon_store: dict,
+        data_dir: Optional[str] = None,
+        initial_page: str = "models",
+    ) -> None:
         super().__init__(application=app, title="ior 设置")
         self._store = store
-        self.set_default_size(760, 580)
+        self._lexicon_store = lexicon_store
+        self.set_default_size(880, 640)
         self.set_border_width(0)
         self.set_icon_name("ior")
 
@@ -276,9 +289,18 @@ class IorSettingsWindow(Gtk.ApplicationWindow):
         page_scroll.add(self._model_page)
         self._stack.add_titled(page_scroll, "models", "模型配置")
 
+        self._lexicon_page = build_lexicon_page(
+            parent_win=self,
+            config_store=self._store,
+            lexicon_store=self._lexicon_store,
+            data_dir=data_dir,
+            set_status=self._set_status,
+        )
+        self._stack.add_titled(self._lexicon_page["widget"], "lexicon", "个人词库与词包")
+
         sidebar = Gtk.StackSidebar()
         sidebar.set_stack(self._stack)
-        sidebar.set_size_request(148, -1)
+        sidebar.set_size_request(156, -1)
         sidebar.get_style_context().add_class("ior-sidebar")
 
         body.pack_start(sidebar, False, False, 0)
@@ -309,10 +331,10 @@ class IorSettingsWindow(Gtk.ApplicationWindow):
         reload_btn.connect("clicked", lambda _b: self.reload_from_disk())
         action_bar.pack_end(reload_btn, False, False, 0)
 
-        save_btn = Gtk.Button(label="保存并生效")
-        save_btn.get_style_context().add_class("suggested-action")
-        save_btn.connect("clicked", lambda _b: self._on_save())
-        action_bar.pack_end(save_btn, False, False, 0)
+        self._save_btn = Gtk.Button(label="保存并生效")
+        self._save_btn.get_style_context().add_class("suggested-action")
+        self._save_btn.connect("clicked", lambda _b: self._on_save())
+        action_bar.pack_end(self._save_btn, False, False, 0)
         footer.pack_start(action_bar, False, False, 0)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -323,8 +345,18 @@ class IorSettingsWindow(Gtk.ApplicationWindow):
         root.pack_start(footer, False, False, 0)
         self.add(root)
 
+        self._stack.connect("notify::visible-child-name", self._on_page_changed)
         self.connect("key-press-event", self._on_key_press)
         self.reload_from_disk(quiet=True)
+        if initial_page in ("models", "lexicon"):
+            self._stack.set_visible_child_name(initial_page)
+        self._on_page_changed()
+
+    def _on_page_changed(self, *_args: object) -> None:
+        is_models = self._stack.get_visible_child_name() == "models"
+        self._save_btn.set_visible(is_models)
+        if not is_models:
+            self._lexicon_page["refresh"](reload_disk=True)
 
     def _set_status(self, message: str, level: str = "dim") -> None:
         ctx = self._status_label.get_style_context()
@@ -348,10 +380,11 @@ class IorSettingsWindow(Gtk.ApplicationWindow):
 
     def reload_from_disk(self, quiet: bool = False) -> None:
         self._model_page.set_values(self._store.reload())
+        self._lexicon_page["refresh"](reload_disk=True)
         if quiet:
-            self._set_status("修改后点击「保存并生效」，无需重启 fcitx5", "dim")
+            self._set_status("个人词库更改自动实时生效；模型配置修改后点击「保存并生效」", "dim")
         else:
-            self._set_status("已从配置文件重新加载", "dim")
+            self._set_status("已从配置文件与个人词库重新加载", "dim")
 
     def _on_save(self) -> None:
         rc, err = self._store.save_model(self._model_page.get_values())
@@ -375,8 +408,9 @@ class IorSettingsWindow(Gtk.ApplicationWindow):
     def _on_key_press(self, _win: Gtk.Widget, event: Gdk.EventKey) -> bool:
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
         if ctrl and event.keyval in (Gdk.KEY_s, Gdk.KEY_S):
-            self._on_save()
-            return True
+            if self._stack.get_visible_child_name() == "models":
+                self._on_save()
+                return True
         if event.keyval == Gdk.KEY_Escape:
             self.close()
             return True
@@ -384,15 +418,23 @@ class IorSettingsWindow(Gtk.ApplicationWindow):
 
 
 class IorSettingsApp(Gtk.Application):
-    def __init__(self, config_dir: Optional[str]) -> None:
+    def __init__(
+        self,
+        config_dir: Optional[str],
+        data_dir: Optional[str] = None,
+        initial_page: str = "models",
+    ) -> None:
         flags = (
             Gio.ApplicationFlags.NON_UNIQUE
-            if config_dir
+            if (config_dir or data_dir)
             else Gio.ApplicationFlags.FLAGS_NONE
         )
         super().__init__(application_id="org.ior.Settings", flags=flags)
         self._config_dir = config_dir
+        self._data_dir = data_dir
+        self._initial_page = initial_page
         self._store: Optional[ConfigStoreBackend] = None
+        self._lexicon_store: Optional[dict] = None
         self._win: Optional[IorSettingsWindow] = None
 
     def do_startup(self) -> None:
@@ -408,12 +450,24 @@ class IorSettingsApp(Gtk.Application):
     def do_activate(self) -> None:
         if self._store is None:
             self._store = ConfigStoreBackend(config_dir=self._config_dir)
+        if self._lexicon_store is None:
+            self._lexicon_store = open_lexicon_store(data_dir=self._data_dir)
         if self._win is None or not self._win.get_visible():
-            self._win = IorSettingsWindow(self, self._store)
+            self._win = IorSettingsWindow(
+                self,
+                self._store,
+                self._lexicon_store,
+                data_dir=self._data_dir,
+                initial_page=self._initial_page,
+            )
             self._win.show_all()
+            self._win._on_page_changed()
         self._win.present()
 
     def do_shutdown(self) -> None:
+        if self._lexicon_store is not None:
+            close_lexicon_store(self._lexicon_store)
+            self._lexicon_store = None
         if self._store is not None:
             self._store.close()
             self._store = None
@@ -427,8 +481,57 @@ def main(argv: list[str]) -> int:
         default=None,
         help="Override config directory (default: ~/.config/fcitx5/ior)",
     )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override data directory for lexicon.tsv (default: ~/.local/share/fcitx5/ior)",
+    )
+    parser.add_argument(
+        "--quick-add",
+        action="store_true",
+        help="Open the lightweight personal-lexicon quick-add popup",
+    )
+    parser.add_argument(
+        "--fix-voice",
+        action="store_true",
+        help="Open the quick voice-misrecognition correction dialog",
+    )
+    parser.add_argument(
+        "--term",
+        default=None,
+        help="Optional prefill term for --quick-add / --fix-voice",
+    )
+    parser.add_argument(
+        "--misheard",
+        default=None,
+        help="Optional prefill misheard phrase for --fix-voice",
+    )
+    parser.add_argument(
+        "--page",
+        choices=("models", "lexicon"),
+        default="models",
+        help="Initial sidebar page to open (models | lexicon)",
+    )
     args, remaining = parser.parse_known_args(argv[1:])
-    app = IorSettingsApp(config_dir=args.config_dir)
+    if args.quick_add:
+        from ior_quick_add import run_quick_add
+
+        return int(run_quick_add(data_dir=args.data_dir, initial_term=args.term))
+    if args.fix_voice:
+        from ior_quick_add import run_fix_voice
+
+        return int(
+            run_fix_voice(
+                data_dir=args.data_dir,
+                initial_misheard=args.misheard,
+                initial_term=args.term,
+            )
+        )
+    app = IorSettingsApp(
+        config_dir=args.config_dir,
+        data_dir=args.data_dir,
+        initial_page=args.page,
+    )
     return int(app.run([argv[0], *remaining]))
 
 

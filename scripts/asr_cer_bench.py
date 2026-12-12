@@ -14,12 +14,15 @@ Usage:
         Qwen/Qwen3-ASR-1.7B /tmp/aishell-200/manifest.json --out /tmp/qwen.json
 """
 import argparse
+import ipaddress
 import json
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 try:
     from zhconv import convert as _zh_convert
@@ -60,14 +63,57 @@ def levenshtein(a, b):
     return prev[-1]
 
 
+def is_lan_url(endpoint):
+    """Returns True for localhost, private IPs, `.local`, or bare LAN hostnames."""
+    host = (urllib.parse.urlparse(endpoint).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or "." not in host:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def parse_hotwords(spec):
+    """Parses comma/space-separated hotwords or `@file` (one term/TSV per line)."""
+    if not spec:
+        return []
+    raw = Path(spec[1:]).read_text(encoding="utf-8") if spec.startswith("@") else spec
+    terms = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "\t" in s:
+            terms.append(s.split("\t", 1)[0].strip())
+        else:
+            terms.extend(p.strip() for p in re.split(r"[,，\s]+", s) if p.strip())
+    deduped = []
+    seen = set()
+    for t in terms:
+        k = t.lower()
+        if t and k not in seen:
+            seen.add(k)
+            deduped.append(t)
+    return deduped
+
+
 def transcribe(endpoint, model, wav_path, language="zh", temperature=None,
-               timeout=300):
+               hotwords_mode="none", hotwords=(), timeout=300, noproxy=False):
     """One multipart POST; returns (elapsed_seconds, transcript)."""
     boundary = "----iorCER" + uuid.uuid4().hex
     fields = [("model", model), ("language", language),
               ("response_format", "text")]
     if temperature is not None:
         fields.append(("temperature", str(temperature)))
+    hw_str = " ".join(hotwords).strip()
+    if hw_str and hotwords_mode == "hotwords":
+        fields.append(("hotwords", hw_str))
+    elif hw_str and hotwords_mode == "prompt":
+        fields.append(("prompt", hw_str))
     parts = []
     for name, value in fields:
         parts.append(
@@ -81,8 +127,11 @@ def transcribe(endpoint, model, wav_path, language="zh", temperature=None,
     request = urllib.request.Request(
         endpoint, data=b"".join(parts),
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    opener = (urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              if (noproxy or is_lan_url(endpoint))
+              else urllib.request.build_opener())
     start = time.monotonic()
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with opener.open(request, timeout=timeout) as response:
         body = response.read().decode("utf-8", "replace").strip()
     secs = time.monotonic() - start
     if body.startswith("{"):
@@ -93,24 +142,42 @@ def transcribe(endpoint, model, wav_path, language="zh", temperature=None,
     return secs, body.strip()
 
 
-def benchmark(endpoint, model, items, temperature=None, use_t2s=True):
+def detect_hotword_echo(ref_norm, hyp_norm, hotwords, use_t2s=True):
+    """Returns unexpected hotwords that appeared in `hyp` but not in `ref`."""
+    echoed = []
+    for hw in hotwords:
+        hw_n = normalize(hw, use_t2s)
+        if len(hw_n) >= 2 and hw_n in hyp_norm and hw_n not in ref_norm:
+            echoed.append(hw)
+    return echoed
+
+
+def benchmark(endpoint, model, items, temperature=None, use_t2s=True,
+              hotwords_mode="none", hotwords=(), noproxy=False):
     """Yields one result dict per item; pure apart from the HTTP call."""
     for item in items:
         try:
             secs, hyp = transcribe(endpoint, model, item["wav"],
-                                   temperature=temperature)
+                                   temperature=temperature,
+                                   hotwords_mode=hotwords_mode,
+                                   hotwords=hotwords, noproxy=noproxy)
         except Exception as exc:  # noqa: BLE001 - report and continue
             yield {**item, "error": str(exc)}
             continue
         ref = normalize(item["text"], use_t2s)
         hyp_n = normalize(hyp, use_t2s)
         dist = levenshtein(ref, hyp_n)
+        terms = item.get("terms") or []
+        term_hits = sum(1 for t in terms if normalize(t, use_t2s) in hyp_n)
+        echoed = detect_hotword_echo(ref, hyp_n, hotwords, use_t2s)
         yield {**item, "secs": round(secs, 3), "hyp": hyp,
                "errors": dist, "ref_chars": len(ref),
                "cer": round(dist / max(len(ref), 1), 4),
                "no_numeral_errors": levenshtein(strip_numerals(ref),
                                                  strip_numerals(hyp_n)),
-               "no_numeral_chars": len(strip_numerals(ref))}
+               "no_numeral_chars": len(strip_numerals(ref)),
+               "term_hits": term_hits, "term_total": len(terms),
+               "echoed_hotwords": echoed}
 
 
 def summarize(results):
@@ -120,11 +187,16 @@ def summarize(results):
     err = sum(r["errors"] for r in ok)
     ref_nd = sum(r["no_numeral_chars"] for r in ok)
     err_nd = sum(r["no_numeral_errors"] for r in ok)
+    term_hits = sum(r.get("term_hits", 0) for r in ok)
+    term_total = sum(r.get("term_total", 0) for r in ok)
+    echo_utts = sum(1 for r in ok if r.get("echoed_hotwords"))
     return {"model": results[0].get("model") if results else None,
             "n": len(results), "failed": len(results) - len(ok),
             "ref_chars": ref, "errors": err,
             "cer": round(err / max(ref, 1), 4),
             "no_numeral_cer": round(err_nd / max(ref_nd, 1), 4),
+            "term_hits": term_hits, "term_total": term_total,
+            "echo_utts": echo_utts,
             "avg_secs": round(sum(r["secs"] for r in ok) / max(len(ok), 1), 3)}
 
 
@@ -134,6 +206,12 @@ def main():
     parser.add_argument("model")
     parser.add_argument("manifest")
     parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--hotwords-mode", choices=("none", "hotwords", "prompt"),
+                        default="none", help="how to pass --hotwords in multipart form")
+    parser.add_argument("--hotwords", default="",
+                        help="comma/space-separated hotwords or @file path")
+    parser.add_argument("--noproxy", action="store_true",
+                        help="always bypass HTTP_PROXY (LAN hosts bypass automatically)")
     parser.add_argument("--out", default=None)
     parser.add_argument("--no-t2s", action="store_true",
                         help="skip traditional->simplified normalization")
@@ -142,14 +220,18 @@ def main():
         print("warning: zhconv not installed; t2s normalization disabled",
               file=sys.stderr)
     items = json.load(open(args.manifest, encoding="utf-8"))
+    hw = parse_hotwords(args.hotwords)
     results = []
     for result in benchmark(args.endpoint, args.model, items,
-                            args.temperature, not args.no_t2s):
+                            args.temperature, not args.no_t2s,
+                            args.hotwords_mode, hw, args.noproxy):
         results.append({**result, "model": args.model})
         if "hyp" in result:
             print(json.dumps({"utt": result["utt"], "secs": result["secs"],
                               "cer": result["cer"], "ref": result["text"],
-                              "hyp": result["hyp"]}, ensure_ascii=False),
+                              "hyp": result["hyp"],
+                              "echoed": result["echoed_hotwords"]},
+                             ensure_ascii=False),
                   flush=True)
         else:
             print(json.dumps({"utt": result["utt"],

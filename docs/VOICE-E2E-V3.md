@@ -234,6 +234,16 @@ D03 步骤：`ssh node02 sudo -n systemctl stop ior-asr.service`（node04 部署
 | D03 | 手工停启 ASR 节点服务（见上） | 未主动停现网服务（由 C14 `dead_asr` 自动化覆盖同路径） |
 | E | `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` / `./scripts/check_line_limits.sh` / `scripts/voice-doctor.sh --full` | 全绿：525 Rust 单测 0 failed、clippy/fmt/行数门禁 OK、`libior.so` 39 符号（voice 17 个）、`voice-doctor.sh --full` **0 failing check(s)** |
 
+## 个人词库 + 语音语义理解回归（2026-12-12 实测通过）
+
+在点按开关与 `ctrl+1` 润色基线之上，新增个人词库专词 E2E 检查组（`scripts/voice_cabi_lexicon.py` 集成入 `voice_cabi_driver.py` 与 `voice-doctor.sh --full`）及 `node04` 34 句三档评测（`docs/LEXICON-RAG-EVAL.md`）：
+
+| 层 | 命令 / 检查项 | 结果 |
+|----|---------------|------|
+| A/B + 个人词库 | `scripts/voice-doctor.sh --full`（驱动 `voice_cabi_driver.py` 42 项，含 `lexicon_before_add_raw_passthrough`、`lexicon_live_upsert_0600`、`lexicon_pinyin_live_top1`、`lexicon_voice_deterministic_correction`、`lexicon_voice_llm_rag_injection`、`lexicon_voice_negative_zero_false_edit`、`lexicon_voice_negative_zero_rag_bloat`、`lexicon_voice_real_llm_understanding`） | **42 PASS / 0 failed**，**0 failing check(s)**；现网 `node02` Qwen3-ASR + `node04` Qwen3.8-27B 实时通过，零历史落盘 |
+| 语义润色三档评测 | `scripts/lexicon_rag_eval.py --endpoint http://node04:8081/v1/chat/completions --model Qwen3.8-27B --disable-thinking`（24 正样本 38 专词 + 10 日常负样本） | 专词召回 2.6% → 63.2%（确定性纠偏 43.8 µs）→ **100.0%（38/38，含语义消歧 10/10）**，负样本幻觉 **0/10 (0%)**，Δp95 **+115.6 ms**（≤ 200 ms） |
+| E | `cargo fmt` / `clippy -D warnings` / `cargo test --workspace` / `check_line_limits.sh` / `ior-bench --release` / CMake `libior.so` / Python + macOS C ABI 校验 | 全绿：**638 Rust 单测 0 failed**、100k 编译 95.1 ms / 查询 P99 0.425 µs、现代整句字准确率 98.0%、12 个 macOS Swift 文件 65 个 C ABI 符号 100% 校验通过 |
+
 ## 注意事项
 
 - **GUI 回归会重启 fcitx5，运行中 XIM 客户端的 IC 随之消失，期间 live 配置指向

@@ -4,9 +4,11 @@
 
 use crate::value::{Table, Value};
 
+mod dict;
 mod llm;
 
-pub use llm::{ApiProtocol, Asr, Llm};
+pub use dict::Dict;
+pub use llm::{ApiProtocol, Asr, HotwordsMode, Llm};
 
 /// `engine.enter_action`: what Enter does to the un-committed preedit.
 /// Mirrors engine-core's `EnterAction`.
@@ -218,6 +220,9 @@ pub struct Voice {
     /// `voice.live_interval_ms`: audio interval between live partial
     /// transcriptions (500..=10000; other values are a schema error).
     pub live_interval_ms: u32,
+    /// `voice.lexicon_correction`: run deterministic personal-lexicon alias &
+    /// phonetic/fuzzy correction after ASR (default true).
+    pub lexicon_correction: bool,
     /// `[voice.asr]`: engine selection and local SenseVoice knobs.
     pub asr: VoiceAsr,
 }
@@ -234,6 +239,7 @@ impl Default for Voice {
             max_duration_ms: 60_000,
             live: true,
             live_interval_ms: 2_000,
+            lexicon_correction: true,
             asr: VoiceAsr::default(),
         }
     }
@@ -285,6 +291,8 @@ pub enum PunctValue {
 pub struct Config {
     /// The `[engine]` section.
     pub engine: Engine,
+    /// The `[dict]` section: multi-layer `.ior` overlays and personal lexicon.
+    pub dict: Dict,
     /// `[switches]`: dynamic bool switch table (any name accepted; the
     /// addon maps the ones it knows, e.g. ascii_mode/full_shape).
     pub switches: Vec<(String, bool)>,
@@ -304,6 +312,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             engine: Engine::default(),
+            dict: Dict::default(),
             switches: default_switches(),
             punct: Vec::new(),
             voice: Voice::default(),
@@ -435,6 +444,10 @@ pub fn to_table(config: &Config) -> Table {
         "live_interval_ms".into(),
         Value::Int(i64::from(config.voice.live_interval_ms)),
     );
+    voice.insert(
+        "lexicon_correction".into(),
+        Value::Bool(config.voice.lexicon_correction),
+    );
     let mut voice_asr = Table::new();
     voice_asr.insert(
         "engine".into(),
@@ -463,6 +476,7 @@ pub fn to_table(config: &Config) -> Table {
 
     let mut root = Table::new();
     root.insert("engine".into(), Value::Table(engine));
+    root.insert("dict".into(), Value::Table(dict::dict_table(&config.dict)));
     root.insert("switches".into(), Value::Table(switches));
     root.insert("punct".into(), Value::Table(punct));
     root.insert("voice".into(), Value::Table(voice));
@@ -543,7 +557,7 @@ mod tests {
     fn to_table_covers_voice_and_llm() {
         let table = to_table(&Config::default());
         let voice = table.get_table("voice").expect("voice");
-        assert_eq!(voice.len(), 10);
+        assert_eq!(voice.len(), 11);
         assert_eq!(str_of(voice.get("hotkey")), Some("ctrl+grave"));
         assert_eq!(str_of(voice.get("polish_hotkey")), Some("ctrl+1"));
         assert!(
@@ -555,13 +569,16 @@ mod tests {
         assert_eq!(int_of(voice.get("sample_rate")), Some(16_000));
         assert_eq!(bool_of(voice.get("live")), Some(true));
         assert_eq!(int_of(voice.get("live_interval_ms")), Some(2_000));
+        assert_eq!(bool_of(voice.get("lexicon_correction")), Some(true));
         let voice_asr = voice.get_table("asr").expect("voice.asr");
         assert_eq!(voice_asr.len(), 6);
         assert_eq!(str_of(voice_asr.get("engine")), Some("auto"));
         assert_eq!(bool_of(voice_asr.get("fallback")), Some(true));
         assert_eq!(int_of(voice_asr.get("sensevoice_threads")), Some(2));
         let llm = table.get_table("llm").expect("llm");
-        assert_eq!(llm.len(), 10);
+        assert_eq!(llm.len(), 12);
+        assert_eq!(int_of(llm.get("lexicon_max_entries")), Some(24));
+        assert_eq!(int_of(llm.get("lexicon_max_chars")), Some(1_200));
         assert!(llm.get("asr").is_none(), "ASR moved to the top level");
         assert!(llm.get("live").is_none(), "automatic live polish is gone");
         assert!(llm.get("surrounding_chars").is_none(), "no cursor context");
@@ -578,11 +595,13 @@ mod tests {
         assert_eq!(str_of(llm.get("system_prompt")), Some(""));
         assert_eq!(bool_of(llm.get("disable_thinking")), Some(true));
         let asr = table.get_table("asr").expect("asr");
-        assert_eq!(asr.len(), 7);
+        assert_eq!(asr.len(), 9);
         assert_eq!(str_of(asr.get("protocol")), Some("openai"));
         assert_eq!(str_of(asr.get("model")), Some("auto"));
         assert_eq!(str_of(asr.get("api_key")), Some(""));
         assert_eq!(int_of(asr.get("timeout_ms")), Some(15_000));
+        assert_eq!(str_of(asr.get("hotwords_mode")), Some("auto"));
+        assert_eq!(int_of(asr.get("hotwords_max_count")), Some(50));
         assert_eq!(
             str_of(asr.get("endpoint")),
             Some("http://node02:8000/v1/audio/transcriptions")

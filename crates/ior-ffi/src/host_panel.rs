@@ -3,13 +3,16 @@
 
 use std::time::{Duration, Instant};
 
+use engine_core::annotator;
+use engine_core::lexicon::{self, default_scope, LexiconEntry, DEFAULT_PRIORITY};
+use engine_core::session;
 use engine_core::width;
 
 use crate::engine_state::{self, IorEngine};
 use crate::host_keys::stop_host_capture;
 use crate::host_state::{
-    self, ACT_DELETE_CHANGED, ACT_ERROR_TIMER, ACT_HINT_TIMER, ACT_SAVE_USERDB, ACT_UPDATE_UI,
-    ACT_WIDTH_CHANGED, MODE_HINT_MS, VOICE_ERROR_MS, VOICE_STREAM_PAINT_MS,
+    self, ACT_DELETE_CHANGED, ACT_ERROR_TIMER, ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_SAVE_USERDB,
+    ACT_UPDATE_UI, ACT_WIDTH_CHANGED, MODE_HINT_MS, VOICE_ERROR_MS, VOICE_STREAM_PAINT_MS,
 };
 use crate::voice::{self, STATE_ERROR, STATE_IDLE, STATE_RECORDING};
 
@@ -40,6 +43,8 @@ pub fn refresh_panel(engine: &mut IorEngine) -> u32 {
     let preedit = engine.preedit_buf.to_str().unwrap_or("").to_string();
     let aux = if engine.host.delete_mode {
         "Click a candidate to delete it from the user dictionary (Esc exits)".to_string()
+    } else if engine.host.pin_mode {
+        "Click a candidate to pin to personal lexicon (Esc exits)".to_string()
     } else {
         engine.host.transient_hint.clone()
     };
@@ -198,6 +203,10 @@ pub fn select_candidate(engine: &mut IorEngine, page_local_index: u32) -> u32 {
         }
         return actions | refresh_panel(engine);
     }
+    if engine.host.pin_mode {
+        engine.host.pin_mode = false;
+        return pin_candidate(engine, page_local_index) | ACT_PIN_CHANGED;
+    }
 
     let mut actions = ACT_UPDATE_UI;
     if engine_state::select_page_local(engine, page_local_index) {
@@ -223,6 +232,11 @@ pub fn toggle_full_width(engine: &mut IorEngine) -> u32 {
 
 /// Toggles one-shot delete-learned-word mode from the menu/status area.
 pub fn toggle_delete_mode(engine: &mut IorEngine) -> u32 {
+    let mut actions = ACT_DELETE_CHANGED | ACT_UPDATE_UI | ACT_HINT_TIMER;
+    if engine.host.pin_mode {
+        engine.host.pin_mode = false;
+        actions |= ACT_PIN_CHANGED;
+    }
     engine.host.delete_mode = !engine.host.delete_mode;
     engine.host.transient_hint = if engine.host.delete_mode {
         "Click a candidate to delete it (Esc exits)".to_string()
@@ -230,7 +244,115 @@ pub fn toggle_delete_mode(engine: &mut IorEngine) -> u32 {
         "Delete mode off".to_string()
     };
     engine.host.hint_duration_ms = MODE_HINT_MS;
-    ACT_DELETE_CHANGED | ACT_UPDATE_UI | ACT_HINT_TIMER | refresh_panel(engine)
+    actions | refresh_panel(engine)
+}
+
+/// Toggles one-shot "Pin candidate to personal lexicon" mode from the menu.
+pub fn toggle_pin_mode(engine: &mut IorEngine) -> u32 {
+    let mut actions = ACT_PIN_CHANGED | ACT_UPDATE_UI | ACT_HINT_TIMER;
+    if engine.host.delete_mode {
+        engine.host.delete_mode = false;
+        actions |= ACT_DELETE_CHANGED;
+    }
+    engine.host.pin_mode = !engine.host.pin_mode;
+    engine.host.transient_hint = if engine.host.pin_mode {
+        "Click a candidate to pin to personal lexicon (Esc exits)".to_string()
+    } else {
+        "Pin mode off".to_string()
+    };
+    engine.host.hint_duration_ms = MODE_HINT_MS;
+    actions | refresh_panel(engine)
+}
+
+/// Promotes the candidate at `page_local_index` into the non-decaying personal
+/// lexicon (pinned, active for both pinyin and voice ASR/LLM) and persists
+/// `lexicon.tsv` atomically (`0600`).
+pub fn pin_candidate(engine: &mut IorEngine, page_local_index: u32) -> u32 {
+    let word = engine
+        .candidates_buf
+        .get(page_local_index as usize)
+        .and_then(|c| c.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    engine.host.hint_duration_ms = MODE_HINT_MS;
+    if word.is_empty() {
+        engine.host.transient_hint = "No candidate to pin".to_string();
+        return ACT_UPDATE_UI | ACT_HINT_TIMER | refresh_panel(engine);
+    }
+
+    let mut pinyins = resolve_candidate_pinyins(engine, &word);
+    if pinyins.is_empty() {
+        engine.host.transient_hint = format!("Cannot annotate '{word}' for personal lexicon");
+        return ACT_UPDATE_UI | ACT_HINT_TIMER | refresh_panel(engine);
+    }
+
+    let entry = if let Some(mut existing) = lexicon::get(&engine.session.lexicon, &word).cloned() {
+        for py in pinyins.drain(..) {
+            if !existing.pinyins.contains(&py) {
+                existing.pinyins.push(py);
+            }
+        }
+        existing.pinned = true;
+        existing.enabled = true;
+        existing.scope = default_scope();
+        existing
+    } else {
+        LexiconEntry {
+            term: word.clone(),
+            pinyins,
+            aliases: Vec::new(),
+            tags: vec!["pinned".to_string()],
+            description: String::new(),
+            priority: DEFAULT_PRIORITY,
+            pinned: true,
+            always_llm: false,
+            scope: default_scope(),
+            enabled: true,
+        }
+    };
+
+    match lexicon::upsert(&mut engine.session.lexicon, entry)
+        .map_err(crate::lexicon_store::LexiconSaveError::Invalid)
+        .and_then(|_| crate::lexicon_store::persist_engine_lexicon(engine))
+    {
+        Ok(()) => {
+            engine.host.transient_hint = format!("Pinned {word} to personal lexicon");
+        }
+        Err(_) => {
+            engine.host.transient_hint = format!("Failed to pin {word}");
+        }
+    }
+    ACT_UPDATE_UI | ACT_HINT_TIMER | refresh_panel(engine)
+}
+
+fn resolve_candidate_pinyins(engine: &mut IorEngine, word: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let typed_key = session::normalized_key(&engine.session.raw).unwrap_or_default();
+    if !typed_key.is_empty() {
+        let word_chars = word.chars().count();
+        let key_syls = typed_key.split('\'').count();
+        if word_chars == key_syls {
+            if let Ok(canon) = lexicon::normalize_pinyin_key(&typed_key) {
+                keys.push(canon);
+            }
+        }
+    }
+    if keys.is_empty() {
+        let ann = engine.lexicon_annotator.get_or_insert_with(|| {
+            std::sync::Arc::new(annotator::build_annotator(&engine.session.dict))
+        });
+        let auto = annotator::annotate_term(ann, word, 1);
+        if let Some(primary) = auto.primary {
+            keys.push(primary);
+        }
+    }
+    if keys.is_empty() && !typed_key.is_empty() {
+        if let Ok(canon) = lexicon::normalize_pinyin_key(&typed_key) {
+            keys.push(canon);
+        }
+    }
+    keys
 }
 
 /// Focus loss / client switch reset: cancels voice and clears composition
@@ -242,6 +364,10 @@ pub fn reset(engine: &mut IorEngine) -> u32 {
         engine.host.delete_mode = false;
         actions |= ACT_DELETE_CHANGED;
     }
+    if engine.host.pin_mode {
+        engine.host.pin_mode = false;
+        actions |= ACT_PIN_CHANGED;
+    }
     engine.host.voice_polish_down = false;
     engine.host.voice_hotkey_released_at = None;
     engine.host.voice_polish_released_at = None;
@@ -251,6 +377,7 @@ pub fn reset(engine: &mut IorEngine) -> u32 {
     engine.host.transient_hint.clear();
     actions |= stop_host_capture(engine);
     voice::cancel(&mut engine.voice);
+    voice::clear_last_committed(&mut engine.voice);
     engine_state::reset(engine);
     actions | refresh_panel(engine)
 }

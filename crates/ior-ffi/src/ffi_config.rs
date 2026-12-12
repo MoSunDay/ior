@@ -149,6 +149,134 @@ pub unsafe extern "C" fn ior_engine_reload_config(engine: *mut IorEngine) -> i32
     as_mut(engine).map_or(-1, config_store::reload_config)
 }
 
+/// Active `[dict].layers` formatted as a `|`-separated list.
+///
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_config_dict_layers(engine: *const IorEngine) -> *const c_char {
+    match as_ref(engine) {
+        Some(e) => e.model_config_bufs.dict_layers.as_ptr(),
+        None => empty_ptr(),
+    }
+}
+
+/// Validates, persists (`0600`), and hot-reloads `[dict].layers` (`|`-separated).
+/// Returns `0` ok, `-1` null, `1` invalid, `2` IO.
+///
+/// # Safety
+///
+/// `engine` and `layers_pipe` must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_set_dict_layers(
+    engine: *mut IorEngine,
+    layers_pipe: *const c_char,
+) -> i32 {
+    let Some(engine) = as_mut(engine) else {
+        return -1;
+    };
+    config_store::set_dict_layers(engine, &c_str_lossy(layers_pipe))
+}
+
+/// Lists installed `*.ior` dictionary packs (`name<TAB>size_bytes<TAB>enabled<TAB>path`
+/// lines) discovered from `engine`'s configured data and extra directories.
+///
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_available_dict_packs(engine: *mut IorEngine) -> *const c_char {
+    let Some(engine) = as_mut(engine) else {
+        return empty_ptr();
+    };
+    let rendered =
+        config_store::format_available_dict_packs(&engine.paths, &engine.user_config.dict);
+    engine.lexicon_stats_buf = crate::engine_state::to_cstring(&rendered);
+    engine.lexicon_stats_buf.as_ptr()
+}
+
+/// Imports external vocabulary text (TSV, Rime `.dict.yaml`, `ior-lexicon-v1`,
+/// or plain-text / Markdown wordlists with auto-annotation) directly into a
+/// live [`IorEngine`], persists atomically (`0600`) when `dry_run == 0`, and
+/// refreshes both pinyin and voice snapshots immediately.
+///
+/// # Safety
+///
+/// `engine` and all string pointers must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_lexicon_import_text(
+    engine: *mut IorEngine,
+    raw_text: *const c_char,
+    strategy: *const c_char,
+    default_tag: *const c_char,
+    default_priority: u32,
+    dry_run: u32,
+) -> *const c_char {
+    let Some(engine) = as_mut(engine) else {
+        return empty_ptr();
+    };
+    let strat_raw = c_str_lossy(strategy);
+    let parsed_strategy = if strat_raw.trim().is_empty() {
+        engine_core::lexicon_import::ImportStrategy::Skip
+    } else {
+        match engine_core::lexicon_import::ImportStrategy::parse(&strat_raw) {
+            Ok(s) => s,
+            Err(err) => {
+                engine.lexicon_tracker.last_error = err.clone();
+                engine.lexicon_error_buf = crate::engine_state::to_cstring(&err);
+                return empty_ptr();
+            }
+        }
+    };
+    let opts = engine_core::lexicon_import::ImportOptions {
+        strategy: parsed_strategy,
+        default_tag: c_str_lossy(default_tag),
+        default_priority,
+        dry_run: dry_run != 0,
+    };
+    let text = c_str_lossy(raw_text);
+    let ann = std::sync::Arc::clone(engine.lexicon_annotator.get_or_insert_with(|| {
+        std::sync::Arc::new(engine_core::annotator::build_annotator(
+            &engine.session.dict,
+        ))
+    }));
+    let report = engine_core::lexicon_import::import_into_lexicon(
+        &mut engine.session.lexicon,
+        &text,
+        Some(&ann),
+        &opts,
+    );
+    if !opts.dry_run {
+        if let Err(err) = crate::lexicon_store::persist_engine_lexicon(engine) {
+            let msg = match err {
+                crate::lexicon_store::LexiconSaveError::Invalid(m)
+                | crate::lexicon_store::LexiconSaveError::Io(m) => m,
+            };
+            engine.lexicon_tracker.last_error = msg.clone();
+            engine.lexicon_error_buf = crate::engine_state::to_cstring(&msg);
+            return empty_ptr();
+        }
+    }
+    let mut lines = vec![format!(
+        "format={}\ttotal={}\tadded={}\tconflicts={}\tfailed={}\tdry_run={}",
+        report.format.map_or("unknown", |f| f.name()),
+        report.total_rows,
+        report.added.len(),
+        report.conflicts.len(),
+        report.failed.len(),
+        u32::from(opts.dry_run),
+    )];
+    if let Some(warn) = &report.large_list_warning {
+        lines.push(format!("warning\t{warn}"));
+    }
+    for f in report.failed.iter().take(20) {
+        lines.push(format!("failed\t{}\t{}\t{}", f.line, f.reason, f.raw));
+    }
+    engine.lexicon_list_buf = crate::engine_state::to_cstring(&lines.join("\n"));
+    engine.lexicon_list_buf.as_ptr()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +350,42 @@ mod tests {
                 dir.join("config.toml").exists(),
                 "custom config_dir must stay hermetic and write inside itself"
             );
+            let next_layers = CString::new("core.ior|domain-it-ai.ior").unwrap();
+            assert_eq!(ior_engine_set_dict_layers(engine, next_layers.as_ptr()), 0);
+            assert_eq!(
+                read(ior_engine_config_dict_layers(engine)),
+                "core.ior|domain-it-ai.ior"
+            );
+            let packs = read(ior_engine_available_dict_packs(engine));
+            assert!(packs.contains("domain-it-ai.ior\t0\t1\t"), "{packs}");
+            let imp_raw = CString::new("- Qwen3\n").unwrap();
+            let imp_strat = CString::new("skip").unwrap();
+            let imp_tag = CString::new("AI").unwrap();
+            let dry = read(ior_engine_lexicon_import_text(
+                engine,
+                imp_raw.as_ptr(),
+                imp_strat.as_ptr(),
+                imp_tag.as_ptr(),
+                100,
+                1,
+            ));
+            assert!(
+                dry.contains("added=1") && dry.contains("dry_run=1"),
+                "{dry}"
+            );
+            let applied = read(ior_engine_lexicon_import_text(
+                engine,
+                imp_raw.as_ptr(),
+                imp_strat.as_ptr(),
+                imp_tag.as_ptr(),
+                100,
+                0,
+            ));
+            assert!(
+                applied.contains("added=1") && applied.contains("dry_run=0"),
+                "{applied}"
+            );
+            assert!(dir.join("lexicon.tsv").exists());
             ior_engine_free(engine);
         }
         let _ = std::fs::remove_dir_all(&dir);

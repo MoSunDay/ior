@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### feat(lexicon,voice,ui)：统一个人词库、现代词库扩容、多渠道录词与语音 ASR/LLM 语义理解全链路交付（2026-12-12）
+
+- **统一个人词库底座（可查看 / 可原地修改含改名 / 双端实时生效）**：
+  - 新增 `engine-core::{lexicon, lexicon_store, annotator, lexicon_import}`：结构化免衰减个人词条（词形、自动多音字注音、语音误听别名、标签、词义说明、优先级/置顶/常驻润色、拼音/ASR/LLM 作用域），确定性 `# ior lexicon v1` TSV 持久化（按 `term` 升序、字段内排序去重，适合 Git/Syncthing/iCloud 同步）。
+  - 接入 `engine-core` 拼音全拼/双拼/简拼/模糊音/中英混排候选与整句 Beam Search（突破 6 音节专名截断）；`ior-ffi` 实现 `0600` 原子落盘 + D-Bus 显式重载与 250 ms `mtime`/size 自动热同步，零重启即刻生效。
+- **现代公共词库扩容、可插拔领域词包与导入转换器**：
+  - 接入 `[dict]` 配置节与运行时多层 `.ior` 叠加（`Dictionary::from_ior_layers`）；基于合规开源 `rime-ice` 重构 `data/dicts/core.ior`（608,480 keys / 689,480 词条，57 ms 冷加载，208/210 现代词探针命中）；新增 MIT 合规领域词包 `domain-it-ai.ior` / `domain-office.ior` 并重训 `core.gram`（6.43 MiB，现代整句字准确率 98.0%）；支持 TSV / Rime `.dict.yaml` / 纯文本词单自动注音导入与 dry-run 预览。
+- **多渠道快捷录词、M3 整句造词收口与本地语料掘词**：
+  - 新增 `dict-tools lex`（`scripts/ior-lex`）全套终端录词与 D-Bus 热重载触发；新增快捷录词热键（`[dict].quick_add_hotkey = "ctrl+alt+w"`）、候选窗一键固定转正（`pin_mode`）与 `ior-settings --quick-add` 弹窗。
+  - 收口 M3 整句自动造词过滤（2–8 字纯中文、抑制回退噪声、跳过静态首候选）与 `user_dict::recommend_promotions` 高频未登录词推荐；新增离线隐私优先个人语料掘词工具 `scripts/ior-mine`（自动剔除密钥/Token/凭证行，可选内网 LLM 补全释义）。
+- **语音 ASR 引擎感知热词 + 纯 Rust 确定性同音/模糊音/别名纠偏**：
+  - `[asr].hotwords_mode`（默认 `auto`）对 Fun-ASR 透传 `hotwords` 且实测严禁向 Qwen3-ASR `prompt` 塞词防回显（结论入档 `docs/ASR-MODEL-EVAL.md`）；本地 `sherpa-onnx` 对 Transducer 导出 `0600` 热词文件、对 SenseVoice CTC 优雅降级。
+  - 新增 `engine-core::voice_correct`（L1 显式别名最长匹配 + L2 8 规则模糊音滑窗 + 静态词边界防误伤门禁），单句 `< 1 ms`，经不可变 `Arc<VoiceLexiconSnapshot>` 无锁热更新同时覆盖 live 预览与 final 最终转写。
+- **语音 LLM 润色 Lexicon-RAG 语义理解与隐私优先纠错反哺**：
+  - 新增 `engine-core::lexicon_rag`（三路倒排 Top-K 召回，1000 词 `< 2 ms`）与 `llm::prompt::build_system_prompt_with_lexicon`（防幻觉指令 + `{{LEXICON}}` 占位符 + live `PromptCache` 提升 KV-cache 命中）；`node04`（`Qwen3.8-27B`）实测专词召回 **38/38 (100.0%)**、语义消歧 **10/10**、负样本幻觉 **0/10 (0%)**、Δp95 **+115.6 ms**（归档 `docs/LEXICON-RAG-EVAL.md`）。
+  - 新增 `lexicon::register_misheard`、`dict-tools lex alias`、`ior-settings --fix-voice` 与 RAM-only `last_committed`（失焦即清、零音频/历史落盘），验通「登记误听 → 零重启热生效 → 下轮语音即刻纠偏与润色理解」闭环。
+- **Linux / macOS 双端 UI 100% 对齐与跨设备三向安全合并/无凭证备份**：
+  - Linux `ior-settings` 新增「个人词库与词包」侧边栏管理页（纯函数拆分 `ior_lexicon_page.py` / `ior_lexicon_dialogs.py` / `ior_lexicon_io_dialogs.py`）；macOS `PreferencesWindow.swift` 升级为 `NSTabView` 双标签设置窗（纯函数拆分 `LexiconBridge.swift` / `LexiconSheets.swift` / `LexiconPreferencesView.swift`），新增 `scripts/tests/test_macos_cabi_parity.py` 校验 65 个 C ABI 符号 100% 匹配。
+  - 新增 `engine-core::lexicon::merge_three_way` 与 `dict-tools lex merge / backup / restore`（`# ior-backup v1` `0600` 归档，强制剥离所有 `api_key`/Token/URL 凭证）。
+- **全链路门禁与实测验收（2026-12-12）**：`cargo fmt` / `clippy -D warnings` / `cargo test --workspace`（638 passed）/ `check_line_limits.sh` / `ior-bench --release`（100k 编译 95.1 ms、查询 P99 0.425 µs）/ CMake `libior.so` 构建 / 全部 Python 单测与 macOS C ABI 校验 / `voice-doctor.sh --full`（42/42 PASS 含个人词库拼音+语音确定性纠偏+node04 真实 LLM 润色+负样本零误改，0 failing）全绿。
+
 ### fix(voice)：语音交互深度审查收口（去 ASR 自回喂重复环、自动停录/取消/流式收口、C++ 面板修复、默认对齐 node02 ASR + node04 Qwen3.8-27B）与全量真机 E2E 通过
 
 - **现网 Qwen3-ASR 重复幻觉根治**：在现网 `node02`（vLLM 0.31 + `Qwen/Qwen3-ASR-1.7B`）

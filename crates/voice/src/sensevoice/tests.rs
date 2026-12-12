@@ -15,11 +15,13 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn settings(argv: &[&str], model_dir: PathBuf, timeout_ms: u64) -> SenseVoiceSettings {
+    let hotwords_support = sherpa_hotwords::detect_model_support(&model_dir);
     SenseVoiceSettings {
         argv: argv.iter().map(|arg| (*arg).to_string()).collect(),
         model_dir,
         num_threads: 2,
         timeout_ms,
+        hotwords_support,
     }
 }
 
@@ -101,6 +103,7 @@ fn build_argv_is_byte_exact() {
         model_dir: PathBuf::from("/models/sensevoice"),
         num_threads: 2,
         timeout_ms: 1_000,
+        hotwords_support: HotwordSupport::Unsupported { reason: "ctc" },
     };
     assert_eq!(
         build_argv(&settings, Path::new("/tmp/audio.wav")),
@@ -109,6 +112,42 @@ fn build_argv_is_byte_exact() {
             "--sense-voice-model=/models/sensevoice/model.int8.onnx",
             "--tokens=/models/sensevoice/tokens.txt",
             "--num-threads=2",
+            "/tmp/audio.wav",
+        ]
+    );
+    // Unsupported model (SenseVoice) silently omits hotwords flags.
+    assert_eq!(
+        build_argv_with_hotwords(
+            &settings,
+            Path::new("/tmp/audio.wav"),
+            Some(Path::new("/tmp/hw.txt")),
+            1.5
+        ),
+        build_argv(&settings, Path::new("/tmp/audio.wav"))
+    );
+
+    // Supported transducer model inserts hotwords flags before the wav arg.
+    let mut supported = settings;
+    supported.hotwords_support = HotwordSupport::Supported {
+        modeling_unit: "cjkchar".to_string(),
+        bpe_vocab: None,
+    };
+    assert_eq!(
+        build_argv_with_hotwords(
+            &supported,
+            Path::new("/tmp/audio.wav"),
+            Some(Path::new("/tmp/hw.txt")),
+            2.0
+        ),
+        vec![
+            "sherpa-onnx-offline",
+            "--sense-voice-model=/models/sensevoice/model.int8.onnx",
+            "--tokens=/models/sensevoice/tokens.txt",
+            "--num-threads=2",
+            "--decoding-method=modified_beam_search",
+            "--modeling-unit=cjkchar",
+            "--hotwords-file=/tmp/hw.txt",
+            "--hotwords-score=2.0",
             "/tmp/audio.wav",
         ]
     );
@@ -166,5 +205,53 @@ fn timeout_does_not_wait_for_a_pipe_holding_grandchild() {
     let err = transcribe(&settings, b"RIFF-stub").unwrap_err();
     assert!(err.contains("timed out after 100ms"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn transcribe_with_hotwords_stages_and_cleans_private_file_only_when_supported() {
+    let dir = temp_dir("hw-stub");
+    let entries = vec![SherpaHotwordEntry {
+        term: "仙盟问道".to_string(),
+        score: 2.0,
+    }];
+    // 1. Unsupported SenseVoice dir: no --hotwords-file passed, succeeds cleanly.
+    let sv = settings(
+        &[
+            "sh",
+            "-c",
+            "for a in \"$@\"; do case \"$a\" in --hotwords-file=*) exit 9;; esac; done; echo 仙门问道",
+            "_",
+        ],
+        dir.clone(),
+        2_000,
+    );
+    assert_eq!(
+        transcribe_with_hotwords(&sv, b"RIFF", &entries).unwrap(),
+        "仙门问道"
+    );
+
+    // 2. Supported transducer dir: receives --hotwords-file containing term, and file is removed after run.
+    let capture = dir.join("captured_hw_path.txt");
+    let script = format!(
+        "hw=''; for a in \"$@\"; do case \"$a\" in --hotwords-file=*) hw=\"${{a#--hotwords-file=}}\";; esac; done; \
+         [ -n \"$hw\" ] && grep -q '仙盟问道 :2.0' \"$hw\" && printf '%s' \"$hw\" > '{}' && echo 仙盟问道",
+        capture.display()
+    );
+    let mut tr = settings(&["sh", "-c", &script, "_"], dir.clone(), 2_000);
+    tr.hotwords_support = HotwordSupport::Supported {
+        modeling_unit: "cjkchar".to_string(),
+        bpe_vocab: None,
+    };
+    assert_eq!(
+        transcribe_with_hotwords(&tr, b"RIFF", &entries).unwrap(),
+        "仙盟问道"
+    );
+    let staged_hw_path = PathBuf::from(fs::read_to_string(&capture).expect("captured path"));
+    assert!(
+        !staged_hw_path.exists(),
+        "temp hotwords file must be cleaned up: {}",
+        staged_hw_path.display()
+    );
     let _ = fs::remove_dir_all(dir);
 }

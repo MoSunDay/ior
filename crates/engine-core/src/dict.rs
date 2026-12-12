@@ -16,7 +16,17 @@
 //! such as `nih` can still offer the longest matching vocabulary entries via
 //! [`Dictionary::lookup_prefix`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+/// One key entry in the flat sorted dictionary table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeySlot {
+    pub(crate) key_off: u32,
+    pub(crate) key_len: u16,
+    pub(crate) val_off: u32,
+    pub(crate) val_len: u32,
+}
 
 /// Magic bytes at the start of every `.ior` file (matches dict-tools).
 const IOR_MAGIC: &[u8; 4] = b"IORD";
@@ -28,20 +38,9 @@ const IOR_VERSION_V2: u8 = 2;
 /// dict-tools files built before the v2 switch; still readable).
 const IOR_VERSION_V1: u8 = 1;
 
-/// One raw `(pinyin, hanzi, freq)` triple as stored in a `.ior` buffer,
-/// before canonical key normalization.
-struct RawEntry {
-    pinyin: String,
-    hanzi: String,
-    freq: u32,
-}
-
-/// Parses a `.ior` binary (v2 grouped layout or legacy v1 flat layout)
-/// into raw triples. Byte-for-byte compatible with `dict_tools::format`:
-/// little-endian counts, LEB128 u32 varints in v2, and
-/// magic/version/truncation/utf8/count/trailing-byte validation with
-/// readable errors.
-fn parse_ior(bytes: &[u8]) -> Result<Vec<RawEntry>, String> {
+/// Parses a `.ior` binary (v2 grouped layout or legacy v1 flat layout) into a
+/// flat sorted [`Dictionary`]. Byte-for-byte compatible with `dict_tools::format`.
+fn parse_ior_dict(bytes: &[u8]) -> Result<Dictionary, String> {
     if bytes.get(0..IOR_MAGIC.len()) != Some(IOR_MAGIC.as_slice()) {
         let found = bytes.get(0..IOR_MAGIC.len()).unwrap_or(&[]);
         return Err(format!(
@@ -51,8 +50,8 @@ fn parse_ior(bytes: &[u8]) -> Result<Vec<RawEntry>, String> {
     }
     let (version, pos) = read_u8(bytes, IOR_MAGIC.len())?;
     match version {
-        IOR_VERSION_V1 => parse_ior_v1(bytes, pos),
-        IOR_VERSION_V2 => parse_ior_v2(bytes, pos),
+        IOR_VERSION_V1 => parse_ior_v1_dict(bytes, pos),
+        IOR_VERSION_V2 => parse_ior_v2_dict(bytes, pos),
         other => Err(format!(
             "unsupported version {other}: expected {IOR_VERSION_V1} or {IOR_VERSION_V2}"
         )),
@@ -61,9 +60,9 @@ fn parse_ior(bytes: &[u8]) -> Result<Vec<RawEntry>, String> {
 
 /// Legacy v1: `entry_count u32`, then per entry `pinyin_len u32 | pinyin |
 /// hanzi_len u32 | hanzi | freq u32`.
-fn parse_ior_v1(bytes: &[u8], pos: usize) -> Result<Vec<RawEntry>, String> {
+fn parse_ior_v1_dict(bytes: &[u8], pos: usize) -> Result<Dictionary, String> {
     let (count, mut pos) = read_u32(bytes, pos)?;
-    let mut entries = Vec::new();
+    let mut map: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
     for index in 0..count {
         let entry_no = index + 1;
         let (pinyin, next) =
@@ -73,61 +72,153 @@ fn parse_ior_v1(bytes: &[u8], pos: usize) -> Result<Vec<RawEntry>, String> {
         let (freq, next) =
             read_u32(bytes, next).map_err(|err| format!("entry {entry_no} freq: {err}"))?;
         pos = next;
-        entries.push(RawEntry {
-            pinyin: pinyin.to_string(),
-            hanzi: hanzi.to_string(),
-            freq,
-        });
+        let key = if is_canonical_key(pinyin) {
+            pinyin.to_string()
+        } else {
+            normalize_key(pinyin)
+        };
+        insert_or_sum(map.entry(key).or_default(), hanzi.to_string(), freq);
     }
     expect_no_trailing(bytes, pos)?;
-    Ok(entries)
+    Ok(pack_btree(map))
 }
 
-/// v2: `entry_count u32 | key_count u32`, then a key index of
-/// `varint(key_len) key varint(values_len)` records, then the value area:
-/// per key, `varint(hanzi_len) hanzi varint(freq)` records.
-fn parse_ior_v2(bytes: &[u8], pos: usize) -> Result<Vec<RawEntry>, String> {
+/// v2: `entry_count u32 | key_count u32`, then key index, then value area.
+/// Uses a zero-hash direct pack when keys are already canonical and strictly
+/// sorted (100% of `dict-tools` output), falling back to a `BTreeMap` otherwise.
+fn parse_ior_v2_dict(bytes: &[u8], pos: usize) -> Result<Dictionary, String> {
     let (entry_count, next) = read_u32(bytes, pos)?;
     let (key_count, mut pos) = read_u32(bytes, next)?;
-    let mut keys: Vec<(String, u32)> = Vec::new();
+    let key_cap = usize::try_from(key_count).unwrap_or(0);
+    let mut keys: Vec<(&str, u32)> = Vec::with_capacity(key_cap);
+    let mut all_sorted_canonical = true;
+    let mut total_key_bytes: usize = 0;
+    let mut prev_key: Option<&str> = None;
     for index in 0..key_count {
         let key_no = index + 1;
         let (key, values_len, next) =
             read_key_record(bytes, pos).map_err(|err| format!("key {key_no}: {err}"))?;
         pos = next;
+        if all_sorted_canonical
+            && (!is_canonical_key(key)
+                || prev_key.is_some_and(|prev| prev >= key)
+                || u16::try_from(key.len()).is_err())
+        {
+            all_sorted_canonical = false;
+        }
+        prev_key = Some(key);
+        total_key_bytes += key.len();
         keys.push((key, values_len));
     }
-    let mut entries = Vec::new();
-    for (index, (key, values_len)) in keys.iter().enumerate() {
+    if all_sorted_canonical {
+        return finish_v2_fast(bytes, pos, entry_count, keys, total_key_bytes);
+    }
+    finish_v2_general(bytes, pos, entry_count, keys)
+}
+
+fn finish_v2_fast(
+    bytes: &[u8],
+    mut pos: usize,
+    entry_count: u32,
+    keys: Vec<(&str, u32)>,
+    total_key_bytes: usize,
+) -> Result<Dictionary, String> {
+    let mut key_buf = Vec::with_capacity(total_key_bytes);
+    let mut slots = Vec::with_capacity(keys.len());
+    let mut values: Vec<(String, u32)> =
+        Vec::with_capacity(usize::try_from(entry_count).unwrap_or(0));
+    let mut total_read: usize = 0;
+    for (index, (key, values_len)) in keys.into_iter().enumerate() {
         let key_no = index + 1;
-        for value_no in 0..*values_len {
+        let key_off = u32::try_from(key_buf.len()).unwrap_or(u32::MAX);
+        key_buf.extend_from_slice(key.as_bytes());
+        let val_start = values.len();
+        let mut strictly_sorted = true;
+        for value_no in 0..values_len {
             let (hanzi, freq, next) = read_value_record(bytes, pos)
                 .map_err(|err| format!("key {key_no} value {}: {err}", value_no + 1))?;
             pos = next;
-            entries.push(RawEntry {
-                pinyin: key.clone(),
-                hanzi,
-                freq,
-            });
+            if values.len() > val_start {
+                let (prev_h, prev_f) = &values[values.len() - 1];
+                let cmp = prev_f.cmp(&freq).then_with(|| hanzi.cmp(prev_h));
+                if cmp != std::cmp::Ordering::Greater || prev_h == &hanzi {
+                    strictly_sorted = false;
+                }
+            }
+            values.push((hanzi, freq));
+        }
+        total_read += usize::try_from(values_len).unwrap_or(0);
+        if !strictly_sorted {
+            let mut group: Vec<(String, u32)> = values.drain(val_start..).collect();
+            dedup_and_sort(&mut group);
+            values.extend(group);
+        }
+        slots.push(KeySlot {
+            key_off,
+            key_len: key.len() as u16,
+            val_off: u32::try_from(val_start).unwrap_or(u32::MAX),
+            val_len: u32::try_from(values.len() - val_start).unwrap_or(u32::MAX),
+        });
+    }
+    check_v2_footer(bytes, pos, entry_count, total_read)?;
+    Ok(Dictionary {
+        key_buf,
+        slots,
+        values,
+        initials: OnceLock::new(),
+        prefix_keys: OnceLock::new(),
+    })
+}
+
+fn finish_v2_general(
+    bytes: &[u8],
+    mut pos: usize,
+    entry_count: u32,
+    keys: Vec<(&str, u32)>,
+) -> Result<Dictionary, String> {
+    let mut map: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+    let mut total_read: usize = 0;
+    for (index, (raw_key, values_len)) in keys.into_iter().enumerate() {
+        let key_no = index + 1;
+        let key = if is_canonical_key(raw_key) {
+            raw_key.to_string()
+        } else {
+            normalize_key(raw_key)
+        };
+        let vals = map.entry(key).or_default();
+        for value_no in 0..values_len {
+            let (hanzi, freq, next) = read_value_record(bytes, pos)
+                .map_err(|err| format!("key {key_no} value {}: {err}", value_no + 1))?;
+            pos = next;
+            insert_or_sum(vals, hanzi, freq);
+            total_read += 1;
         }
     }
+    check_v2_footer(bytes, pos, entry_count, total_read)?;
+    Ok(pack_btree(map))
+}
+
+fn check_v2_footer(
+    bytes: &[u8],
+    pos: usize,
+    entry_count: u32,
+    total_read: usize,
+) -> Result<(), String> {
     let stored = usize::try_from(entry_count).unwrap_or(usize::MAX);
-    if stored != entries.len() {
+    if stored != total_read {
         return Err(format!(
-            "entry count mismatch: header says {entry_count}, value area holds {}",
-            entries.len()
+            "entry count mismatch: header says {entry_count}, value area holds {total_read}"
         ));
     }
-    expect_no_trailing(bytes, pos)?;
-    Ok(entries)
+    expect_no_trailing(bytes, pos)
 }
 
 /// One key-index record: `varint(len) key-utf8 varint(values_len)`.
-fn read_key_record(bytes: &[u8], pos: usize) -> Result<(String, u32, usize), String> {
+fn read_key_record(bytes: &[u8], pos: usize) -> Result<(&str, u32, usize), String> {
     let (len, after_len) = read_varint(bytes, pos)?;
     let (key, after_key) = read_sized(bytes, after_len, len)?;
     let (values_len, after_count) = read_varint(bytes, after_key)?;
-    Ok((key.to_string(), values_len, after_count))
+    Ok((key, values_len, after_count))
 }
 
 /// One value record: `varint(len) hanzi-utf8 varint(freq)`.
@@ -225,20 +316,32 @@ fn truncated(needed: usize, pos: usize, len: usize) -> String {
     format!("truncated data: need {needed} byte(s) at offset {pos}, buffer is {len} byte(s)")
 }
 
-/// Pinyin key -> `(hanzi, freq)` entries, freq desc / hanzi asc, plus the
-/// simplified-pinyin (initials) index over the same keys.
+/// Pinyin key -> `(hanzi, freq)` entries, freq desc / hanzi asc, stored in a
+/// compact sorted arena with lazily initialized initials and prefix indexes.
 #[derive(Debug, Clone)]
 pub struct Dictionary {
-    entries: HashMap<String, Vec<(String, u32)>>,
-    /// First letters of every syllable (`ni'hao` -> `nh`) -> canonical keys
-    /// sharing them, each list deduped and lexicographically sorted.
-    initials: BTreeMap<String, Vec<String>>,
-    /// Canonical keys sorted by their separator-free spelling, used for
-    /// prefix fallback candidates on unfinished input.
-    prefix_keys: Vec<String>,
+    key_buf: Vec<u8>,
+    slots: Vec<KeySlot>,
+    values: Vec<(String, u32)>,
+    initials: OnceLock<crate::prefix_index::InitialsIndex>,
+    prefix_keys: OnceLock<crate::prefix_index::PrefixIndex>,
 }
 
 impl Dictionary {
+    fn key_bytes(&self, slot: KeySlot) -> &[u8] {
+        let start = slot.key_off as usize;
+        &self.key_buf[start..start + usize::from(slot.key_len)]
+    }
+
+    fn key_str(&self, slot: KeySlot) -> &str {
+        std::str::from_utf8(self.key_bytes(slot)).unwrap_or("")
+    }
+
+    fn val_slice(&self, slot: KeySlot) -> &[(String, u32)] {
+        let start = slot.val_off as usize;
+        &self.values[start..start + slot.val_len as usize]
+    }
+
     /// Parses TSV text: `pinyin<TAB>hanzi<TAB>freq` per line. The frequency
     /// field is optional (default 1). Blank lines and lines starting with
     /// `#` are skipped. Pinyin separators may be `'` or spaces (normalized
@@ -248,7 +351,7 @@ impl Dictionary {
     /// frequencies summed. Returns `Err` with the 1-based line number on
     /// malformed lines.
     pub fn from_tsv(text: &str) -> Result<Dictionary, String> {
-        let mut entries: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+        let mut map: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
         for (idx, line) in text.lines().enumerate() {
             let lineno = idx + 1;
             let trimmed = line.trim();
@@ -269,17 +372,14 @@ impl Dictionary {
                     "line {lineno}: expected 'pinyin\\thanzi[\\tfreq]', got '{trimmed}'"
                 ));
             }
-            let key = normalize_key(pinyin);
-            let vals = entries.entry(key).or_default();
-            match vals.iter_mut().find(|(h, _)| h == hanzi) {
-                Some((_, f)) => *f += freq,
-                None => vals.push((hanzi.to_string(), freq)),
-            }
+            let key = if is_canonical_key(pinyin) {
+                pinyin.to_string()
+            } else {
+                normalize_key(pinyin)
+            };
+            insert_or_sum(map.entry(key).or_default(), hanzi.to_string(), freq);
         }
-        for vals in entries.values_mut() {
-            sort_values(vals);
-        }
-        Ok(dictionary_from_parts(entries))
+        Ok(pack_btree(map))
     }
 
     /// The builtin core dictionary (`assets/core.tsv`).
@@ -295,8 +395,7 @@ impl Dictionary {
     /// `(key, hanzi)` frequencies are summed, so `.ior` and TSV sources of
     /// the same data behave identically.
     pub fn from_ior_bytes(bytes: &[u8]) -> Result<Dictionary, String> {
-        let raw = parse_ior(bytes)?;
-        Ok(dictionary_from_raw(raw))
+        parse_ior_dict(bytes)
     }
 
     /// Loads and overlays `.ior` layers in the given order (base first,
@@ -317,7 +416,7 @@ impl Dictionary {
                 None => Some(layer),
             };
         }
-        Ok(combined.unwrap_or_else(|| dictionary_from_raw(Vec::new())))
+        Ok(combined.unwrap_or_else(empty_dict))
     }
 
     /// Looks up a joined key (`ni'hao`, `xian`, ...) after folding it to
@@ -325,25 +424,28 @@ impl Dictionary {
     /// and pre-normalized keys work. Fuzzy spellings are **not** matched
     /// here: the caller expands them with [`crate::spelling::key_variants`].
     pub fn lookup(&self, key: &str) -> Option<&[(String, u32)]> {
-        self.entries.get(&normalize_key(key)).map(|v| v.as_slice())
+        let query_owned;
+        let query = if is_canonical_key(key) {
+            key.as_bytes()
+        } else {
+            query_owned = normalize_key(key);
+            query_owned.as_bytes()
+        };
+        let idx = self
+            .slots
+            .binary_search_by(|&slot| self.key_bytes(slot).cmp(query))
+            .ok()?;
+        Some(self.val_slice(self.slots[idx]))
     }
 
     /// Simplified-pinyin (简拼) probe: up to `limit` canonical keys whose
     /// initials string (`ni'hao` -> `nh`) starts with `prefix`, in key
     /// lexicographic order. An empty prefix matches nothing.
     pub fn lookup_initials(&self, prefix: &str, limit: usize) -> Vec<&str> {
-        if prefix.is_empty() || limit == 0 {
-            return Vec::new();
-        }
-        let end = format!("{prefix}\u{10FFFF}");
-        let mut keys: Vec<&str> = self
+        let index = self
             .initials
-            .range(prefix.to_string()..end)
-            .flat_map(|(_, keys)| keys.iter().map(String::as_str))
-            .collect();
-        keys.sort_unstable();
-        keys.truncate(limit);
-        keys
+            .get_or_init(|| crate::prefix_index::build_initials(&self.key_buf, &self.slots));
+        crate::prefix_index::lookup_initials(index, &self.key_buf, &self.slots, prefix, limit)
     }
 
     /// Prefix fallback for unfinished input: up to `limit` entries whose
@@ -351,39 +453,167 @@ impl Dictionary {
     /// (`nih` reaches `ni'hao`, `n` reaches every `n*` syllable). See
     /// [`crate::prefix_index`].
     pub fn lookup_prefix(&self, prefix: &str, limit: usize) -> Vec<(String, String, u32)> {
-        crate::prefix_index::lookup(&self.prefix_keys, &self.entries, prefix, limit)
+        let index = self
+            .prefix_keys
+            .get_or_init(|| crate::prefix_index::build_prefix(&self.key_buf, &self.slots));
+        crate::prefix_index::lookup_prefix(
+            index,
+            &self.key_buf,
+            &self.slots,
+            &self.values,
+            prefix,
+            limit,
+        )
     }
 
     /// Number of distinct keys.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.slots.len()
     }
 
     /// True when there are no keys at all.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.slots.is_empty()
     }
 
-    /// Iterates over `(key, entries)` pairs in unspecified order.
+    /// Iterates over `(key, entries)` pairs in sorted key order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[(String, u32)])> + '_ {
-        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
+        self.slots
+            .iter()
+            .map(|&slot| (self.key_str(slot), self.val_slice(slot)))
     }
 
-    /// Unions `other` into `self`, summing frequencies of identical
-    /// `(key, hanzi)` pairs, re-sorting and rebuilding the initials index.
+    /// Unions `other` into `self` via a linear sorted merge, summing
+    /// frequencies of identical `(key, hanzi)` pairs.
     pub fn merge(&mut self, other: &Dictionary) {
-        for (key, vals) in other.entries.iter() {
-            let entry = self.entries.entry(key.clone()).or_default();
-            for (hanzi, freq) in vals {
-                match entry.iter_mut().find(|(h, _)| h == hanzi) {
-                    Some((_, f)) => *f += *freq,
-                    None => entry.push((hanzi.clone(), *freq)),
+        if other.is_empty() {
+            return;
+        }
+        let mut key_buf = Vec::with_capacity(self.key_buf.len() + other.key_buf.len());
+        let mut slots = Vec::with_capacity(self.slots.len() + other.slots.len());
+        let mut values = Vec::with_capacity(self.values.len() + other.values.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.slots.len() && j < other.slots.len() {
+            let sa = self.slots[i];
+            let sb = other.slots[j];
+            match self.key_bytes(sa).cmp(other.key_bytes(sb)) {
+                std::cmp::Ordering::Less => {
+                    push_slot(
+                        &mut key_buf,
+                        &mut slots,
+                        &mut values,
+                        self.key_bytes(sa),
+                        self.val_slice(sa),
+                    );
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    push_slot(
+                        &mut key_buf,
+                        &mut slots,
+                        &mut values,
+                        other.key_bytes(sb),
+                        other.val_slice(sb),
+                    );
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    let mut merged: Vec<(String, u32)> = self.val_slice(sa).to_vec();
+                    for (hanzi, freq) in other.val_slice(sb) {
+                        insert_or_sum(&mut merged, hanzi.clone(), *freq);
+                    }
+                    sort_values(&mut merged);
+                    push_slot(
+                        &mut key_buf,
+                        &mut slots,
+                        &mut values,
+                        self.key_bytes(sa),
+                        &merged,
+                    );
+                    i += 1;
+                    j += 1;
                 }
             }
-            sort_values(entry);
         }
-        self.initials = build_initials_index(&self.entries);
-        self.prefix_keys = crate::prefix_index::build(&self.entries);
+        for &sa in &self.slots[i..] {
+            push_slot(
+                &mut key_buf,
+                &mut slots,
+                &mut values,
+                self.key_bytes(sa),
+                self.val_slice(sa),
+            );
+        }
+        for &sb in &other.slots[j..] {
+            push_slot(
+                &mut key_buf,
+                &mut slots,
+                &mut values,
+                other.key_bytes(sb),
+                other.val_slice(sb),
+            );
+        }
+        self.key_buf = key_buf;
+        self.slots = slots;
+        self.values = values;
+        self.initials = OnceLock::new();
+        self.prefix_keys = OnceLock::new();
+    }
+}
+
+fn empty_dict() -> Dictionary {
+    Dictionary {
+        key_buf: Vec::new(),
+        slots: Vec::new(),
+        values: Vec::new(),
+        initials: OnceLock::new(),
+        prefix_keys: OnceLock::new(),
+    }
+}
+
+fn push_slot(
+    key_buf: &mut Vec<u8>,
+    slots: &mut Vec<KeySlot>,
+    values: &mut Vec<(String, u32)>,
+    key: &[u8],
+    vals: &[(String, u32)],
+) {
+    let key_off = u32::try_from(key_buf.len()).unwrap_or(u32::MAX);
+    key_buf.extend_from_slice(key);
+    let val_off = u32::try_from(values.len()).unwrap_or(u32::MAX);
+    values.extend_from_slice(vals);
+    slots.push(KeySlot {
+        key_off,
+        key_len: u16::try_from(key.len()).unwrap_or(u16::MAX),
+        val_off,
+        val_len: u32::try_from(vals.len()).unwrap_or(u32::MAX),
+    });
+}
+
+fn pack_btree(map: BTreeMap<String, Vec<(String, u32)>>) -> Dictionary {
+    let mut key_buf = Vec::new();
+    let mut slots = Vec::with_capacity(map.len());
+    let mut values = Vec::new();
+    for (key, mut vals) in map {
+        sort_values(&mut vals);
+        let key_off = u32::try_from(key_buf.len()).unwrap_or(u32::MAX);
+        key_buf.extend_from_slice(key.as_bytes());
+        let val_off = u32::try_from(values.len()).unwrap_or(u32::MAX);
+        let val_len = u32::try_from(vals.len()).unwrap_or(u32::MAX);
+        values.extend(vals);
+        slots.push(KeySlot {
+            key_off,
+            key_len: u16::try_from(key.len()).unwrap_or(u16::MAX),
+            val_off,
+            val_len,
+        });
+    }
+    Dictionary {
+        key_buf,
+        slots,
+        values,
+        initials: OnceLock::new(),
+        prefix_keys: OnceLock::new(),
     }
 }
 
@@ -392,61 +622,46 @@ fn sort_values(vals: &mut [(String, u32)]) {
     vals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 }
 
-/// Builds a dictionary from raw `.ior` triples: same key normalization and
-/// duplicate handling as `Dictionary::from_tsv` (canonical keys, no fuzzy).
-fn dictionary_from_raw(raw: Vec<RawEntry>) -> Dictionary {
-    let mut entries: HashMap<String, Vec<(String, u32)>> = HashMap::new();
-    for record in raw {
-        let key = normalize_key(&record.pinyin);
-        let vals = entries.entry(key).or_default();
-        match vals.iter_mut().find(|(h, _)| *h == record.hanzi) {
-            Some((_, freq)) => *freq = freq.saturating_add(record.freq),
-            None => vals.push((record.hanzi, record.freq)),
+/// Inserts `(hanzi, freq)` into `vals`, summing frequency on duplicate hanzi.
+fn insert_or_sum(vals: &mut Vec<(String, u32)>, hanzi: String, freq: u32) {
+    match vals.iter_mut().find(|(h, _)| *h == hanzi) {
+        Some((_, existing)) => *existing = existing.saturating_add(freq),
+        None => vals.push((hanzi, freq)),
+    }
+}
+
+/// Deduplicates identical hanzi entries in `group` (summing frequencies) and
+/// sorts by frequency descending, then hanzi ascending.
+fn dedup_and_sort(group: &mut Vec<(String, u32)>) {
+    let mut merged: Vec<(String, u32)> = Vec::with_capacity(group.len());
+    for (hanzi, freq) in group.drain(..) {
+        insert_or_sum(&mut merged, hanzi, freq);
+    }
+    sort_values(&mut merged);
+    *group = merged;
+}
+
+/// Fast check: true when `key` is already lowercase canonical (`[a-z]` and
+/// single internal `'` separators), avoiding allocations on the hot path.
+fn is_canonical_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'\'' || bytes[bytes.len() - 1] == b'\'' {
+        return false;
+    }
+    let mut prev_sep = false;
+    for &b in bytes {
+        if b == b'\'' {
+            if prev_sep {
+                return false;
+            }
+            prev_sep = true;
+        } else if b.is_ascii_lowercase() {
+            prev_sep = false;
+        } else {
+            return false;
         }
     }
-    for vals in entries.values_mut() {
-        sort_values(vals);
-    }
-    dictionary_from_parts(entries)
-}
-
-/// Wraps a filled entry map into a [`Dictionary`] with fresh lookup
-/// indexes (shared by the TSV and `.ior` loading paths).
-fn dictionary_from_parts(entries: HashMap<String, Vec<(String, u32)>>) -> Dictionary {
-    let initials = build_initials_index(&entries);
-    let prefix_keys = crate::prefix_index::build(&entries);
-    Dictionary {
-        entries,
-        initials,
-        prefix_keys,
-    }
-}
-
-/// First letter of every syllable of a canonical key: `ni'hao` -> `nh`,
-/// `xi'an` -> `xa`. Syllables are never empty after normalization.
-fn initials_of_key(key: &str) -> String {
-    key.split('\'')
-        .filter_map(|syl| syl.chars().next())
-        .collect()
-}
-
-/// Groups canonical keys by their initials string; each list is deduped
-/// and sorted lexicographically so `lookup_initials` is deterministic.
-fn build_initials_index(
-    entries: &HashMap<String, Vec<(String, u32)>>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut index: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for key in entries.keys() {
-        index
-            .entry(initials_of_key(key))
-            .or_default()
-            .push(key.clone());
-    }
-    for keys in index.values_mut() {
-        keys.sort();
-        keys.dedup();
-    }
-    index
+    true
 }
 
 /// Builds a dictionary key in canonical form: lowercase, separators
@@ -461,284 +676,5 @@ fn normalize_key(key: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_basic_entries() {
-        let d = Dictionary::from_tsv("ni\t你\t9\nni\t尼\t1\n").unwrap();
-        let vals = d.lookup("ni").unwrap();
-        assert_eq!(&vals[0], &("你".to_string(), 9));
-        assert_eq!(&vals[1], &("尼".to_string(), 1));
-        assert_eq!(d.len(), 1);
-        assert!(!d.is_empty());
-    }
-
-    #[test]
-    fn missing_tab_is_an_error_with_line_number() {
-        let err = Dictionary::from_tsv("niyou\n").unwrap_err();
-        assert!(err.contains("line 1"), "unexpected error: {err}");
-        let err = Dictionary::from_tsv("ni\t你\nbroken line here\n").unwrap_err();
-        assert!(err.contains("line 2"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn invalid_freq_is_an_error() {
-        let err = Dictionary::from_tsv("ni\t你\tx\n").unwrap_err();
-        assert!(err.contains("line 1"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn comments_and_blanks_skipped_freq_defaults_to_one() {
-        let text = "# comment\n\n   \nni\t你\n";
-        let d = Dictionary::from_tsv(text).unwrap();
-        assert_eq!(d.len(), 1);
-        assert_eq!(&d.lookup("ni").unwrap()[0], &("你".to_string(), 1));
-    }
-
-    #[test]
-    fn space_separator_accepted_and_duplicates_summed() {
-        let text = "ni hao\t你好\t5\nni hao\t你好\t3\nNI HAO\t你好\t2\n";
-        let d = Dictionary::from_tsv(text).unwrap();
-        assert_eq!(&d.lookup("ni'hao").unwrap()[0], &("你好".to_string(), 10));
-    }
-
-    #[test]
-    fn values_sorted_freq_desc_then_hanzi_asc() {
-        let text = "a\t甲\t5\na\t乙\t9\na\t丙\t9\n";
-        let d = Dictionary::from_tsv(text).unwrap();
-        let vals = d.lookup("a").unwrap();
-        assert_eq!(vals[0].0, "丙");
-        assert_eq!(vals[1].0, "乙");
-        assert_eq!(vals[2].0, "甲");
-        assert_eq!(vals[2].1, 5);
-    }
-
-    #[test]
-    fn lookup_miss_returns_none() {
-        let d = Dictionary::from_tsv("ni\t你\n").unwrap();
-        assert!(d.lookup("xyz").is_none());
-        assert!(d.lookup("").is_none());
-        assert!(d.lookup("ni'hao").is_none());
-    }
-
-    #[test]
-    fn keys_stay_canonical_fuzzy_is_query_side() {
-        // P1: the dictionary keeps one key per spelling; fuzzy expansion is
-        // done by `spelling::key_variants` at lookup time (decoder probes
-        // every variant), not by merging keys at build time.
-        let d = Dictionary::from_tsv("li\t里\t5\nni\t你\t9\n").unwrap();
-        assert_eq!(d.len(), 2, "li and ni must stay distinct keys");
-        assert_eq!(d.lookup("li").unwrap(), [("里".to_string(), 5)]);
-        assert_eq!(d.lookup("ni").unwrap(), [("你".to_string(), 9)]);
-    }
-
-    #[test]
-    fn initials_index_groups_canonical_keys() {
-        let d =
-            Dictionary::from_tsv("ni'hao\t你好\t5\nxi'an\t西安\t4\njin'tian\t今天\t3\n").unwrap();
-        assert_eq!(d.lookup_initials("nh", 10), vec!["ni'hao"]);
-        assert_eq!(d.lookup_initials("xa", 10), vec!["xi'an"]);
-        assert_eq!(d.lookup_initials("jt", 10), vec!["jin'tian"]);
-    }
-
-    #[test]
-    fn lookup_initials_prefix_range_and_limit() {
-        let text = "ni'hao\t你好\t5\nni'men\t你们\t4\njin'tian\t今天\t3\n";
-        let d = Dictionary::from_tsv(text).unwrap();
-        // prefix "n" sees every key whose initials start with n, sorted by key
-        assert_eq!(d.lookup_initials("n", 10), vec!["ni'hao", "ni'men"]);
-        assert_eq!(d.lookup_initials("n", 1), vec!["ni'hao"]);
-        assert!(d.lookup_initials("n", 0).is_empty());
-        // no match, empty prefix and empty result set
-        assert!(d.lookup_initials("z", 10).is_empty());
-        assert!(d.lookup_initials("", 10).is_empty());
-    }
-
-    #[test]
-    fn merge_rebuilds_the_initials_index() {
-        let mut a = Dictionary::from_tsv("ni'hao\t你好\t5\n").unwrap();
-        assert!(a.lookup_initials("nm", 10).is_empty());
-        let b = Dictionary::from_tsv("ni'men\t你们\t4\n").unwrap();
-        a.merge(&b);
-        assert_eq!(a.lookup_initials("nm", 10), vec!["ni'men"]);
-        assert_eq!(a.lookup_initials("nh", 10), vec!["ni'hao"]);
-    }
-
-    #[test]
-    fn merge_sums_and_preserves_missing() {
-        let a = Dictionary::from_tsv("ni\t你\t5\nshi\t是\t7\n").unwrap();
-        let b = Dictionary::from_tsv("ni\t你\t3\nni\t尼\t1\nhao\t好\t2\n").unwrap();
-        let mut a = a;
-        a.merge(&b);
-        let ni = a.lookup("ni").unwrap();
-        assert_eq!(&ni[0], &("你".to_string(), 8));
-        assert_eq!(&ni[1], &("尼".to_string(), 1));
-        assert_eq!(a.lookup("shi").unwrap()[0].1, 7);
-        assert_eq!(a.lookup("hao").unwrap()[0].1, 2);
-        assert_eq!(a.len(), 3);
-    }
-
-    #[test]
-    fn merge_rebuilds_prefix_index() {
-        let mut d = Dictionary::from_tsv("shi\t是\t5\n").unwrap();
-        let extra = Dictionary::from_tsv("ni'hao\t你好\t7\n").unwrap();
-        d.merge(&extra);
-        assert_eq!(d.lookup_prefix("nih", 10)[0].1, "你好");
-    }
-
-    #[test]
-    fn builtin_loads_and_answers_core_queries() {
-        let d = Dictionary::builtin();
-        assert!(d.len() >= 60);
-        assert_eq!(d.lookup("ni'hao").unwrap()[0].0, "你好");
-        assert!(d.lookup("xian").unwrap().iter().any(|(h, _)| h == "先"));
-        assert!(d.lookup("xi'an").unwrap()[0].0 == "西安");
-        let iterated = d.iter().count();
-        assert_eq!(iterated, d.len());
-    }
-    // ---- `.ior` binary loading (v2 + legacy v1) -------------------------
-
-    /// Encode `(key, [(hanzi, freq)])` groups as a hand-built v2 buffer.
-    fn v2_bytes(groups: &[(&str, &[(&str, u32)])]) -> Vec<u8> {
-        fn varint(out: &mut Vec<u8>, mut value: u32) {
-            loop {
-                let mut byte = (value & 0x7f) as u8;
-                value >>= 7;
-                if value != 0 {
-                    byte |= 0x80;
-                }
-                out.push(byte);
-                if value == 0 {
-                    return;
-                }
-            }
-        }
-        let total: usize = groups.iter().map(|(_, vals)| vals.len()).sum();
-        let mut out = Vec::new();
-        out.extend_from_slice(b"IORD");
-        out.push(2);
-        out.extend_from_slice(&(total as u32).to_le_bytes());
-        out.extend_from_slice(&(groups.len() as u32).to_le_bytes());
-        for &(key, vals) in groups {
-            varint(&mut out, key.len() as u32);
-            out.extend_from_slice(key.as_bytes());
-            varint(&mut out, vals.len() as u32);
-        }
-        for &(_, vals) in groups {
-            for &(hanzi, freq) in vals {
-                varint(&mut out, hanzi.len() as u32);
-                out.extend_from_slice(hanzi.as_bytes());
-                varint(&mut out, freq);
-            }
-        }
-        out
-    }
-
-    /// Encode flat entries as a hand-built legacy v1 buffer.
-    fn v1_bytes(entries: &[(&str, &str, u32)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"IORD");
-        out.push(1);
-        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (pinyin, hanzi, freq) in entries {
-            for field in [pinyin, hanzi] {
-                out.extend_from_slice(&(field.len() as u32).to_le_bytes());
-                out.extend_from_slice(field.as_bytes());
-            }
-            out.extend_from_slice(&freq.to_le_bytes());
-        }
-        out
-    }
-
-    #[test]
-    fn from_ior_bytes_v2_groups_values_and_sorts() {
-        let bytes = v2_bytes(&[("ni", &[("你", 9u32), ("尼", 1)]), ("hao", &[("好", 4)])]);
-        let d = Dictionary::from_ior_bytes(&bytes).unwrap();
-        assert_eq!(d.len(), 2);
-        let ni = d.lookup("ni").unwrap();
-        assert_eq!(&ni[0], &("你".to_string(), 9));
-        assert_eq!(&ni[1], &("尼".to_string(), 1));
-        assert_eq!(&d.lookup("hao").unwrap()[0], &("好".to_string(), 4));
-    }
-
-    #[test]
-    fn from_ior_bytes_reads_legacy_v1() {
-        let bytes = v1_bytes(&[("ni", "你", 9), ("ni", "尼", 1), ("hao", "好", 4)]);
-        let d = Dictionary::from_ior_bytes(&bytes).unwrap();
-        assert_eq!(d.len(), 2);
-        assert_eq!(d.lookup("ni").unwrap().len(), 2);
-        assert_eq!(&d.lookup("ni").unwrap()[0], &("你".to_string(), 9));
-    }
-
-    #[test]
-    fn from_ior_bytes_sums_duplicate_pairs_inside_a_key() {
-        // A crafted v2 file can repeat a hanzi under one key; freq adds up.
-        let bytes = v2_bytes(&[("ni", &[("你", 5), ("你", 3)])]);
-        let d = Dictionary::from_ior_bytes(&bytes).unwrap();
-        assert_eq!(d.lookup("ni").unwrap(), &[("你".to_string(), 8)]);
-    }
-
-    #[test]
-    fn from_ior_bytes_rejects_corrupt_input() {
-        let good = v2_bytes(&[("ni", &[("你", 9)])]);
-        let mut bad_magic = good.clone();
-        bad_magic[0] = b'X';
-        assert!(Dictionary::from_ior_bytes(&bad_magic)
-            .unwrap_err()
-            .contains("magic"));
-        let mut bad_version = good.clone();
-        bad_version[4] = 7;
-        assert!(Dictionary::from_ior_bytes(&bad_version)
-            .unwrap_err()
-            .contains("unsupported version"));
-        let mut count_mismatch = good;
-        count_mismatch[5..9].copy_from_slice(&9u32.to_le_bytes());
-        assert!(Dictionary::from_ior_bytes(&count_mismatch)
-            .unwrap_err()
-            .contains("mismatch"));
-        let mut truncated = v2_bytes(&[("ni", &[("你", 9)]), ("hao", &[("好", 4)])]);
-        truncated.truncate(truncated.len() - 3);
-        assert!(Dictionary::from_ior_bytes(&truncated).is_err());
-        let mut trailing = v2_bytes(&[("ni", &[("你", 9)])]);
-        trailing.push(0);
-        assert!(Dictionary::from_ior_bytes(&trailing)
-            .unwrap_err()
-            .contains("trailing"));
-    }
-
-    #[test]
-    fn from_ior_bytes_keeps_canonical_keys_like_from_tsv() {
-        // P1: `.ior` loading no longer applies fuzzy rules either; the same
-        // bytes and the same TSV text produce the same canonical dictionary.
-        let bytes = v2_bytes(&[("li", &[("里", 5)]), ("ni", &[("你", 9)])]);
-        let d = Dictionary::from_ior_bytes(&bytes).unwrap();
-        let tsv = Dictionary::from_tsv("li\t里\t5\nni\t你\t9\n").unwrap();
-        assert_eq!(d.len(), tsv.len());
-        assert_eq!(d.lookup("li").unwrap(), tsv.lookup("li").unwrap());
-        assert_eq!(d.lookup("ni").unwrap(), tsv.lookup("ni").unwrap());
-        assert_eq!(d.lookup("ni").unwrap().len(), 1);
-    }
-
-    #[test]
-    fn from_ior_layers_overlays_in_order_and_sums() {
-        let base = v2_bytes(&[("ni", &[("你", 5)]), ("shi", &[("是", 7)])]);
-        let domain = v2_bytes(&[("ni", &[("你", 3), ("尼", 1)])]);
-        let user = v2_bytes(&[("hao", &[("好", 2)])]);
-        let d = Dictionary::from_ior_layers(&[&base, &domain, &user]).unwrap();
-        let ni = d.lookup("ni").unwrap();
-        assert_eq!(&ni[0], &("你".to_string(), 8)); // 5 + 3 across layers
-        assert_eq!(&ni[1], &("尼".to_string(), 1));
-        assert_eq!(&d.lookup("shi").unwrap()[0], &("是".to_string(), 7));
-        assert_eq!(&d.lookup("hao").unwrap()[0], &("好".to_string(), 2));
-        assert_eq!(d.len(), 3);
-    }
-
-    #[test]
-    fn from_ior_layers_accepts_empty_and_propagates_errors() {
-        let empty = Dictionary::from_ior_layers(&[]).unwrap();
-        assert!(empty.is_empty());
-        let bad = vec![b"IORX".as_slice()];
-        assert!(Dictionary::from_ior_layers(&bad).is_err());
-    }
-}
+#[path = "dict_tests.rs"]
+mod tests;

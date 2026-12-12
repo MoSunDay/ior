@@ -33,6 +33,7 @@ use crate::beam_search::{build_lattice, search};
 use crate::config::FuzzyConfig;
 use crate::decoder::{segmentation_combos, Candidate};
 use crate::dict::Dictionary;
+use crate::lexicon::Lexicon;
 use crate::lm::GramModel;
 use crate::spelling;
 use crate::user_dict::UserDict;
@@ -101,6 +102,22 @@ pub fn candidates(
     params: &BeamParams,
     limit: usize,
 ) -> Option<Vec<Candidate>> {
+    candidates_with_lexicon(dict, user, None, lm, fuzzy, raw, params, limit)
+}
+
+/// Like [`candidates`], overlaying explicit personal-lexicon entries (`lex`)
+/// into the word lattice with non-decaying boost and pinned priority.
+#[allow(clippy::too_many_arguments)]
+pub fn candidates_with_lexicon(
+    dict: &Dictionary,
+    user: Option<&UserDict>,
+    lex: Option<&Lexicon>,
+    lm: &GramModel,
+    fuzzy: &FuzzyConfig,
+    raw: &str,
+    params: &BeamParams,
+    limit: usize,
+) -> Option<Vec<Candidate>> {
     if params.beam_width == 0 || spelling::initials_prefix(raw).is_some() {
         return None;
     }
@@ -113,7 +130,7 @@ pub fn candidates(
     let mut ranked: BTreeMap<String, (f64, String, bool)> = BTreeMap::new();
     let combos_taken = params.max_segmentations.min(combos.len());
     for combo in combos.iter().take(combos_taken) {
-        let lattice = build_lattice(dict, user, fuzzy, combo, params);
+        let lattice = build_lattice(dict, user, lex, fuzzy, combo, params);
         let (complete, partials) = search(combo, &lattice, lm, params);
         let key = combo.join("'");
         for (text, score) in complete {
@@ -148,7 +165,7 @@ pub fn candidates(
         .map(|(_, _, text, pinyin)| Candidate { text, pinyin })
         .collect();
     if out.len() < limit {
-        for legacy in crate::decoder::candidates_with(dict, user, fuzzy, raw, limit) {
+        for legacy in crate::decoder::candidates_with_lexicon(dict, user, lex, fuzzy, raw, limit) {
             if out.len() >= limit {
                 break;
             }

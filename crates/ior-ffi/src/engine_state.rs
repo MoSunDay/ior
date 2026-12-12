@@ -8,7 +8,9 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use engine_core::annotator::PinyinAnnotator;
 use engine_core::config::EngineConfig;
 use engine_core::dict::Dictionary;
 use engine_core::lm::GramModel;
@@ -18,9 +20,10 @@ use ior_config as user_config;
 
 use crate::config_store::{self, ModelConfigBufs};
 use crate::host_state::{self, HostState};
+use crate::lexicon_store::{self, LexiconTracker};
 use crate::paths::{self, RuntimePaths};
 use crate::startup::{
-    startup_dictionary_from, startup_lm_from, startup_user_config_from, to_engine_config,
+    startup_dictionary_for, startup_lm_from, startup_user_config_from, to_engine_config,
 };
 use crate::voice;
 
@@ -37,6 +40,15 @@ pub struct IorEngine {
     pub host: HostState,
     pub user_config: user_config::Config,
     pub model_config_bufs: ModelConfigBufs,
+    pub lexicon_tracker: LexiconTracker,
+    pub lexicon_annotator: Option<Arc<PinyinAnnotator>>,
+    pub voice_dict_arc: Option<Arc<Dictionary>>,
+    pub lexicon_list_buf: CString,
+    pub lexicon_tags_buf: CString,
+    pub lexicon_stats_buf: CString,
+    pub lexicon_annotate_buf: CString,
+    pub lexicon_path_buf: CString,
+    pub lexicon_error_buf: CString,
 }
 
 /// Builds an engine using default platform paths (Linux XDG / macOS App Support).
@@ -53,12 +65,25 @@ pub fn new_engine_with_dirs(
 ) -> IorEngine {
     let resolved = paths::resolve_runtime_paths(config_dir, data_dir, bundle_data_dir);
     let user = startup_user_config_from(&resolved);
-    let mut engine = new_engine_with_user_config(
-        user,
-        startup_dictionary_from(&resolved),
-        startup_lm_from(&resolved),
-    );
+    let (lex, tracker) = lexicon_store::startup_lexicon_from(&resolved);
+    let lex_path = tracker
+        .path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let lex_err = tracker.last_error.clone();
+    let dict = startup_dictionary_for(&resolved, &user.dict);
+    let use_lexicon = user.dict.personal_lexicon;
+    let mut engine = new_engine_with_user_config(user, dict, startup_lm_from(&resolved));
+    if use_lexicon {
+        session::set_lexicon(&mut engine.session, lex);
+    }
+    engine.lexicon_tracker = tracker;
+    engine.lexicon_path_buf = to_cstring(&lex_path);
+    engine.lexicon_error_buf = to_cstring(&lex_err);
     engine.paths = resolved;
+    lexicon_store::sync_voice_lexicon(&mut engine);
+    refresh(&mut engine);
     engine
 }
 
@@ -71,6 +96,11 @@ pub fn new_engine_with_user_config(
 ) -> IorEngine {
     let voice_settings = voice::settings::settings_from_config(&user);
     let mut engine = new_engine_with_voice(to_engine_config(&user), dict, lm_model, voice_settings);
+    engine.host.quick_add_hotkey = host_state::resolve_quick_add_hotkey(
+        &user.dict.quick_add_hotkey,
+        voice::hotkey(&engine.voice),
+        voice::polish_hotkey(&engine.voice),
+    );
     engine.model_config_bufs = config_store::model_config_bufs(&user);
     engine.user_config = user;
     engine
@@ -119,10 +149,20 @@ pub fn new_engine_with_voice(
             config_candidates: Vec::new(),
             data_dirs: Vec::new(),
             userdb_path: None,
+            lexicon_path: None,
         },
         host: host_state::new_host_state(),
         model_config_bufs: config_store::model_config_bufs(&default_user),
         user_config: default_user,
+        lexicon_tracker: LexiconTracker::default(),
+        lexicon_annotator: None,
+        voice_dict_arc: None,
+        lexicon_list_buf: CString::new("").expect("empty CString"),
+        lexicon_tags_buf: CString::new("").expect("empty CString"),
+        lexicon_stats_buf: CString::new("").expect("empty CString"),
+        lexicon_annotate_buf: CString::new("").expect("empty CString"),
+        lexicon_path_buf: CString::new("").expect("empty CString"),
+        lexicon_error_buf: CString::new("").expect("empty CString"),
     };
     refresh(&mut engine);
     engine
@@ -130,6 +170,7 @@ pub fn new_engine_with_voice(
 
 /// Feeds one mapped character to the session and refreshes display buffers.
 pub fn process_key(engine: &mut IorEngine, ch: char) -> i32 {
+    lexicon_store::sync_engine_lexicon(engine, false);
     if engine.session.ascii_mode && !engine.session.full_width && ch.is_ascii_alphabetic() {
         return 0;
     }

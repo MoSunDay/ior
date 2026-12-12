@@ -27,11 +27,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OS_NAME="$(uname -s)"
 if [ "$OS_NAME" = "Darwin" ]; then
     CONFIG="${IOR_CONFIG_DIR:-$HOME/Library/Application Support/ior}/config.toml"
+    LEXICON="${IOR_DATA_DIR:-$HOME/Library/Application Support/ior}/lexicon.tsv"
     INSTALLED="$HOME/Library/Input Methods/ior.app/Contents/MacOS/ior"
     BUILT="$ROOT/crates/macos-imk/build/ior.app/Contents/MacOS/ior"
     CDYLIB="$ROOT/target/release/libior_engine.dylib"
 else
     CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/fcitx5/ior/config.toml"
+    LEXICON="${IOR_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5/ior}/lexicon.tsv"
     INSTALLED=/usr/lib/x86_64-linux-gnu/fcitx5/libior.so
     # README builds at the workspace root; the CMake runbook builds under
     # crates/fcitx5-addon/cpp/build. Prefer whichever artifact is newer so the
@@ -169,6 +171,21 @@ never enters the prompt; remove the stale keys"
 fi
 
 # --- layer 2: capture -----------------------------------------------------
+section "1b personal lexicon ($LEXICON)"
+if [ -f "$LEXICON" ]; then
+    lex_entries="$(grep -Ev '^[[:space:]]*(#|$)' "$LEXICON" 2>/dev/null | wc -l | tr -d ' ')"
+    if head -n 1 "$LEXICON" 2>/dev/null | grep -q '^# ior lexicon v1'; then
+        ok "personal lexicon valid header ($lex_entries entry/entries)"
+    else
+        warn "personal lexicon missing '# ior lexicon v1' header ($LEXICON)"
+    fi
+    lex_mode="$(stat -c '%a' "$LEXICON" 2>/dev/null || stat -f '%Lp' "$LEXICON" 2>/dev/null || true)"
+    [ "$lex_mode" = "600" ] && ok "personal lexicon permissions: 0600" \
+        || warn "personal lexicon permissions are ${lex_mode:-unknown} (recommended: chmod 600 $LEXICON)"
+else
+    ok "personal lexicon not created yet (add via ior-settings --page lexicon or ior-lex add)"
+fi
+
 section "2 capture"
 if grep -Eq 'capture_command *= *"(auto|[a-z])' "$CONFIG" 2>/dev/null \
    && ! grep -q 'capture_command *= *"auto"' "$CONFIG"; then
@@ -283,6 +300,12 @@ elif [ -f "$BUILT" ]; then
             ok "polish hotkey ABI symbols present (voice_polish/voice_polish_armed)"
         else
             fail "ior_engine_voice_polish/_armed missing - install the current build, then restart fcitx5"
+        fi
+        if nm -D --defined-only "$INSTALLED" 2>/dev/null \
+            | grep -qw ior_engine_reload_lexicon; then
+            ok "personal lexicon ABI symbols present in installed lib"
+        else
+            warn "installed $INSTALLED predates personal lexicon symbols - rebuild & sudo cmake --install"
         fi
     else
         fail "nothing installed at $INSTALLED"

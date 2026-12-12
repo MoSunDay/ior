@@ -44,6 +44,9 @@ pub(super) fn parse_voice(value: &Value, warnings: &mut Vec<String>) -> Result<V
                     u32::try_from(expect_int_in(value, "voice.live_interval_ms", 500, 10_000)?)
                         .expect("range checked")
             }
+            "lexicon_correction" => {
+                voice.lexicon_correction = expect_bool(value, "voice.lexicon_correction")?
+            }
             "asr" => voice.asr = parse_voice_asr(value, warnings)?,
             other => warnings.push(format!("unknown key 'voice.{other}'")),
         }

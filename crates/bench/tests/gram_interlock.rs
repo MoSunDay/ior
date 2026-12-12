@@ -140,3 +140,57 @@ fn engine_rejects_corrupt_gram_bytes() {
     bytes.push(0); // trailing byte
     assert!(lm::from_gram_bytes(&bytes).is_err());
 }
+
+/// Multi-source `.ior` + extra domain TSV + plain-text corpus + rare n-gram
+/// pruning writes valid `.gram` bytes accepted by `engine-core::lm`.
+#[test]
+fn hybrid_dict_and_corpus_training_interlocks_with_engine_core() {
+    let dir = std::env::temp_dir().join(format!("ior-gram-hybrid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let base_ior = dir.join("base.ior");
+    let domain_tsv = dir.join("domain.tsv");
+    let corpus_txt = dir.join("corpus.txt");
+    let out_gram = dir.join("out.gram");
+
+    let base_entries = normalize(vec![
+        Entry {
+            pinyin: "wo'men".into(),
+            hanzi: "我们".into(),
+            freq: 500,
+        },
+        Entry {
+            pinyin: "yong".into(),
+            hanzi: "用".into(),
+            freq: 300,
+        },
+        Entry {
+            pinyin: "xi'shao".into(),
+            hanzi: "稀少".into(),
+            freq: 2,
+        },
+    ]);
+    std::fs::write(&base_ior, dict_tools::format::serialize(&base_entries)).expect("write ior");
+    std::fs::write(&domain_tsv, "da'mo'xing\t大模型\t400\n").expect("write domain");
+    std::fs::write(&corpus_txt, "# sample\n我们用大模型。\n").expect("write corpus");
+
+    let opts = dict_tools::gram::TrainOptions {
+        extra_dicts: vec![domain_tsv.to_string_lossy().into_owned()],
+        corpora: vec![corpus_txt.to_string_lossy().into_owned()],
+        corpus_weight: 200,
+        min_bigram: 10,
+        min_trigram: 10,
+    };
+    let stats = dict_tools::gram::train_from_files(
+        &base_ior.to_string_lossy(),
+        &out_gram.to_string_lossy(),
+        &opts,
+    )
+    .expect("train ok");
+    assert_eq!(stats.dropped_bigrams, 1); // "稀少" pruned (< 10)
+    let bytes = std::fs::read(&out_gram).expect("read gram");
+    let model = lm::from_gram_bytes(&bytes).expect("engine-core parses hybrid gram");
+    // Cross-word trigram "们用大" came from corpus text and beats unigram backoff.
+    assert!(model.logp(Some('们'), Some('用'), '大') > model.logp(None, None, '大'));
+    let _ = std::fs::remove_dir_all(&dir);
+}

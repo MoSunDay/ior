@@ -7,7 +7,7 @@ use super::{
     expect_bool, expect_int_in, expect_nonempty_str, expect_str, expect_table, expect_url,
     parse_enum,
 };
-use crate::model::{ApiProtocol, Asr, Llm};
+use crate::model::{ApiProtocol, Asr, HotwordsMode, Llm};
 use crate::value::Value;
 
 /// Parses the top-level `[asr]` section (`path = "asr"`) or its
@@ -35,6 +35,18 @@ pub(super) fn parse_asr(
             "timeout_ms" => {
                 asr.timeout_ms =
                     u32::try_from(expect_int_in(value, &at, 100, 600_000)?).expect("range checked")
+            }
+            "hotwords_mode" => {
+                asr.hotwords_mode = parse_enum(
+                    value,
+                    &at,
+                    &["auto", "hotwords", "prompt", "off"],
+                    HotwordsMode::parse,
+                )?
+            }
+            "hotwords_max_count" => {
+                asr.hotwords_max_count =
+                    u32::try_from(expect_int_in(value, &at, 0, 500)?).expect("range checked")
             }
             other => warnings.push(format!("unknown key '{path}.{other}'")),
         }
@@ -67,6 +79,14 @@ pub(super) fn parse_llm(value: &Value, warnings: &mut Vec<String>) -> Result<Llm
             }
             "system_prompt" => llm.system_prompt = expect_str(value, &at)?.trim().to_string(),
             "disable_thinking" => llm.disable_thinking = expect_bool(value, &at)?,
+            "lexicon_max_entries" => {
+                llm.lexicon_max_entries =
+                    u32::try_from(expect_int_in(value, &at, 0, 100)?).expect("range checked")
+            }
+            "lexicon_max_chars" => {
+                llm.lexicon_max_chars =
+                    u32::try_from(expect_int_in(value, &at, 0, 8_000)?).expect("range checked")
+            }
             "asr" => {}
             "live" => warnings.push(REMOVED_LIVE.to_string()),
             "surrounding_chars" => warnings.push(REMOVED_SURROUNDING.to_string()),
@@ -113,6 +133,8 @@ mod tests {
         asr.insert("model".into(), Value::Str("Qwen/Qwen3-ASR-8B".into()));
         asr.insert("timeout_ms".into(), Value::Int(2_000));
         asr.insert("api_key".into(), Value::Str(" s3cr3t ".into()));
+        asr.insert("hotwords_mode".into(), Value::Str("hotwords".into()));
+        asr.insert("hotwords_max_count".into(), Value::Int(80));
         let loaded = from_table(&t).expect("asr section");
         assert_eq!(
             loaded.config.asr.endpoint,
@@ -120,6 +142,8 @@ mod tests {
         );
         assert_eq!(loaded.config.asr.model, "Qwen/Qwen3-ASR-8B");
         assert_eq!(loaded.config.asr.timeout_ms, 2_000);
+        assert_eq!(loaded.config.asr.hotwords_mode, HotwordsMode::Hotwords);
+        assert_eq!(loaded.config.asr.hotwords_max_count, 80);
         assert_eq!(
             loaded.config.asr.api_key, " s3cr3t ",
             "stored verbatim, trimmed at use"

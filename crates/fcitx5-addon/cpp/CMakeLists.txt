@@ -58,9 +58,17 @@ install(FILES "${IOR_WORKSPACE_DIR}/assets/ior-48.png"
 
 install(FILES "${IOR_RUST_CDYLIB}"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/ior")
-install(FILES "${IOR_WORKSPACE_DIR}/scripts/ior_settings_backend.py"
+install(FILES
+        "${IOR_WORKSPACE_DIR}/scripts/ior_settings_backend.py"
+        "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_backend.py"
+        "${IOR_WORKSPACE_DIR}/scripts/ior_quick_add.py"
+        "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_dialogs.py"
+        "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_io_dialogs.py"
+        "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_page.py"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ior")
-install(PROGRAMS "${IOR_WORKSPACE_DIR}/scripts/ior-settings"
+install(PROGRAMS
+        "${IOR_WORKSPACE_DIR}/scripts/ior-settings"
+        "${IOR_WORKSPACE_DIR}/scripts/ior-lex"
         DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES ior-settings.desktop
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")

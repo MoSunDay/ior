@@ -2,11 +2,13 @@
 //! recorder or a host-provided native PCM stream), walk the frozen ASR
 //! chain, then — only while polish is armed — run the final LLM round.
 
+use super::lexicon_snapshot;
 use super::live;
 use super::settings::VoiceSettings;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use voice::asr::AsrRequestOptions;
 use voice::capture;
 use voice::engine;
 use voice::pcm_stream::{self, PcmReader};
@@ -230,14 +232,19 @@ pub(crate) fn transcribe_stream(
     }
     let pcm = capture::strip_wav_header(stream)?;
     let wav = capture::wav_bytes(pcm, settings.sample_rate);
+    let req_opts = AsrRequestOptions {
+        prompt,
+        hotwords: lexicon_snapshot::hotwords_slice(settings),
+    };
     let transcription =
-        engine::transcribe_best_with_prompt_and_cancel(&settings.asr, &wav, prompt, &|| {
+        engine::transcribe_best_with_options_and_cancel(&settings.asr, &wav, &req_opts, &|| {
             signals.cancelled()
         })?;
     for line in &transcription.journal {
         eprintln!("ior: {line}");
     }
-    let transcript = simplify_transcript(&transcription.text);
+    let transcript =
+        lexicon_snapshot::postprocess_transcript(settings, &transcription.text, "final");
     if signals.cancelled() {
         return Err("cancelled".to_string());
     }
@@ -260,7 +267,14 @@ pub(crate) fn final_answer_stream(
     if !signals.polish() {
         return Ok(transcript.to_string());
     }
-    let session = llm::session::with_transcript(&llm::session::new(system), transcript);
+    let effective_system = lexicon_snapshot::build_polish_system_prompt(
+        system,
+        settings.lexicon.as_deref(),
+        transcript,
+        settings.llm_lexicon_max_entries,
+        settings.llm_lexicon_max_chars,
+    );
+    let session = llm::session::with_transcript(&llm::session::new(&effective_system), transcript);
     let mut partial = String::new();
     let result = client.complete_stream(
         &session,
@@ -300,7 +314,14 @@ pub(crate) fn final_answer(
     let Some(client) = settings.llm.as_ref().filter(|_| polish) else {
         return transcript.to_string();
     };
-    let session = llm::session::with_transcript(&llm::session::new(system), transcript);
+    let effective_system = lexicon_snapshot::build_polish_system_prompt(
+        system,
+        settings.lexicon.as_deref(),
+        transcript,
+        settings.llm_lexicon_max_entries,
+        settings.llm_lexicon_max_chars,
+    );
+    let session = llm::session::with_transcript(&llm::session::new(&effective_system), transcript);
     match client.complete(&session, client.timeout_ms) {
         Ok(answer) => answer,
         Err(err) => {

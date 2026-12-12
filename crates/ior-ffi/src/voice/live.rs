@@ -1,13 +1,14 @@
 //! Live preview while the recording runs (client-synthesized streaming
 //! over either subprocess capture or host-pushed PCM streams).
 
+use super::lexicon_snapshot::{self, PromptCache, VoiceLexiconSnapshot};
 use super::settings::VoiceSettings;
 use super::worker::{self, VoiceEvent, WorkerSignals};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use voice::asr::{self, AsrSettings};
+use voice::asr::{self, AsrRequestOptions, AsrSettings};
 use voice::capture;
 use voice::engine::EngineConfig;
 use voice::pcm_stream::PcmReader;
@@ -25,6 +26,8 @@ struct LiveShared {
     /// Transcript that produced `answer`: skip redundant LLM rounds when
     /// live ASR returns the exact same text while `answer` is already shown.
     polished_transcript: Mutex<String>,
+    /// Cached rendered system prompt keyed by retrieved RAG term set.
+    cached_prompt: Mutex<Option<PromptCache>>,
     busy: AtomicBool,
     fails: AtomicU32,
     degraded: AtomicBool,
@@ -70,6 +73,8 @@ impl Drop for LiveThreads {
 
 struct LiveRounds {
     remote: Arc<AsrSettings>,
+    lexicon: Option<Arc<VoiceLexiconSnapshot>>,
+    lexicon_correction: bool,
     shared: Arc<LiveShared>,
     signals: Arc<WorkerSignals>,
     threads: LiveThreads,
@@ -114,6 +119,8 @@ pub(crate) fn run_with_reader(
     remote.timeout_ms = partial_timeout_ms(remote.timeout_ms, settings.live_interval_ms);
     let rounds = LiveRounds {
         remote: Arc::new(remote),
+        lexicon: settings.lexicon.clone(),
+        lexicon_correction: settings.lexicon_correction,
         shared: Arc::new(LiveShared::default()),
         signals: Arc::clone(signals),
         threads: LiveThreads::new(),
@@ -160,11 +167,15 @@ fn spawn_live_round(
     wav: Vec<u8>,
 ) -> std::io::Result<()> {
     let remote = Arc::clone(&rounds.remote);
+    let lexicon = rounds.lexicon.clone();
+    let lexicon_correction = rounds.lexicon_correction;
     let shared = Arc::clone(&rounds.shared);
     let signals = Arc::clone(&rounds.signals);
     let tx = rounds.tx.clone();
     let system = rounds.system.clone();
     let llm = settings.llm.clone();
+    let llm_max_entries = settings.llm_lexicon_max_entries;
+    let llm_max_chars = settings.llm_lexicon_max_chars;
     let interval_ms = settings.live_interval_ms;
     let handle = std::thread::Builder::new()
         .name("ior-voice-live".to_string())
@@ -173,36 +184,50 @@ fn spawn_live_round(
                 transcript,
                 answer,
                 polished_transcript,
+                cached_prompt,
                 busy,
                 fails,
                 degraded,
             } = &*shared;
             let mut asr_ok = true;
-            let heard = match asr::transcribe_with_prompt_and_cancel(&remote, &wav, "", &|| {
-                signals.stopped()
-            }) {
-                Ok(text) => {
-                    let text = worker::simplify_transcript(&text);
-                    *transcript.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
-                    fails.store(0, Ordering::Relaxed);
-                    text
-                }
-                Err(err) => {
-                    if signals.stopped() {
-                        busy.store(false, Ordering::Relaxed);
-                        return;
-                    }
-                    asr_ok = false;
-                    let count = fails.fetch_add(1, Ordering::Relaxed) + 1;
-                    if count >= PARTIAL_FAIL_LIMIT && !degraded.swap(true, Ordering::Relaxed) {
-                        eprintln!(
-                            "ior: voice live partials failing ({err}); \
-                             degrading to plain recording for this session"
-                        );
-                    }
-                    transcript.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                }
+            let hotwords = lexicon
+                .as_deref()
+                .map_or(&[][..], |snap| snap.hotwords.as_slice());
+            let req_opts = AsrRequestOptions {
+                prompt: "",
+                hotwords,
             };
+            let heard =
+                match asr::transcribe_with_options_and_cancel(&remote, &wav, &req_opts, &|| {
+                    signals.stopped()
+                }) {
+                    Ok(text) => {
+                        let text = lexicon_snapshot::postprocess_transcript_with(
+                            lexicon_correction,
+                            lexicon.as_deref(),
+                            &text,
+                            "live",
+                        );
+                        *transcript.lock().unwrap_or_else(|e| e.into_inner()) = text.clone();
+                        fails.store(0, Ordering::Relaxed);
+                        text
+                    }
+                    Err(err) => {
+                        if signals.stopped() {
+                            busy.store(false, Ordering::Relaxed);
+                            return;
+                        }
+                        asr_ok = false;
+                        let count = fails.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count >= PARTIAL_FAIL_LIMIT && !degraded.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "ior: voice live partials failing ({err}); \
+                             degrading to plain recording for this session"
+                            );
+                        }
+                        transcript.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    }
+                };
             if signals.stopped() {
                 busy.store(false, Ordering::Relaxed);
                 return;
@@ -230,8 +255,21 @@ fn spawn_live_round(
                             });
                         }
                         let prev_base_chars = base_answer_chars(&prev_answer);
-                        let session =
-                            llm::session::with_transcript(&llm::session::new(&system), &heard);
+                        let effective_system = {
+                            let mut guard = cached_prompt.lock().unwrap_or_else(|e| e.into_inner());
+                            lexicon_snapshot::build_polish_system_prompt_cached(
+                                &system,
+                                lexicon.as_deref(),
+                                &heard,
+                                llm_max_entries,
+                                llm_max_chars,
+                                &mut guard,
+                            )
+                        };
+                        let session = llm::session::with_transcript(
+                            &llm::session::new(&effective_system),
+                            &heard,
+                        );
                         let transcript_for_stream = heard.clone();
                         let tx_for_stream = tx.clone();
                         let mut partial = String::new();

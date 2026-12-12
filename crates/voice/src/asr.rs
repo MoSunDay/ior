@@ -6,6 +6,11 @@
 use net::http::{self, Post, Url};
 use net::{auth, json};
 
+pub use crate::asr_hotwords::{
+    apply_request_options, format_hotwords, model_supports_hotwords_field, resolve_effective_mode,
+    AsrRequestOptions, HotwordsMode, DEFAULT_HOTWORDS_MAX_COUNT,
+};
+
 /// Connection settings for one transcription endpoint; mirrors
 /// `ior_config::Asr` (the voice crate stays dependency-free, so the
 /// addon copies the fields across).
@@ -26,6 +31,10 @@ pub struct AsrSettings {
     pub language: String,
     /// Network timeout per request, milliseconds.
     pub timeout_ms: u64,
+    /// Engine-aware remote hotword strategy (`auto` by default).
+    pub hotwords_mode: HotwordsMode,
+    /// Max number of hotwords sent per remote ASR request.
+    pub hotwords_max_count: usize,
 }
 
 /// POSTs `wav` and returns the transcript (trimmed). Errors are
@@ -75,6 +84,25 @@ pub fn transcribe_with_prompt_and_cancel(
     prompt: &str,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    transcribe_with_options_and_cancel(
+        settings,
+        wav,
+        &AsrRequestOptions {
+            prompt,
+            hotwords: &[],
+        },
+        should_stop,
+    )
+}
+
+/// Like [`transcribe_with_prompt_and_cancel`], attaching optional engine-aware
+/// hotwords from [`AsrRequestOptions`] according to `settings.hotwords_mode`.
+pub fn transcribe_with_options_and_cancel(
+    settings: &AsrSettings,
+    wav: &[u8],
+    options: &AsrRequestOptions<'_>,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let url: Url = http::parse_url(&settings.endpoint)?;
     let boundary = make_boundary();
     let mut fields = vec![
@@ -87,9 +115,7 @@ pub fn transcribe_with_prompt_and_cancel(
     if !language.is_empty() && !language.eq_ignore_ascii_case("auto") {
         fields.push(("language".to_string(), language.to_string()));
     }
-    if !prompt.trim().is_empty() {
-        fields.push(("prompt".to_string(), prompt.trim().to_string()));
-    }
+    apply_request_options(&mut fields, settings, options);
     let body = multipart_body(&boundary, &fields, "file", "audio.wav", "audio/wav", wav);
     let mut stop = || should_stop();
     let response = http::post_until(
@@ -358,6 +384,8 @@ mod tests {
             api_key_env: "IOR_ASR_TEST_KEY".to_string(),
             language: "zh".to_string(),
             timeout_ms: 500,
+            hotwords_mode: HotwordsMode::Auto,
+            hotwords_max_count: DEFAULT_HOTWORDS_MAX_COUNT,
         }
     }
 
@@ -572,5 +600,56 @@ mod tests {
         let err =
             transcribe(&settings("ftp://node02/v1/audio/transcriptions"), b"RIFF").unwrap_err();
         assert!(err.contains("http:// or https:// only"), "{err}");
+    }
+
+    #[test]
+    fn transcribe_with_options_sends_hotwords_for_fun_asr_and_protects_qwen() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut buf = vec![0u8; 65_536];
+                let n = sock.read(&mut buf).expect("read");
+                captured.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                sock.write_all(resp.as_bytes()).expect("write");
+            }
+            captured
+        });
+        let hotwords = vec!["仙盟问道".to_string(), "Opencoder".to_string()];
+        let opts = AsrRequestOptions {
+            prompt: "",
+            hotwords: &hotwords,
+        };
+        let ep = format!("http://127.0.0.1:{port}/v1/audio/transcriptions");
+
+        // 1. Fun-ASR under Auto sends `hotwords` multipart field.
+        let mut fun = settings(&ep);
+        fun.model = "Fun-ASR-Nano-2512-vllm".to_string();
+        assert_eq!(
+            transcribe_with_options_and_cancel(&fun, b"RIFF", &opts, &|| false).unwrap(),
+            "ok"
+        );
+
+        // 2. Qwen3-ASR under Auto sends neither `hotwords` nor `prompt`.
+        let qwen = settings(&ep);
+        assert_eq!(
+            transcribe_with_options_and_cancel(&qwen, b"RIFF", &opts, &|| false).unwrap(),
+            "ok"
+        );
+
+        let reqs = server.join().expect("server");
+        assert!(
+            reqs[0].contains("name=\"hotwords\"\r\n\r\n仙盟问道 Opencoder\r\n"),
+            "{}",
+            reqs[0]
+        );
+        assert!(!reqs[0].contains("name=\"prompt\""), "{}", reqs[0]);
+        assert!(!reqs[1].contains("name=\"hotwords\""), "{}", reqs[1]);
+        assert!(!reqs[1].contains("name=\"prompt\""), "{}", reqs[1]);
     }
 }

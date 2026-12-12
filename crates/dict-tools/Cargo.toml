@@ -14,4 +14,5 @@ name = "dict-tools"
 path = "src/main.rs"
 
 [dependencies]
+engine-core = { path = "../engine-core" }
 t2s = { path = "../t2s" }

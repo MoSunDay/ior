@@ -93,6 +93,12 @@ def _bind_lib(path: Path) -> ctypes.CDLL:
 
     lib.ior_config_store_save_model.argtypes = [c_void_p] + [c_char_p] * 7
     lib.ior_config_store_save_model.restype = c_int32
+    lib.ior_config_store_dict_layers.argtypes = [c_void_p]
+    lib.ior_config_store_dict_layers.restype = c_char_p
+    lib.ior_config_store_save_dict_layers.argtypes = [c_void_p, c_char_p]
+    lib.ior_config_store_save_dict_layers.restype = c_int32
+    lib.ior_config_store_available_dict_packs.argtypes = [c_void_p, c_char_p]
+    lib.ior_config_store_available_dict_packs.restype = c_char_p
     return lib
 
 
@@ -170,6 +176,42 @@ class ConfigStoreBackend:
         )
         err = _decode(self._lib.ior_config_store_last_error(self._handle))
         return rc, err
+
+    def dict_layers(self) -> list[str]:
+        raw = _decode(self._lib.ior_config_store_dict_layers(self._handle))
+        return [part.strip() for part in raw.split("|") if part.strip()]
+
+    def save_dict_layers(self, layers: list[str]) -> Tuple[int, str]:
+        joined = "|".join(p.strip() for p in layers if p.strip())
+        rc = int(
+            self._lib.ior_config_store_save_dict_layers(
+                self._handle, joined.encode("utf-8")
+            )
+        )
+        err = _decode(self._lib.ior_config_store_last_error(self._handle))
+        return rc, err
+
+    def available_dict_packs(
+        self, data_dir: Optional[str] = None
+    ) -> list[dict[str, object]]:
+        c_dir = data_dir.encode("utf-8") if data_dir else None
+        raw = _decode(
+            self._lib.ior_config_store_available_dict_packs(self._handle, c_dir)
+        )
+        packs: list[dict[str, object]] = []
+        for line in raw.splitlines():
+            cols = line.split("\t")
+            if len(cols) < 4:
+                continue
+            packs.append(
+                {
+                    "name": cols[0],
+                    "size_bytes": int(cols[1]) if cols[1].isdigit() else 0,
+                    "enabled": cols[2] == "1",
+                    "path": cols[3],
+                }
+            )
+        return packs
 
 
 def reload_fcitx5_addon(addon: str = "ior") -> Tuple[bool, str]:

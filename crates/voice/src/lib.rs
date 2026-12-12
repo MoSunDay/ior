@@ -22,12 +22,14 @@
 //! the addon's `voice` module).
 
 pub mod asr;
+pub mod asr_hotwords;
 pub mod capture;
 pub mod context;
 pub mod engine;
 pub mod hotkey;
 pub mod pcm_stream;
 pub mod sensevoice;
+pub mod sherpa_hotwords;
 mod temp_wav;
 
 /// One downloadable model in the phase-2 voice manifest.

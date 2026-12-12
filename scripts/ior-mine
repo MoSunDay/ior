@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""ior-mine — Offline privacy-first personal corpus vocabulary miner.
+
+Scans local notes, Markdown docs, and source code comments to discover
+high-frequency out-of-vocabulary Chinese and technical/mixed-script terms
+missing from `core.ior` and `lexicon.tsv`.
+
+Default mode is 100% offline. Sensitive lines (API keys, tokens, PEM blocks,
+URL credentials, secret assignments) are skipped before mining or optional
+`--enrich-llm` calls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from corpus_miner import (  # noqa: E402
+    annotate_candidates,
+    apply_candidates_to_lexicon,
+    collect_corpus_lines,
+    enrich_with_llm,
+    load_known_terms,
+    load_llm_config,
+    mine_corpus_terms,
+    render_json_draft,
+    render_lexicon_tsv,
+)
+from ior_lexicon_backend import (  # noqa: E402
+    close_lexicon_store,
+    list_entries,
+    open_lexicon_store,
+)
+
+
+def default_dict_paths(explicit: list[str]) -> list[Path]:
+    if explicit:
+        return [Path(p).expanduser() for p in explicit]
+    found: list[Path] = []
+    candidates = [
+        REPO_ROOT / "data" / "dicts" / "core.ior",
+        Path.home() / ".local" / "share" / "ior" / "core.ior",
+        Path("/usr/share/fcitx5/ior/core.ior"),
+    ]
+    for path in candidates:
+        if path.exists():
+            found.append(path)
+            break
+    return found
+
+
+def load_existing_lexicon_terms(
+    data_dir: Optional[str],
+    bundle_data_dir: Optional[str],
+) -> list[str]:
+    try:
+        store = open_lexicon_store(data_dir=data_dir, bundle_data_dir=bundle_data_dir)
+    except Exception:
+        return []
+    try:
+        return [entry["term"] for entry in list_entries(store)]
+    finally:
+        close_lexicon_store(store)
+
+
+def interactive_review(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    approved: list[dict[str, Any]] = []
+    total = len(candidates)
+    for idx, item in enumerate(candidates, start=1):
+        py = "|".join(item.get("pinyins") or []) or "(auto)"
+        aliases = "|".join(item.get("aliases") or [])
+        desc = item.get("description") or ""
+        example = (item.get("examples") or [""])[0]
+        print(
+            f"\n[{idx}/{total}] {item['term']}  [{py}]  "
+            f"(kind={item['kind']} freq={item['freq']} score={item['score']})",
+            file=sys.stderr,
+        )
+        if desc:
+            print(f"  desc:    {desc}", file=sys.stderr)
+        if aliases:
+            print(f"  aliases: {aliases}", file=sys.stderr)
+        if example:
+            print(f"  sample:  {example}", file=sys.stderr)
+        try:
+            ans = input("  keep? [y=yes / n=skip / a=keep rest / q=quit] > ").strip().lower()
+        except EOFError:
+            break
+        if ans == "q":
+            break
+        if ans == "a":
+            approved.extend(candidates[idx - 1 :])
+            break
+        if ans in ("y", "yes", ""):
+            approved.append(item)
+    return approved
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ior-mine",
+        description="Offline personal corpus vocabulary miner for ior input method.",
+    )
+    p.add_argument("paths", nargs="+", help="Local files or directories to scan")
+    p.add_argument("--top", type=int, default=40, help="Max candidates to output (default: 40)")
+    p.add_argument("--min-freq", type=int, default=2, help="Min term frequency (default: 2)")
+    p.add_argument("--min-pmi", type=float, default=1.5, help="Min Chinese PMI (default: 1.5)")
+    p.add_argument("--dict", action="append", default=[], help="Extra .ior/.tsv dictionary path(s)")
+    p.add_argument("--data-dir", default=None, help="Override ior user data directory")
+    p.add_argument("--bundle-data-dir", default=None, help="Override bundle data dir for core.ior")
+    p.add_argument("--tag", default="mined", help="Default tag on exported rows (default: mined)")
+    p.add_argument("--priority", type=int, default=100, help="Default priority (default: 100)")
+    p.add_argument("--format", choices=("tsv", "json"), default="tsv", help="Draft output format")
+    p.add_argument("-o", "--output", default="-", help="Output file path or '-' for stdout")
+    p.add_argument(
+        "--enrich-llm",
+        action="store_true",
+        help="Opt-in: call user's configured [llm] endpoint to suggest descriptions & aliases",
+    )
+    p.add_argument("--llm-endpoint", default=None, help="Override [llm].endpoint for --enrich-llm")
+    p.add_argument("--llm-model", default=None, help="Override [llm].model for --enrich-llm")
+    p.add_argument("--config", default=None, help="Override config.toml path for --enrich-llm")
+    p.add_argument("--interactive", action="store_true", help="Interactively review each candidate")
+    p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Import selected candidates directly into lexicon.tsv and trigger live reload",
+    )
+    p.add_argument(
+        "--strategy",
+        choices=("skip", "overwrite", "boost"),
+        default="skip",
+        help="Merge strategy when --apply is set (default: skip)",
+    )
+    p.add_argument("--no-reload", action="store_true", help="Skip D-Bus live reload after --apply")
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    corpus = collect_corpus_lines([Path(p) for p in args.paths])
+    lines: list[str] = corpus["lines"]  # type: ignore[assignment]
+    skipped = int(corpus["skipped_sensitive"])  # type: ignore[arg-type]
+    file_count = int(corpus["file_count"])  # type: ignore[arg-type]
+    print(
+        f"ior-mine: scanned {file_count} file(s), {len(lines)} sanitized line(s), "
+        f"skipped {skipped} sensitive line(s)",
+        file=sys.stderr,
+    )
+    if not lines:
+        print("ior-mine: no text found in given paths", file=sys.stderr)
+        return 0
+
+    dict_paths = default_dict_paths(args.dict)
+    bundle_dir = args.bundle_data_dir or (str(REPO_ROOT / "data" / "dicts") if (REPO_ROOT / "data" / "dicts" / "core.ior").exists() else None)
+    existing = load_existing_lexicon_terms(args.data_dir, bundle_dir)
+    exact_known, lower_known = load_known_terms(dict_paths, existing_lexicon_terms=existing)
+
+    cands = mine_corpus_terms(
+        lines,
+        exact_known,
+        lower_known,
+        min_freq=max(1, args.min_freq),
+        top_n=max(1, args.top),
+        min_pmi=args.min_pmi,
+    )
+    cands = annotate_candidates(cands, data_dir=args.data_dir, bundle_data_dir=bundle_dir)
+
+    if args.enrich_llm and cands:
+        llm_cfg = load_llm_config(Path(args.config).expanduser() if args.config else None)
+        if args.llm_endpoint:
+            llm_cfg["endpoint"] = args.llm_endpoint
+        if args.llm_model:
+            llm_cfg["model"] = args.llm_model
+        cands, warnings = enrich_with_llm(cands, llm_cfg)
+        for w in warnings:
+            print(f"ior-mine: warning: {w}", file=sys.stderr)
+
+    if args.interactive and cands:
+        cands = interactive_review(cands)
+
+    meta = {
+        "files_scanned": file_count,
+        "lines_sanitized": len(lines),
+        "sensitive_lines_skipped": skipped,
+        "known_terms_loaded": len(exact_known),
+        "candidates": len(cands),
+        "llm_enriched": bool(args.enrich_llm),
+    }
+
+    if args.apply:
+        if not cands:
+            print("ior-mine: nothing selected to apply", file=sys.stderr)
+            return 0
+        report, err = apply_candidates_to_lexicon(
+            cands,
+            data_dir=args.data_dir,
+            bundle_data_dir=bundle_dir,
+            default_tag=args.tag,
+            priority=args.priority,
+            strategy=args.strategy,
+            no_reload=args.no_reload,
+        )
+        if err:
+            print(f"ior-mine: apply failed: {err}", file=sys.stderr)
+            return 2
+        print(f"ior-mine: applied -> {report}", file=sys.stderr)
+        return 0
+
+    rendered = (
+        render_json_draft(cands, meta)
+        if args.format == "json"
+        else render_lexicon_tsv(cands, default_tag=args.tag, priority=args.priority)
+    )
+    if args.output == "-":
+        sys.stdout.write(rendered)
+    else:
+        out_path = Path(args.output).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        os.chmod(out_path, 0o600)
+        print(f"ior-mine: wrote {len(cands)} candidate(s) to {out_path}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

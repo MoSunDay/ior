@@ -8,6 +8,7 @@
 //! same state machine, live preview, ASR chain, and polish pipeline.
 
 mod host_pcm;
+pub mod lexicon_snapshot;
 mod live;
 #[cfg(test)]
 mod session_tests;
@@ -16,11 +17,12 @@ pub mod worker;
 
 use std::ffi::CString;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use voice::pcm_stream::PcmFeed;
 
 pub use host_pcm::{host_capture_eof, push_pcm, set_host_capture, uses_host_capture};
+pub use lexicon_snapshot::VoiceLexiconSnapshot;
 pub use settings::VoiceSettings;
 pub use worker::{VoiceEvent, WorkerSignals};
 
@@ -36,6 +38,10 @@ pub struct VoiceRuntime {
     phase: u32,
     text_buf: CString,
     taken_buf: CString,
+    /// RAM-only copy of the most recently committed voice text in the active
+    /// focused session (`05-4` correction helper). Never written to disk;
+    /// cleared on focus loss (`clear_last_committed`) and `Drop`.
+    last_committed_buf: CString,
     has_text: bool,
     answer_buf: CString,
     transcript_buf: CString,
@@ -58,6 +64,7 @@ pub fn new_runtime(settings: VoiceSettings) -> VoiceRuntime {
         phase: STATE_IDLE,
         text_buf: empty_cstring(),
         taken_buf: empty_cstring(),
+        last_committed_buf: empty_cstring(),
         has_text: false,
         answer_buf: empty_cstring(),
         transcript_buf: empty_cstring(),
@@ -79,6 +86,16 @@ pub fn reload_settings(runtime: &mut VoiceRuntime, settings: VoiceSettings) {
     }
     reap_finished(runtime);
     runtime.settings = settings;
+}
+
+/// Lock-free hot-swap of the personal lexicon snapshot for upcoming voice
+/// sessions without cancelling any in-flight recording (active workers keep
+/// their already-cloned `Arc` snapshot until they finish).
+pub fn set_lexicon_snapshot(
+    runtime: &mut VoiceRuntime,
+    snapshot: Option<Arc<VoiceLexiconSnapshot>>,
+) {
+    runtime.settings.lexicon = snapshot;
 }
 
 /// `(keysym, mods)` of the configured hotkey, `(0, 0)` when disabled.
@@ -297,6 +314,17 @@ pub fn last_error(runtime: &VoiceRuntime) -> &str {
     runtime.last_error_buf.to_str().unwrap_or("")
 }
 
+/// RAM-only copy of the most recently committed voice text (empty after focus
+/// loss or before any voice commit; never persisted to disk).
+pub fn last_committed_text(runtime: &VoiceRuntime) -> &str {
+    runtime.last_committed_buf.to_str().unwrap_or("")
+}
+
+/// Clears the RAM-only last committed voice text buffer (e.g. on focus loss).
+pub fn clear_last_committed(runtime: &mut VoiceRuntime) {
+    runtime.last_committed_buf = empty_cstring();
+}
+
 /// One-shot hand-out of finished text after `poll` returned 1.
 pub fn take_text(runtime: &mut VoiceRuntime) -> &str {
     if !runtime.has_text {
@@ -306,7 +334,11 @@ pub fn take_text(runtime: &mut VoiceRuntime) -> &str {
     runtime.has_text = false;
     std::mem::swap(&mut runtime.text_buf, &mut runtime.taken_buf);
     runtime.text_buf = empty_cstring();
-    runtime.taken_buf.to_str().unwrap_or("")
+    let taken = runtime.taken_buf.to_str().unwrap_or("");
+    if !taken.is_empty() {
+        runtime.last_committed_buf = to_cstring(taken);
+    }
+    taken
 }
 
 fn build_system_prompt(settings: &VoiceSettings) -> String {
@@ -362,6 +394,7 @@ fn empty_cstring() -> CString {
 impl Drop for VoiceRuntime {
     fn drop(&mut self) {
         cancel(self);
+        clear_last_committed(self);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

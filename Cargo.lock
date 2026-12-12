@@ -6,6 +6,7 @@ version = 4
 name = "dict-tools"
 version = "0.1.0"
 dependencies = [
+ "engine-core",
  "t2s",
 ]
 
@@ -26,6 +27,7 @@ version = "0.1.0"
 dependencies = [
  "dict-tools",
  "engine-core",
+ "llm",
 ]
 
 [[package]]

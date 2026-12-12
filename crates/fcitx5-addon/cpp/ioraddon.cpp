@@ -26,9 +26,9 @@ namespace {
 constexpr uint64_t kVoicePollUsec = 50'000;
 constexpr uint64_t kVoiceErrorUsec = 8'000'000;
 
-// Detach-launch the standalone `ior-settings` GUI without blocking fcitx5's
-// event loop or leaving zombie children behind.
-void launchSettingsApp() {
+// Detach-launch the standalone `ior-settings` GUI (optionally with a mode flag
+// such as "--quick-add") without blocking fcitx5's event loop or leaving zombies.
+void launchSettingsApp(const char* modeArg = nullptr) {
     const pid_t pid = ::fork();
     if (pid < 0) {
         return;
@@ -37,11 +37,21 @@ void launchSettingsApp() {
         ::setsid();
         const pid_t grand = ::fork();
         if (grand == 0) {
-            ::execlp("ior-settings", "ior-settings", static_cast<char*>(nullptr));
-            ::execl("/usr/bin/ior-settings", "ior-settings",
-                    static_cast<char*>(nullptr));
-            ::execl("/usr/local/bin/ior-settings", "ior-settings",
-                    static_cast<char*>(nullptr));
+            if (modeArg != nullptr) {
+                ::execlp("ior-settings", "ior-settings", modeArg,
+                         static_cast<char*>(nullptr));
+                ::execl("/usr/bin/ior-settings", "ior-settings", modeArg,
+                        static_cast<char*>(nullptr));
+                ::execl("/usr/local/bin/ior-settings", "ior-settings", modeArg,
+                        static_cast<char*>(nullptr));
+            } else {
+                ::execlp("ior-settings", "ior-settings",
+                         static_cast<char*>(nullptr));
+                ::execl("/usr/bin/ior-settings", "ior-settings",
+                        static_cast<char*>(nullptr));
+                ::execl("/usr/local/bin/ior-settings", "ior-settings",
+                        static_cast<char*>(nullptr));
+            }
             ::_exit(127);
         }
         ::_exit(0);
@@ -92,6 +102,17 @@ IorEngine::IorEngine(fcitx::Instance* instance, fcitx::EventLoop* eventLoop)
             });
         deleteAction_->registerAction("ior-delword",
                                       &instance_->userInterfaceManager());
+
+        pinAction_ = std::make_unique<fcitx::SimpleAction>();
+        pinAction_->setShortText("Pin word");
+        pinAction_->setLongText(
+            "Pin a candidate to personal lexicon (exempt from decay, shared with voice)");
+        pinAction_->connect<fcitx::SimpleAction::Activated>(
+            [this](fcitx::InputContext* ic) {
+                applyActions(ic, ior_host_toggle_pin_mode(raw_));
+            });
+        pinAction_->registerAction("ior-pinword",
+                                   &instance_->userInterfaceManager());
 
         settingsAction_ = std::make_unique<fcitx::SimpleAction>();
         settingsAction_->setIcon("preferences-system");
@@ -146,6 +167,18 @@ void IorEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
     }
     lastIc_ = ic->watch();
 
+    // Work around Wayfire 0.8/0.9's input-method-relay `focus_just_changed`
+    // bug, which unconditionally drops the first `zwp_input_method_v2.commit`
+    // after every window focus change. Flushing a harmless empty commit on
+    // the first key press (once client startup commits like foot's initial
+    // cursor-rect commit have settled) clears the stale flag before any real
+    // Chinese word, punctuation, or voice commit is sent.
+    if (waylandFocusWarmup_ && !keyEvent.isRelease() &&
+        ic->frontendName() == "wayland_v2") {
+        waylandFocusWarmup_ = false;
+        ic->commitString("");
+    }
+
     const uint32_t sym = static_cast<uint32_t>(keyEvent.key().sym());
     const uint32_t mods =
         static_cast<uint32_t>(keyEvent.key().states().toInteger());
@@ -175,10 +208,15 @@ void IorEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
         ic->statusArea().addAction(fcitx::StatusGroup::InputMethod,
                                    deleteAction_.get());
     }
+    if (pinAction_ != nullptr) {
+        ic->statusArea().addAction(fcitx::StatusGroup::InputMethod,
+                                   pinAction_.get());
+    }
     if (settingsAction_ != nullptr) {
         ic->statusArea().addAction(fcitx::StatusGroup::InputMethod,
                                    settingsAction_.get());
     }
+    waylandFocusWarmup_ = (ic->frontendName() == "wayland_v2");
 }
 
 void IorEngine::reset(const fcitx::InputMethodEntry& /*entry*/,
@@ -210,6 +248,13 @@ void IorEngine::applyActions(fcitx::InputContext* ic, uint32_t actions) {
     if ((actions & IOR_HOST_ACT_DELETE_CHANGED) != 0u &&
         deleteAction_ != nullptr && ic != nullptr) {
         deleteAction_->update(ic);
+    }
+    if ((actions & IOR_HOST_ACT_PIN_CHANGED) != 0u &&
+        pinAction_ != nullptr && ic != nullptr) {
+        pinAction_->update(ic);
+    }
+    if ((actions & IOR_HOST_ACT_QUICK_ADD) != 0u) {
+        launchSettingsApp("--quick-add");
     }
     if ((actions & IOR_HOST_ACT_UPDATE_UI) != 0u && ic != nullptr) {
         updateUI(*ic);

@@ -31,10 +31,24 @@ pub enum Command {
     },
     /// `validate <in> [--dump-syllables]`
     Validate { input: String, dump_syllables: bool },
-    /// `train <in> <out.gram>` (ior TSV or rime dict.yaml)
-    Train { input: String, output: String },
+    /// `train <in> <out.gram> [--extra <dict>]... [--corpus <txt>]... [--corpus-weight N] [--min-bigram N] [--min-trigram N]`
+    Train {
+        input: String,
+        output: String,
+        options: crate::gram::TrainOptions,
+    },
     /// `lminspect <in.gram>`
     LmInspect { input: String },
+    /// `bundle <in1> [in2 ...] -o <out.ior> [--simplify] [--lenient] [--max-len N] [--min-freq N] [--scale N]`
+    Bundle {
+        inputs: Vec<String>,
+        output: String,
+        options: crate::bundle::BundleOptions,
+    },
+    /// `import <in> [--lexicon <path>] [--to-ior <out.ior>] [--dict <core.ior>] [--strategy skip|overwrite|boost] [--tag <tag>] [--priority N] [--dry-run]`
+    Import(crate::import_cmd::ImportCliOptions),
+    /// `lex <action> [args]` — inspect, add, edit, toggle, remove, search, import/export personal lexicon
+    Lex(crate::lex_cmd::LexCliOptions),
     /// `-h` / `--help`
     Help,
 }
@@ -61,9 +75,23 @@ SUBCOMMANDS:
                                         OpenCC t2s tables
     validate <in> [--dump-syllables]    structural check only; optionally list
                                         the distinct syllables of the input
-    train   <in> <out.gram>             train character n-grams (ior TSV or
-                                        rime dict.yaml), write .gram v1
+    train   <in> <out.gram> [--extra <dict>]... [--corpus <txt>]...
+            [--corpus-weight N] [--min-bigram N] [--min-trigram N]
+                                        train character n-grams (.ior, TSV, or
+                                        rime dict.yaml + optional Chinese corpus)
     lminspect <in.gram>                 print counts, total weight and top keys
+    bundle  <in1> [in2 ...] -o <out.ior> [--simplify] [--lenient]
+            [--max-len N] [--min-freq N] [--max-phrase-freq N] [--scale N]
+                                        merge/clean multiple .ior, TSV, or rime
+                                        dict.yaml sources into one .ior v2
+    import  <in> [--lexicon <path> | --to-ior <out.ior>] [--dict <core.ior>]
+            [--strategy skip|overwrite|boost] [--tag <tag>] [--priority N]
+            [--dry-run]                 import TSV, rime dict.yaml, or plain/MD
+                                        wordlists into personal lexicon or a
+                                        private .ior pack (auto-annotates pinyin)
+    lex     <add|edit|rm|enable|disable|list|search|show|stats|import|export>
+                                        manage personal lexicon with live reload
+                                        (try `dict-tools lex --help`)
 
 OPTIONS:
     -h, --help                          print this help
@@ -123,14 +151,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "merge" => parse_merge(rest),
         "compile" => parse_compile(rest),
         "validate" => parse_validate(rest),
-        "train" => {
-            let [input, output] = two_positional(rest, "train <in> <out.gram>")?;
-            Ok(Command::Train { input, output })
-        }
+        "train" => crate::cli_parse::parse_train(rest),
         "lminspect" => {
             let [input] = one_positional(rest, "lminspect <in.gram>")?;
             Ok(Command::LmInspect { input })
         }
+        "bundle" => crate::cli_parse::parse_bundle(rest),
+        "import" => crate::cli_parse::parse_import(rest),
+        "lex" => crate::lex_cmd::parse_lex(rest).map(Command::Lex),
         other => Err(format!("unknown subcommand '{other}' (try --help)")),
     }
 }
@@ -458,24 +486,28 @@ fn execute<W: Write>(command: &Command, out: &mut W) -> Result<(), Error> {
             }
             Ok(())
         }
-        Command::Train { input, output } => {
-            let text = read_text(input)?;
-            let source = crate::source::load_source(&text)
-                .map_err(|err| Error::Format(format!("{input}: {err}")))?;
-            let entries = crate::format::normalize(source.entries);
-            let counts = crate::gram::train_counts(&entries);
-            let bytes = counts.to_gram_bytes();
-            write_bytes(output, &bytes)?;
-            report_duplicate_note(out, source.duplicate_pairs)?;
+        Command::Train {
+            input,
+            output,
+            options,
+        } => {
+            let stats =
+                crate::gram::train_from_files(input, output, options).map_err(|err| match err {
+                    crate::bundle::BundleError::Io(msg) => Error::Io(msg),
+                    crate::bundle::BundleError::Format(msg) => Error::Format(msg),
+                })?;
             report(
                 out,
                 &format!(
-                    "trained {output}: {} unigram / {} bigram / {} trigram keys, total weight {}, {} bytes",
-                    crate::gram::unigrams(&counts).len(),
-                    crate::gram::bigrams(&counts).len(),
-                    crate::gram::trigrams(&counts).len(),
-                    crate::gram::total_weight(&counts),
-                    bytes.len()
+                    "trained {output}: {} unigram / {} bigram / {} trigram keys (pruned {}/{}), \
+                     total weight {}, {} bytes",
+                    stats.unigrams,
+                    stats.bigrams,
+                    stats.trigrams,
+                    stats.dropped_bigrams,
+                    stats.dropped_trigrams,
+                    stats.raw_total_weight,
+                    stats.bytes
                 ),
             )
         }
@@ -496,6 +528,47 @@ fn execute<W: Write>(command: &Command, out: &mut W) -> Result<(), Error> {
             write_top_grams(out, "unigram", crate::gram::unigrams(&counts))?;
             write_top_grams(out, "bigram", crate::gram::bigrams(&counts))
         }
+        Command::Bundle {
+            inputs,
+            output,
+            options,
+        } => {
+            let stats =
+                crate::bundle::bundle_files(inputs, output, options).map_err(|err| match err {
+                    crate::bundle::BundleError::Io(msg) => Error::Io(msg),
+                    crate::bundle::BundleError::Format(msg) => Error::Format(msg),
+                })?;
+            report(
+                out,
+                &format!(
+                    "bundled {output} from {} file(s): {} keys, {} entries, {} bytes (.ior v{}); \
+                     skipped {} malformed, filtered {} out-of-policy, clamped {}, simplified {}",
+                    stats.files,
+                    stats.keys,
+                    stats.kept_entries,
+                    stats.bytes,
+                    format::VERSION,
+                    stats.skipped_rows,
+                    stats.filtered_entries,
+                    stats.clamped_entries,
+                    stats.simplified
+                ),
+            )?;
+            for warning in &stats.common_warnings {
+                report(out, &format!("warning (common-anchor): {warning}"))?;
+            }
+            Ok(())
+        }
+        Command::Import(opts) => {
+            crate::import_cmd::run_import(opts, out).map_err(|err| match err {
+                crate::bundle::BundleError::Io(msg) => Error::Io(msg),
+                crate::bundle::BundleError::Format(msg) => Error::Format(msg),
+            })
+        }
+        Command::Lex(opts) => crate::lex_cmd::run_lex(opts, None, out).map_err(|err| match err {
+            crate::bundle::BundleError::Io(msg) => Error::Io(msg),
+            crate::bundle::BundleError::Format(msg) => Error::Format(msg),
+        }),
     }
 }
 
