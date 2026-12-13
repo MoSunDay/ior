@@ -41,6 +41,29 @@ bool isShiftKeysym(uint32_t sym) {
     return sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R;
 }
 
+bool isModifierKeysym(uint32_t sym) {
+    switch (sym) {
+    case FcitxKey_Shift_L:
+    case FcitxKey_Shift_R:
+    case FcitxKey_Control_L:
+    case FcitxKey_Control_R:
+    case FcitxKey_Alt_L:
+    case FcitxKey_Alt_R:
+    case FcitxKey_Meta_L:
+    case FcitxKey_Meta_R:
+    case FcitxKey_Super_L:
+    case FcitxKey_Super_R:
+    case FcitxKey_Hyper_L:
+    case FcitxKey_Hyper_R:
+    case FcitxKey_Caps_Lock:
+    case FcitxKey_Num_Lock:
+    case FcitxKey_ISO_Level3_Shift:
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Detach-launch the standalone `ior-settings` GUI (optionally with a mode flag
 // such as "--quick-add") without blocking fcitx5's event loop or leaving zombies.
 void launchSettingsApp(const char* modeArg = nullptr) {
@@ -187,22 +210,51 @@ void IorEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
     const uint32_t sym = static_cast<uint32_t>(keyEvent.key().sym());
     const uint32_t mods =
         static_cast<uint32_t>(keyEvent.key().states().toInteger());
-    const uint32_t isRelease = keyEvent.isRelease() ? 1u : 0u;
+    const bool isRelease = keyEvent.isRelease();
+    // `keyEvent.key()` strips `KeyState::Repeat` via `Key::normalize()`, so
+    // read the repeat bit from the unnormalized key states.
+    const bool isRepeat =
+        !isRelease &&
+        (keyEvent.origKey().states().test(fcitx::KeyState::Repeat) ||
+         keyEvent.rawKey().states().test(fcitx::KeyState::Repeat));
     const uint32_t keyId = eventKeyId(keyEvent, sym);
+    const bool isWaylandV2 = (ic->frontendName() == "wayland_v2");
+    const uint64_t nowUsec = isWaylandV2 ? fcitx::now(CLOCK_MONOTONIC) : 0u;
 
-    const uint32_t actions =
-        ior_host_key_event(raw_, sym, mods, isRelease, 0u);
+    if (isWaylandV2 && isRepeat) {
+        const bool pendingSocket =
+            ior::waylandHasPendingSocketInput(waylandCommit_, *ic);
+        if (ior::evaluateWaylandRepeat(repeatGuard_, keyId, nowUsec,
+                                       pendingSocket) ==
+            ior::RepeatDecision::DropStale) {
+            // Swallow stale/catch-up synthetic repeats without modifying
+            // `consumedKeycodes_`, so a forwarded press still forwards its real
+            // release cleanly once `WaylandEventReader` delivers it.
+            keyEvent.filterAndAccept();
+            return;
+        }
+    }
+
+    const bool trackWaylandPress =
+        isWaylandV2 && !isRelease && !isRepeat && !isModifierKeysym(sym);
+    if (trackWaylandPress) {
+        ior::recordKeyPressStart(repeatGuard_, keyId, nowUsec);
+        armRepeatHeartbeat();
+    }
+
+    const uint32_t actions = ior_host_key_event(
+        raw_, sym, mods, isRelease ? 1u : 0u, isRepeat ? 1u : 0u);
     if ((actions & IOR_HOST_ACT_CONSUMED) != 0u) {
         keyEvent.filterAndAccept();
-        if (keyEvent.isRelease()) {
+        if (isRelease) {
             consumedKeycodes_.erase(keyId);
-        } else if (!isShiftKeysym(sym)) {
+        } else if (!isRepeat && !isShiftKeysym(sym)) {
             consumedKeycodes_.insert(keyId);
         }
     } else if ((actions & IOR_HOST_ACT_FILTER_ONLY) != 0u) {
         keyEvent.filter();
         consumedKeycodes_.erase(keyId);
-    } else if (keyEvent.isRelease()) {
+    } else if (isRelease) {
         if (consumedKeycodes_.erase(keyId) > 0u) {
             // Consume the matching release for any key press that ior consumed.
             // Without this, fcitx5 waylandim forwards orphaned key-up events
@@ -217,6 +269,13 @@ void IorEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
     }
 
     applyActions(ic, actions);
+
+    if (trackWaylandPress) {
+        ior::recordKeyPressEnd(repeatGuard_, keyId,
+                               fcitx::now(CLOCK_MONOTONIC));
+    } else if (isRelease && ior::recordKeyRelease(repeatGuard_, keyId)) {
+        disarmRepeatHeartbeat();
+    }
 }
 
 void IorEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
@@ -251,8 +310,42 @@ void IorEngine::reset(const fcitx::InputMethodEntry& /*entry*/,
     }
     auto* ic = event.inputContext();
     ior::cancelWaylandCommit(waylandCommit_, ic);
+    ior::resetRepeatGuard(repeatGuard_);
+    disarmRepeatHeartbeat();
     consumedKeycodes_.clear();
     applyActions(ic, ior_host_reset(raw_));
+}
+
+void IorEngine::armRepeatHeartbeat() {
+    if (eventLoop_ == nullptr) {
+        return;
+    }
+    const uint64_t next =
+        fcitx::now(CLOCK_MONOTONIC) + ior::kRepeatHeartbeatIntervalUsec;
+    if (repeatHeartbeatEvent_ == nullptr) {
+        repeatHeartbeatEvent_ = eventLoop_->addTimeEvent(
+            CLOCK_MONOTONIC, next, ior::kRepeatHeartbeatIntervalUsec / 5,
+            [this](fcitx::EventSourceTime* source, uint64_t /*usec*/) {
+                ior::recordRepeatHeartbeat(repeatGuard_,
+                                           fcitx::now(CLOCK_MONOTONIC));
+                if (!repeatGuard_.active) {
+                    source->setEnabled(false);
+                    return true;
+                }
+                source->setNextInterval(ior::kRepeatHeartbeatIntervalUsec);
+                source->setOneShot();
+                return true;
+            });
+    } else {
+        repeatHeartbeatEvent_->setTime(next);
+        repeatHeartbeatEvent_->setOneShot();
+    }
+}
+
+void IorEngine::disarmRepeatHeartbeat() {
+    if (repeatHeartbeatEvent_ != nullptr) {
+        repeatHeartbeatEvent_->setEnabled(false);
+    }
 }
 
 void IorEngine::scheduleUserdbSave() {

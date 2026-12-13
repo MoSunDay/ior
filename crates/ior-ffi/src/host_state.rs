@@ -77,6 +77,11 @@ pub struct HostState {
     pub voice_state_seen: u32,
     /// Whether the host microphone capture (macOS `AVAudioEngine`) is running.
     pub host_capture_active: bool,
+    /// Keysyms whose initial non-repeat press performed a non-repeatable IME
+    /// action (commit, candidate selection, pinyin letter, or cancel); repeats
+    /// of these keys are swallowed until physical release or reset so high-load
+    /// auto-repeat never duplicates commits or leaks selection keys to the app.
+    pub suppress_repeat_syms: Vec<u32>,
 }
 
 /// Initializes a clean idle [`HostState`].
@@ -104,6 +109,7 @@ pub fn new_host_state() -> HostState {
         last_voice_paint_at: None,
         voice_state_seen: 0,
         host_capture_active: false,
+        suppress_repeat_syms: Vec::new(),
     }
 }
 

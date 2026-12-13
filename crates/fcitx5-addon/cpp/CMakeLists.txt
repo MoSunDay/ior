@@ -25,7 +25,7 @@ add_custom_target(
   COMMENT "Building shared ior Rust engine (libior_engine.a + libior_engine.so)"
   VERBATIM)
 
-add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp wayland_commit.cpp)
+add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp wayland_commit.cpp wayland_repeat.cpp)
 add_dependencies(ior ior_rust)
 target_include_directories(ior PRIVATE "${IOR_FFI_DIR}/include")
 target_link_libraries(

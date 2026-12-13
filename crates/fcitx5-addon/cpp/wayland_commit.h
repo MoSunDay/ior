@@ -45,11 +45,13 @@ constexpr uint32_t kMaxWaylandCommitRetries = 12;
 
 struct WaylandInFlightCommit {
     fcitx::TrackableObjectReference<fcitx::InputContext> ic;
+    fcitx::FocusGroup* focusGroup = nullptr;
     wl_display* display = nullptr;
     wl_callback* syncCb = nullptr;
     std::string chunk;
     uint64_t epochAtSend = 0;
     uint32_t retries = 0;
+    bool retryEligible = false;
 };
 
 struct WaylandCommitState {
@@ -59,7 +61,10 @@ struct WaylandCommitState {
     std::unique_ptr<fcitx::HandlerTableEntryBase> surroundingWatcher;
     std::unique_ptr<fcitx::HandlerTableEntryBase> capabilityWatcher;
     std::optional<bool> wayfireFocusCommitGuard;
-    uint64_t stateEpoch = 0;
+    std::unordered_map<fcitx::FocusGroup*, uint64_t> stateEpochs;
+    std::unordered_map<fcitx::FocusGroup*,
+                       fcitx::TrackableObjectReference<fcitx::InputContext>>
+        realInputContexts;
     WaylandInFlightCommit inFlight;
     std::deque<
         std::pair<fcitx::TrackableObjectReference<fcitx::InputContext>,
@@ -70,6 +75,23 @@ struct WaylandCommitState {
 // Pure helper: splits the leading UTF-8-safe prefix of `text` up to `maxBytes`.
 std::pair<std::string_view, std::string_view>
 splitUtf8CommitChunk(std::string_view text, size_t maxBytes);
+
+// Pure helper: returns true iff a `SurroundingTextUpdated`/`CapabilityChanged`
+// event originates from the real `WaylandIMInputContextV2` (and not a
+// `VirtualInputContextManager::updateFocus` foreign-toplevel sync).
+bool isRealWaylandImStateEvent(std::string_view frontendName,
+                               std::string_view program,
+                               bool isFocusedInGroup,
+                               bool hasDistinctRealIc);
+
+// Pure helper: decides whether an in-flight chunk may safely retry on `sync`.
+bool shouldRetryWaylandCommit(bool retryEligible, uint64_t epochAtSend,
+                              uint64_t currentEpoch, uint32_t retries);
+
+// Non-blocking read-only check for unread compositor bytes on `ic`'s Wayland
+// socket (e.g. a pending `grab.key(RELEASE)` not yet read by the reader thread).
+bool waylandHasPendingSocketInput(const WaylandCommitState& state,
+                                  fcitx::InputContext& ic);
 
 // Hooks fcitx5's `wayland` addon connection callbacks and surrounding-text
 // event watcher (no-op on pure X11 sessions where `wayland` is not loaded).
