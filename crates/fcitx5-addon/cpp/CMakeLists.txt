@@ -13,6 +13,8 @@ set(IOR_RUST_CDYLIB "${IOR_WORKSPACE_DIR}/target/release/libior_engine.so")
 find_package(Fcitx5Core REQUIRED)
 find_package(Fcitx5Config REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 
 # Build the shared Rust engine + host controller first (produces staticlib + cdylib).
 add_custom_target(
@@ -23,11 +25,12 @@ add_custom_target(
   COMMENT "Building shared ior Rust engine (libior_engine.a + libior_engine.so)"
   VERBATIM)
 
-add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp)
+add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp wayland_commit.cpp)
 add_dependencies(ior ior_rust)
 target_include_directories(ior PRIVATE "${IOR_FFI_DIR}/include")
 target_link_libraries(
   ior PRIVATE Fcitx5::Core Fcitx5::Config Fcitx5::Utils
+  PkgConfig::WAYLAND_CLIENT
   ${IOR_RUST_STATICLIB} pthread dl m c)
 set_target_properties(ior PROPERTIES CXX_STANDARD 17
                                       CXX_STANDARD_REQUIRED ON)

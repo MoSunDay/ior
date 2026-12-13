@@ -41,16 +41,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev \
-            cmake ninja-build pkg-config
+            libwayland-dev cmake ninja-build pkg-config
       - name: build Linux fcitx5 addon
         run: |
           cmake -S crates/fcitx5-addon/cpp -B crates/fcitx5-addon/cpp/build -G Ninja
           cmake --build crates/fcitx5-addon/cpp/build
-      - name: run voice_panel C++ unit tests
+      - name: run C++ unit tests
         run: |
           g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/voice_panel.cpp \
             crates/fcitx5-addon/cpp/voice_panel_test.cpp -o /tmp/voice_panel_test
           /tmp/voice_panel_test
+          g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/wayland_commit.cpp \
+            crates/fcitx5-addon/cpp/wayland_commit_test.cpp \
+            $(pkg-config --cflags --libs Fcitx5Core wayland-client) \
+            -o /tmp/wayland_commit_test
+          /tmp/wayland_commit_test
 
   macos-imk:
     runs-on: macos-latest
