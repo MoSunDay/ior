@@ -22,7 +22,7 @@ fcitx5 定时器与面板绘制）、`voice_panel.{h,cpp}`（语音面板顶部�
 ```sh
 sudo apt-get install -y --no-install-recommends \
   libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev \
-  cmake ninja-build pkg-config
+  libwayland-dev cmake ninja-build pkg-config
 ```
 
 ## 构建与安装（系统级，实测路径）
