@@ -56,6 +56,10 @@ jobs:
             $(pkg-config --cflags --libs Fcitx5Core wayland-client) \
             -o /tmp/wayland_commit_test
           /tmp/wayland_commit_test
+          g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/wayland_repeat.cpp \
+            crates/fcitx5-addon/cpp/wayland_repeat_test.cpp \
+            -o /tmp/wayland_repeat_test
+          /tmp/wayland_repeat_test
 
   macos-imk:
     runs-on: macos-latest

@@ -8,6 +8,7 @@
 #include "config_ui.h"
 #include "voice_panel.h"
 #include "wayland_commit.h"
+#include "wayland_repeat.h"
 
 #include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
@@ -59,6 +60,8 @@ private:
     void updateUI(fcitx::InputContext& ic);
     void armHintTimer(fcitx::InputContext& ic, uint64_t usec);
     void armVoiceErrorTimer(fcitx::InputContext& ic);
+    void armRepeatHeartbeat();
+    void disarmRepeatHeartbeat();
     void scheduleUserdbSave();
     void pollVoice();
 
@@ -71,12 +74,14 @@ private:
     fcitx::TrackableObjectReference<fcitx::InputContext> voiceLayoutIc_;
     bool hasVoiceLayout_ = false;
     ior::WaylandCommitState waylandCommit_;
+    ior::WaylandRepeatGuard repeatGuard_;
     bool userdbDirty_ = false;
     std::unordered_set<uint32_t> consumedKeycodes_;
     fcitx::EventLoop* eventLoop_ = nullptr;
     fcitx::Instance* instance_ = nullptr;
     std::unique_ptr<fcitx::EventSourceTime> saveUserdbEvent_;
     std::unique_ptr<fcitx::EventSourceTime> voicePollEvent_;
+    std::unique_ptr<fcitx::EventSourceTime> repeatHeartbeatEvent_;
     std::unique_ptr<fcitx::EventSourceTime> modeHintEvent_;
     std::unique_ptr<fcitx::EventSourceTime> voiceErrorEvent_;
     std::unique_ptr<fcitx::SimpleAction> widthAction_;

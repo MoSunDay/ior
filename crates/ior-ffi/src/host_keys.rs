@@ -24,7 +24,7 @@ use crate::host_state::{
     self, ACT_CAPTURE_START, ACT_CAPTURE_STOP, ACT_CONSUMED, ACT_DELETE_CHANGED, ACT_FILTER_ONLY,
     ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_QUICK_ADD, ACT_SAVE_USERDB, ACT_UPDATE_UI, MODE_HINT_MS,
 };
-use crate::keysym::{XK_ESCAPE, XK_SHIFT_L, XK_SHIFT_R};
+use crate::keysym::{XK_BACKSPACE, XK_ESCAPE, XK_SHIFT_L, XK_SHIFT_R};
 use crate::voice::{self, STATE_FINALIZING, STATE_RECORDING};
 
 /// X11 auto-repeat window after a consumed voice-key release (50 ms).
@@ -59,6 +59,10 @@ pub fn handle_key_event(
 
     // Escape aborts an active voice session (recording, finalizing, or error).
     if keysym == XK_ESCAPE && !is_release && voice::phase(&engine.voice) != 0 {
+        if is_repeat {
+            return ACT_CONSUMED;
+        }
+        remember_suppressed_repeat(&mut engine.host, keysym);
         let mut actions = ACT_CONSUMED | ACT_UPDATE_UI;
         actions |= stop_host_capture(engine);
         voice::cancel(&mut engine.voice);
@@ -80,6 +84,7 @@ pub fn handle_key_event(
             prefix_actions |= ACT_PIN_CHANGED | ACT_UPDATE_UI;
         }
         if keysym == XK_ESCAPE {
+            remember_suppressed_repeat(&mut engine.host, keysym);
             engine.host.transient_hint.clear();
             let ui = host_panel::refresh_panel(engine);
             return prefix_actions | ACT_CONSUMED | ui;
@@ -88,9 +93,10 @@ pub fn handle_key_event(
 
     // Single-tap Shift toggles Chinese/English on release.
     if is_shift(keysym) {
-        return prefix_actions | handle_shift_key(engine, is_release);
+        return prefix_actions | handle_shift_key(engine, is_release, is_repeat);
     }
     if is_release {
+        clear_suppressed_repeat(&mut engine.host, keysym);
         return prefix_actions;
     }
 
@@ -101,6 +107,20 @@ pub fn handle_key_event(
         } else {
             0
         };
+    }
+
+    if is_repeat {
+        let suppressed = engine.host.suppress_repeat_syms.contains(&keysym)
+            || (!engine_state::ascii_mode(engine) && is_lowercase_ascii_letter(keysym));
+        if suppressed {
+            return if prefix_actions != 0 {
+                prefix_actions | ACT_CONSUMED | host_panel::refresh_panel(engine)
+            } else {
+                ACT_CONSUMED
+            };
+        }
+    } else {
+        clear_suppressed_repeat(&mut engine.host, keysym);
     }
 
     // Configurable paging keys act only while composing.
@@ -145,6 +165,9 @@ pub fn handle_key_event(
         return actions;
     }
 
+    if keysym != XK_BACKSPACE {
+        remember_suppressed_repeat(&mut engine.host, keysym);
+    }
     engine.host.transient_hint.clear();
     let mut actions = prefix_actions | ACT_CONSUMED | ACT_UPDATE_UI;
     if result == 2 && engine_state::take_commit(engine) {
@@ -281,8 +304,11 @@ fn handle_quick_add_hotkey(
     Some(ACT_CONSUMED | ACT_QUICK_ADD)
 }
 
-fn handle_shift_key(engine: &mut IorEngine, is_release: bool) -> u32 {
+fn handle_shift_key(engine: &mut IorEngine, is_release: bool, is_repeat: bool) -> u32 {
     if !is_release {
+        if is_repeat {
+            return ACT_CONSUMED;
+        }
         engine.host.shift_down = true;
         engine.host.shift_used = false;
         return ACT_CONSUMED | ACT_UPDATE_UI | host_panel::refresh_panel(engine);
@@ -318,6 +344,20 @@ pub(crate) fn stop_host_capture(engine: &mut IorEngine) -> u32 {
 
 fn is_shift(sym: u32) -> bool {
     sym == XK_SHIFT_L || sym == XK_SHIFT_R
+}
+
+fn is_lowercase_ascii_letter(sym: u32) -> bool {
+    (b'a' as u32..=b'z' as u32).contains(&sym)
+}
+
+fn remember_suppressed_repeat(host: &mut host_state::HostState, sym: u32) {
+    if !host.suppress_repeat_syms.contains(&sym) {
+        host.suppress_repeat_syms.push(sym);
+    }
+}
+
+fn clear_suppressed_repeat(host: &mut host_state::HostState, sym: u32) {
+    host.suppress_repeat_syms.retain(|&s| s != sym);
 }
 
 fn take_repeat_window(released_at: &mut Option<Instant>) -> bool {

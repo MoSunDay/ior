@@ -371,6 +371,7 @@ pub fn reset(engine: &mut IorEngine) -> u32 {
     engine.host.voice_polish_down = false;
     engine.host.voice_hotkey_released_at = None;
     engine.host.voice_polish_released_at = None;
+    engine.host.suppress_repeat_syms.clear();
     engine.host.last_voice_answer.clear();
     engine.host.last_voice_transcript.clear();
     engine.host.last_voice_paint_at = None;

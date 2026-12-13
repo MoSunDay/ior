@@ -21,7 +21,7 @@ use crate::host_state::{
     ACT_ERROR_TIMER, ACT_FILTER_ONLY, ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_QUICK_ADD,
     ACT_SAVE_USERDB, ACT_UPDATE_UI, ACT_WIDTH_CHANGED,
 };
-use crate::keysym::{XK_ESCAPE, XK_SHIFT_L};
+use crate::keysym::{XK_BACKSPACE, XK_ESCAPE, XK_RETURN, XK_SHIFT_L};
 use crate::voice::{
     self, settings::settings_from_config, STATE_ERROR, STATE_IDLE, STATE_RECORDING,
 };
@@ -468,4 +468,126 @@ fn staged_span_with_empty_raw_commits_on_space_and_clears_on_escape() {
     let esc = handle_key_event(&mut e, XK_ESCAPE, 0, false, false);
     assert_ne!(esc & (ACT_CONSUMED | ACT_UPDATE_UI), 0);
     assert!(e.session.staged.is_empty());
+}
+
+#[test]
+fn chinese_composition_and_commit_repeats_never_duplicate_or_leak() {
+    let mut e = engine_with_voice("cat /dev/null", "http://127.0.0.1:1/x", false);
+
+    // 1. Pinyin letter repeat must NOT turn a single tap into "niii".
+    assert_ne!(
+        handle_key_event(&mut e, b'n' as u32, 0, false, false) & ACT_CONSUMED,
+        0
+    );
+    assert_ne!(
+        handle_key_event(&mut e, b'i' as u32, 0, false, false) & ACT_CONSUMED,
+        0
+    );
+    for _ in 0..3 {
+        let rep = handle_key_event(&mut e, b'i' as u32, 0, false, true);
+        assert_eq!(rep, ACT_CONSUMED);
+    }
+    assert_eq!(panel_preedit(&e), "ni");
+    handle_key_event(&mut e, b'i' as u32, 0, true, false);
+
+    // 2. Selecting a candidate with '1' commits ONCE; repeats must be consumed
+    //    (never forwarding "111" into the app after composition clears).
+    let sel = handle_key_event(&mut e, b'1' as u32, 0, false, false);
+    assert_ne!(sel & (ACT_CONSUMED | ACT_COMMIT), 0);
+    let committed = host_state::take_commit(&mut e.host).to_string();
+    assert!(!committed.is_empty());
+    for _ in 0..3 {
+        let rep = handle_key_event(&mut e, b'1' as u32, 0, false, true);
+        assert_eq!(rep, ACT_CONSUMED, "post-commit digit repeat must not leak");
+        assert_eq!(host_state::take_commit(&mut e.host), "");
+    }
+    handle_key_event(&mut e, b'1' as u32, 0, true, false);
+
+    // 3. Space commit repeat must NOT leak trailing spaces.
+    for ch in *b"ni" {
+        handle_key_event(&mut e, u32::from(ch), 0, false, false);
+    }
+    let sp = handle_key_event(&mut e, b' ' as u32, 0, false, false);
+    assert_ne!(sp & (ACT_CONSUMED | ACT_COMMIT), 0);
+    assert!(!host_state::take_commit(&mut e.host).is_empty());
+    assert_eq!(
+        handle_key_event(&mut e, b' ' as u32, 0, false, true),
+        ACT_CONSUMED
+    );
+    handle_key_event(&mut e, b' ' as u32, 0, true, false);
+
+    // 4. Chinese punctuation repeat must NOT emit duplicate punctuation.
+    e.session.config.chinese_punct = true;
+    let comma = handle_key_event(&mut e, b',' as u32, 0, false, false);
+    assert_ne!(comma & (ACT_CONSUMED | ACT_COMMIT), 0);
+    assert_eq!(host_state::take_commit(&mut e.host), "，");
+    let comma_rep = handle_key_event(&mut e, b',' as u32, 0, false, true);
+    assert_eq!(comma_rep, ACT_CONSUMED);
+    assert_eq!(host_state::take_commit(&mut e.host), "");
+    handle_key_event(&mut e, b',' as u32, 0, true, false);
+    // Fresh tap after release works normally.
+    let comma2 = handle_key_event(&mut e, b',' as u32, 0, false, false);
+    assert_ne!(comma2 & ACT_COMMIT, 0);
+    assert_eq!(host_state::take_commit(&mut e.host), "，");
+
+    // 5. Enter commit repeat and Escape cancel repeat must NOT leak.
+    for ch in *b"ni" {
+        handle_key_event(&mut e, u32::from(ch), 0, false, false);
+    }
+    let ent = handle_key_event(&mut e, XK_RETURN, 0, false, false);
+    assert_ne!(ent & (ACT_CONSUMED | ACT_COMMIT), 0);
+    assert_eq!(host_state::take_commit(&mut e.host), "ni");
+    assert_eq!(
+        handle_key_event(&mut e, XK_RETURN, 0, false, true),
+        ACT_CONSUMED
+    );
+    handle_key_event(&mut e, XK_RETURN, 0, true, false);
+
+    for ch in *b"ni" {
+        handle_key_event(&mut e, u32::from(ch), 0, false, false);
+    }
+    assert_ne!(
+        handle_key_event(&mut e, XK_ESCAPE, 0, false, false) & ACT_CONSUMED,
+        0
+    );
+    assert_eq!(panel_preedit(&e), "");
+    assert_eq!(
+        handle_key_event(&mut e, XK_ESCAPE, 0, false, true),
+        ACT_CONSUMED
+    );
+    handle_key_event(&mut e, XK_ESCAPE, 0, true, false);
+
+    // 6. Backspace repeat stays repeatable while composing.
+    for ch in *b"nihao" {
+        handle_key_event(&mut e, u32::from(ch), 0, false, false);
+    }
+    assert_ne!(
+        handle_key_event(&mut e, XK_BACKSPACE, 0, false, false) & ACT_CONSUMED,
+        0
+    );
+    assert_ne!(
+        handle_key_event(&mut e, XK_BACKSPACE, 0, false, true) & ACT_CONSUMED,
+        0
+    );
+    assert_eq!(panel_preedit(&e), "nih");
+    handle_key_event(&mut e, XK_ESCAPE, 0, false, false);
+    handle_key_event(&mut e, XK_ESCAPE, 0, true, false);
+
+    // 7. Shift repeat while holding Shift+A must NOT reset shift_used.
+    handle_key_event(&mut e, XK_SHIFT_L, 0, false, false);
+    handle_key_event(&mut e, b'A' as u32, MOD_SHIFT, false, false);
+    assert_eq!(
+        handle_key_event(&mut e, XK_SHIFT_L, MOD_SHIFT, false, true),
+        ACT_CONSUMED
+    );
+    let rel_shift = handle_key_event(&mut e, XK_SHIFT_L, 0, true, false);
+    assert_ne!(rel_shift & ACT_FILTER_ONLY, 0);
+    assert!(!engine_state::ascii_mode(&e));
+
+    // 8. English mode keys remain repeatable (forwarded) when genuinely held.
+    handle_key_event(&mut e, XK_SHIFT_L, 0, false, false);
+    handle_key_event(&mut e, XK_SHIFT_L, 0, true, false);
+    assert!(engine_state::ascii_mode(&e));
+    assert_eq!(handle_key_event(&mut e, b'a' as u32, 0, false, false), 0);
+    assert_eq!(handle_key_event(&mut e, b'a' as u32, 0, false, true), 0);
 }

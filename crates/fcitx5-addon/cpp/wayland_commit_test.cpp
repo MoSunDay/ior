@@ -101,12 +101,76 @@ void testMultiChunkVoicePayload() {
     expect(chunks == 5, "multi_chunk_count", std::to_string(chunks));
 }
 
+void testRealWaylandImStateEventFilter() {
+    // Non-wayland_v2 frontends are ignored.
+    expect(!ior::isRealWaylandImStateEvent("xcb", "", false, false),
+           "ignore_xcb", "xcb must not bump wayland epoch");
+    expect(!ior::isRealWaylandImStateEvent("ibus", "", true, false),
+           "ignore_ibus", "ibus must not bump wayland epoch");
+
+    // VirtualInputContext updates (e.g. foreign-toplevel title/focus refresh
+    // in Wayfire) carry non-empty `program` and must NEVER bump stateEpoch.
+    expect(!ior::isRealWaylandImStateEvent("wayland_v2", "foot", true, false),
+           "ignore_virtual_ic_focused",
+           "VirtualInputContext update must not trigger false commit retry");
+    expect(!ior::isRealWaylandImStateEvent("wayland_v2", "firefox", false, true),
+           "ignore_virtual_ic_unfocused",
+           "unfocused VirtualInputContext must not bump stateEpoch");
+
+    // Real WaylandIMInputContextV2 has empty `program` and is not the focused
+    // IC when VirtualInputContextManager is active.
+    expect(ior::isRealWaylandImStateEvent("wayland_v2", "", false, false),
+           "accept_real_ic_with_virtual_active",
+           "real WaylandIMInputContextV2 must advance epoch");
+    expect(ior::isRealWaylandImStateEvent("wayland_v2", "", false, true),
+           "accept_real_ic_unfocused_even_when_known",
+           "unfocused real IC must advance epoch");
+
+    // Empty-app_id VirtualInputContext (focused while a distinct real IC is
+    // known in the same FocusGroup) must also be ignored.
+    expect(!ior::isRealWaylandImStateEvent("wayland_v2", "", true, true),
+           "ignore_empty_appid_virtual_ic",
+           "empty-app_id VirtualInputContext must not trigger false retry");
+
+    // Compositors without foreign-toplevel have only the real IC (focused,
+    // empty program, no distinct real IC).
+    expect(ior::isRealWaylandImStateEvent("wayland_v2", "", true, false),
+           "accept_single_real_ic_compositor",
+           "compositor without VirtualInputContext must advance epoch");
+}
+
+void testRetryEligibilityAndBounds() {
+    // Flush EAGAIN / split packet: NEVER retry even if epoch advanced.
+    expect(!ior::shouldRetryWaylandCommit(false, 10, 11, 0),
+           "ineligible_blocks_retry",
+           "non-atomic flush must never retry and duplicate text");
+
+    // Epoch unchanged: commit succeeded, NEVER retry.
+    expect(!ior::shouldRetryWaylandCommit(true, 10, 10, 0),
+           "same_epoch_no_retry",
+           "unchanged epoch proves commit was delivered");
+
+    // Atomic flush + epoch advanced + under retry cap: retry allowed.
+    expect(ior::shouldRetryWaylandCommit(true, 10, 11, 0),
+           "eligible_epoch_changed_retries",
+           "proven serial mismatch must retry");
+    expect(ior::shouldRetryWaylandCommit(true, 10, 11,
+                                         ior::kMaxWaylandCommitRetries - 1),
+           "retry_below_cap", "retries below cap allowed");
+
+    // Cap reached: stop retrying.
+    expect(!ior::shouldRetryWaylandCommit(true, 10, 11,
+                                          ior::kMaxWaylandCommitRetries),
+           "retry_at_cap_stops", "retries at cap must stop");
+}
+
 void testNullSafeLifecycle() {
     ior::WaylandCommitState state;
     ior::initWaylandCommit(state, nullptr);
     ior::cancelWaylandCommit(state, nullptr);
     ior::destroyWaylandCommit(state);
     expect(state.displays.empty() && state.queue.empty() &&
+               state.stateEpochs.empty() && state.realInputContexts.empty() &&
                state.inFlight.syncCb == nullptr,
            "null_lifecycle_clean", "state should remain clean");
 }
@@ -117,6 +181,8 @@ int main() {
     testEmptyAndSmallInputs();
     testCjkAndEmojiBoundaries();
     testMultiChunkVoicePayload();
+    testRealWaylandImStateEventFilter();
+    testRetryEligibilityAndBounds();
     testNullSafeLifecycle();
     if (gFailures != 0) {
         std::cerr << gFailures << " test(s) failed\n";
