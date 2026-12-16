@@ -49,6 +49,7 @@ pub struct DesktopEnvSnapshot {
     pub desktop: String,
     pub wayland_display: String,
     pub x11_display: String,
+    pub screen_geometry: String,
     pub has_ior_desktop: bool,
     pub desktop_tools: Vec<String>,
     pub open_windows: Vec<String>,
@@ -72,6 +73,7 @@ pub fn capture_live_env() -> DesktopEnvSnapshot {
             desktop: String::new(),
             wayland_display: String::new(),
             x11_display: String::new(),
+            screen_geometry: String::new(),
             has_ior_desktop: false,
             desktop_tools: Vec::new(),
             open_windows: Vec::new(),
@@ -145,6 +147,9 @@ pub fn build_startup_system_prompt(env: &DesktopEnvSnapshot, user_extra: &str) -
     if !env.x11_display.is_empty() {
         let _ = writeln!(out, "- X11/XWayland 显示: {}", env.x11_display);
     }
+    if !env.screen_geometry.is_empty() {
+        let _ = writeln!(out, "- 逻辑屏幕坐标系: {}", env.screen_geometry);
+    }
     if !env.desktop_tools.is_empty() {
         let _ = writeln!(out, "- 可用 UI 工具: {}", env.desktop_tools.join(", "));
     }
@@ -187,14 +192,23 @@ fn append_linux_rules(out: &mut String, has_ior_desktop: bool) {
     );
     if has_ior_desktop {
         out.push_str(
-            "3. 必须优先使用 `ior-desktop` 在用户前台 UI 中打开和操控窗口（其内部经 `systemd-run --user --no-block --collect` 脱离监督器，并通过 Wayland `zwlr_foreign_toplevel_manager_v1` 将窗口还原并激活置顶）：\n\
-               - 打开网页：`ior-desktop open-url --browser firefox <url>` / `ior-desktop open-url --browser chrome <url>` / `ior-desktop open-url <url>`\n\
-               - 启动任意 GUI 应用并拉到前台：`ior-desktop launch <app> [args...]`（如 `ior-desktop launch wechat`、`ior-desktop launch m0-firefox-launch https://github.com`）\n\
-               - 查看实时桌面窗口：`ior-desktop windows`\n\
-               - 切换/还原最小化窗口到前台 UI：`ior-desktop focus <name>`（如 `ior-desktop focus firefox`、`ior-desktop focus wechat`）\n\
-               - 窗口控制：`ior-desktop minimize|maximize|unmaximize|fullscreen|close <name>`\n\
+            "3. 必须优先使用 `ior-desktop` 在用户前台 UI 中打开应用、操控窗口并执行完整 Computer Use 交互：\n\
+               - 【打开应用/网页与窗口管理】（内部经 `systemd-run --user --no-block --collect` 脱离监督器，并经 Wayland 自动置顶）：\n\
+                 * 打开网页：`ior-desktop open-url --browser firefox <url>` / `ior-desktop open-url --browser chrome <url>` / `ior-desktop open-url <url>`\n\
+                 * 启动 GUI 应用并前置：`ior-desktop launch <app> [args...]`（如 `ior-desktop launch wechat`）\n\
+                 * 查看/切窗/控制：`ior-desktop windows`、`ior-desktop focus <name>`、`ior-desktop minimize|maximize|unmaximize|fullscreen|close <name>`\n\
+               - 【视觉截图与多模态理解当前状态】（1:1 逻辑像素坐标，默认叠加坐标网格标尺）：\n\
+                 * 多模态看屏并定位控件：`ior-desktop see \"<问题或要找的按钮/输入框>\"`（自动截屏并由多模态模型返回当前 UI 状态及可直接点击的 `(x, y)` 逻辑坐标；支持 `--region x,y,w,h` 局部放大、`--no-grid`、`--model <m>`、`--keep-image`）\n\
+                 * 仅截屏：`ior-desktop screenshot [--grid] [--region x,y,w,h] [--out path]`；查看逻辑屏幕尺寸：`ior-desktop screen`\n\
+               - 【鼠标点击、拖拽滑动、滚轮与键盘输入】（全部使用与 `screen`/`see` 一致的逻辑像素坐标）：\n\
+                 * 点击/双击/右键：`ior-desktop click <x> <y>`、`ior-desktop double-click <x> <y>`、`ior-desktop right-click <x> <y>`、`ior-desktop move <x> <y>`\n\
+                 * 拖拽/滑动：`ior-desktop drag <x1> <y1> <x2> <y2> [--steps N] [--duration-ms MS]`（同别名 `swipe`）\n\
+                 * 滚轮滚动：`ior-desktop scroll <up|down|left|right> [steps] [--at x y]`\n\
+                 * 快捷键与按键：`ior-desktop key <combo> [combo2 ...]`（如 `Return`、`Escape`、`ctrl+l`、`ctrl+t`、`alt+Left`、`Page_Down`）\n\
+                 * 输入文本：`ior-desktop type [--enter] [--paste|--keys] <text>`（默认自动走剪贴板粘贴避开中文输入法拦截并适配终端 `ctrl+shift+v` / GUI `ctrl+v`，支持中英文与 URL；密码框等禁止粘贴场景可用 `--keys`）\n\
+                 * 剪贴板与等待：`ior-desktop clipboard <get|set <text>>`、`ior-desktop wait <ms>`\n\
                - 若 `ior-desktop` 不可用，则退回：`systemd-run --user --no-block --collect <app> [args...]`。\n\
-             4. 前台可见性确认：若目标应用已经打开或处于最小化状态，必须用 `ior-desktop focus <name>`（或 `open-url`）将其真正拉回当前前台 UI；执行完后运行 `ior-desktop windows` 确认目标窗口可见/前台后再回复。\n",
+             4. 观察→操作→验证闭环与前台可见性：需要点击页面元素、输入搜索词、滚动浏览或判断当前界面状态时，先用 `ior-desktop see \"...\"` 看图获取精确坐标，再执行 `click`/`type`/`scroll`/`drag`/`key`，关键步骤完成后再次 `ior-desktop see` 或 `ior-desktop windows` 确认前台 UI 结果后再回复。\n",
         );
     } else {
         out.push_str(
@@ -238,12 +252,18 @@ fn capture_linux_env() -> DesktopEnvSnapshot {
     } else {
         Vec::new()
     };
+    let screen_geometry = if has_ior_desktop && !cfg!(test) {
+        probe_screen_geometry()
+    } else {
+        String::new()
+    };
     DesktopEnvSnapshot {
         os: "linux",
         session_type,
         desktop,
         wayland_display,
         x11_display,
+        screen_geometry,
         has_ior_desktop,
         desktop_tools,
         open_windows,
@@ -258,6 +278,7 @@ fn capture_macos_env() -> DesktopEnvSnapshot {
         desktop: "Aqua".to_string(),
         wayland_display: String::new(),
         x11_display: String::new(),
+        screen_geometry: String::new(),
         has_ior_desktop: false,
         desktop_tools: detect_tools(MACOS_UI_TOOLS),
         open_windows: Vec::new(),
@@ -309,43 +330,64 @@ fn probe_wayland_socket(runtime_dir: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_open_windows() -> Vec<String> {
+fn run_ior_desktop_probe(subcmd: &str) -> Option<String> {
     let mut cmd = Command::new("ior-desktop");
-    cmd.arg("windows")
+    cmd.arg(subcmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     ensure_desktop_env(&mut cmd);
-    let Ok(mut child) = cmd.spawn() else {
-        return Vec::new();
-    };
+    let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + WINDOW_PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    return Vec::new();
+                    return None;
                 }
-                let Ok(output) = child.wait_with_output() else {
-                    return Vec::new();
-                };
-                return parse_window_lines(&String::from_utf8_lossy(&output.stdout));
+                let output = child.wait_with_output().ok()?;
+                return Some(String::from_utf8_lossy(&output.stdout).into_owned());
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Vec::new();
+                    return None;
                 }
                 std::thread::sleep(WINDOW_POLL_TICK);
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Vec::new();
+                return None;
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_open_windows() -> Vec<String> {
+    run_ior_desktop_probe("windows")
+        .map(|s| parse_window_lines(&s))
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_screen_geometry() -> String {
+    run_ior_desktop_probe("screen")
+        .and_then(|s| parse_screen_geometry(&s))
+        .unwrap_or_default()
+}
+
+/// Extracts logical desktop bounds from `ior-desktop screen` output.
+pub fn parse_screen_geometry(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.trim().split('\t').collect();
+        if parts.first() == Some(&"desktop") && parts.len() >= 3 {
+            return Some(format!("{} ({})", parts[1], parts[2]));
+        }
+    }
+    None
 }
 
 /// Parses tab-separated lines emitted by `ior-desktop windows`.

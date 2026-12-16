@@ -2,11 +2,14 @@
 // Launches GUI apps via `systemd-run --user --no-block --collect` so they run
 // under `systemd --user` outside OpenCoder's process supervisor, and focuses
 // them onto the live desktop via `zwlr_foreign_toplevel_manager_v1`.
+#include "ior_desktop_input.h"
+#include "ior_desktop_vision.h"
 #include "ior_desktop_wl.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <linux/input-event-codes.h>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -201,16 +204,59 @@ int cmdOpenUrl(int argc, char** argv) {
     return 0;
 }
 
+int cmdWait(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: ior-desktop wait <ms>\n");
+        return 2;
+    }
+    const int ms = std::atoi(argv[2]);
+    if (ms < 0 || ms > 60000) {
+        std::fprintf(stderr, "ior-desktop: wait ms must be 0..60000\n");
+        return 2;
+    }
+    if (ms > 0) {
+        ::usleep(static_cast<useconds_t>(ms) * 1000U);
+    }
+    std::printf("waited\t%dms\n", ms);
+    return 0;
+}
+
+void printUsage(FILE* out) {
+    std::fprintf(
+        out,
+        "usage: ior-desktop <subcommand> [args...]\n"
+        "  Window & App:\n"
+        "    windows | focus|minimize|maximize|unmaximize|fullscreen|close <query>\n"
+        "    launch [--wait <q>|--no-wait] <cmd> [args...]\n"
+        "    open-url [--browser firefox|chrome] <url>\n"
+        "  Computer Use (Wayland native):\n"
+        "    screen\n"
+        "    move <x> <y>\n"
+        "    click [--button left|right|middle] [--double|--count N] <x> <y>\n"
+        "    right-click <x> <y> | double-click <x> <y>\n"
+        "    drag|swipe <x1> <y1> <x2> <y2> [--steps N] [--duration-ms MS]\n"
+        "    scroll <up|down|left|right> [steps] [--at x y] [--step-px N]\n"
+        "    key <combo> [combo2 ...]   (e.g. Return, Escape, ctrl+l, alt+Left)\n"
+        "    type [--enter] [--paste|--keys] <text>\n"
+        "    clipboard <get|set <text>>\n"
+        "    wait <ms>\n"
+        "  Vision & Screenshot:\n"
+        "    screenshot [--grid] [--region x,y,w,h] [--out path]\n"
+        "    see [--no-grid] [--region x,y,w,h] [--image path] [--model m] [--keep-image] [question]\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(
-            stderr,
-            "usage: ior-desktop <windows|focus|minimize|maximize|unmaximize|fullscreen|close|launch|open-url> ...\n");
+        printUsage(stderr);
         return 2;
     }
     const std::string sub = argv[1];
+    if (sub == "help" || sub == "--help" || sub == "-h") {
+        printUsage(stdout);
+        return 0;
+    }
     if (sub == "windows") {
         return ior::listWaylandWindows();
     }
@@ -228,6 +274,45 @@ int main(int argc, char** argv) {
     }
     if (sub == "open-url") {
         return cmdOpenUrl(argc, argv);
+    }
+    if (sub == "screen") {
+        return ior::cmdScreen();
+    }
+    if (sub == "move") {
+        return ior::cmdMove(argc, argv);
+    }
+    if (sub == "click") {
+        return ior::cmdClick(argc, argv, BTN_LEFT, 1);
+    }
+    if (sub == "right-click") {
+        return ior::cmdClick(argc, argv, BTN_RIGHT, 1);
+    }
+    if (sub == "double-click") {
+        return ior::cmdClick(argc, argv, BTN_LEFT, 2);
+    }
+    if (sub == "drag" || sub == "swipe") {
+        return ior::cmdDrag(argc, argv);
+    }
+    if (sub == "scroll") {
+        return ior::cmdScroll(argc, argv);
+    }
+    if (sub == "key") {
+        return ior::cmdKey(argc, argv);
+    }
+    if (sub == "type") {
+        return ior::cmdType(argc, argv);
+    }
+    if (sub == "clipboard") {
+        return ior::cmdClipboard(argc, argv);
+    }
+    if (sub == "screenshot") {
+        return ior::cmdScreenshot(argc, argv);
+    }
+    if (sub == "see") {
+        return ior::cmdSee(argc, argv);
+    }
+    if (sub == "wait") {
+        return cmdWait(argc, argv);
     }
     std::fprintf(stderr, "ior-desktop: unknown subcommand '%s'\n", sub.c_str());
     return 2;

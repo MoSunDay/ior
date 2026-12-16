@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### feat(opencoder,fcitx5)：补齐 `ior-desktop` Wayland 原生 Computer Use CLI（点击/拖拽滑动/滚轮/快捷键/输入）与多模态视觉看屏定位 `see`（2026-12-16）
+
+- **Wayland 原生虚拟输入与逻辑坐标体系**（纯 C/C++ 无守护进程、无需 root/uinput，`wlr_virtual_input_v1.{h,c}` + `ior_desktop_screen.cpp` + `ior_desktop_pointer.cpp` + `ior_desktop_xkb.cpp` + `ior_desktop_keyboard.cpp`）：
+  - `screen`：经 `zxdg_output_manager_v1`（及 `wl_output` 兜底）探测逻辑桌面坐标系（例如 1.5× 缩放下 `2880x1920 → 1920x1280`），确保截屏像素坐标与指针绝对坐标 1:1 对齐。
+  - `move` / `click` / `right-click` / `double-click` / `drag`（别名 `swipe`）/ `scroll`：基于 `zwlr_virtual_pointer_manager_v1` 实现逻辑绝对移动、左/中/右键单击与多击、平滑插值拖拽/滑动以及四方向滚轮滚动（支持 `--at x y` 定位后再滚）。
+  - `key` / `type` / `clipboard` / `wait`：基于 `zwp_virtual_keyboard_manager_v1` + `xkbcommon` 实现组合快捷键（如 `ctrl+l`、`ctrl+shift+t`、`alt+Left`、`Return`、`Page_Down`）；`type` 默认走 `wl-copy` + 终端自适应 `ctrl+shift+v` / GUI `ctrl+v` 粘贴，彻底避开中文输入法拼音预编辑拦截且同时支持中英文/URL（密码框等场景可 `--keys` 强制逐键输入），支持 `--enter` 自动回车提交。
+- **1:1 逻辑截屏网格叠加与多模态看屏理解（`ior_desktop_grid.cpp` + `ior_desktop_vision.cpp`）**：
+  - `screenshot [--grid] [--region x,y,w,h] [--out path]`：通过 `grim -s 1` 截取 1:1 逻辑分辨率 PNG，`--grid` 使用 Cairo 绘制 100px/200px 逻辑坐标标尺与 400px 内部交叉锚点。
+  - `see [--no-grid] [--region x,y,w,h] [--image path] [--model m] [--keep-image] [question]`：默认截取带坐标网格的实时桌面图并附带逻辑屏幕尺寸与活动窗口列表，调用已配置的多模态模型（经 `opencoder run --image`，可用 `IOR_VISION_MODEL` 或 `--model` 覆盖）输出当前 UI 状态及可直接用于 `ior-desktop click <x> <y>` 的精确中心坐标，并在完成后自动清理临时图片与临时会话。
+- **OpenCoder 启动提示与双端测试**：`desktop_ctx.rs` 启动时自动探测并注入逻辑屏幕坐标系与完整「`see` 观察 → `click`/`type`/`scroll`/`drag`/`key` 操作 → `see` 核验」Computer Use CLI 指引；新增 `ior_desktop_test.cpp` 与 Rust 启动提示单测。
+- **真机闭环实测通过**：在 Wayfire 0.11（`1920x1280`，`scale=1.50`）原生 Wayland GTK3 验证窗中，由 `ior-desktop see` 一次性精确定位 4 个控件坐标并自动执行 `click`（1 次命中）、`type 'hello-wl '` + `type --enter '中文测试'`（中文输入法活跃下完整输入并触发回车）、`key ctrl+a`、`scroll down/up`（`vadj 0→323.5→202.2`）与 `drag`（精确 `200px` 平滑 9 步拖拽），全部真机断言 100% 通过。
+
 ### fix(opencoder,fcitx5)：新增 `ior-desktop` 前台窗口桥接并在启动时向 OpenCoder 注入实时图形桌面 UI 环境（2026-12-16）
 
 - **根因**：`opencoder` 的 bash 工具子进程监管会在命令/会话退出时回收所有后代进程（即使带 `setsid`），导致直接运行 `setsid firefox ... &` 启动的 Firefox 窗口在退出后立即被杀；Wayland（Wayfire）下 `xdotool`/`wmctrl` 无法枚举或激活原生 Wayland 窗口（或还原最小化窗口）；且此前仅在首轮用户消息中附带静态提示、未在启动时通过 `--prompt-file` 系统提示明确告知 OpenCoder 当前处于实时图形桌面 UI 环境。
