@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### fix(opencoder,fcitx5)：新增 `ior-desktop` 前台窗口桥接并在启动时向 OpenCoder 注入实时图形桌面 UI 环境（2026-12-16）
+
+- **根因**：`opencoder` 的 bash 工具子进程监管会在命令/会话退出时回收所有后代进程（即使带 `setsid`），导致直接运行 `setsid firefox ... &` 启动的 Firefox 窗口在退出后立即被杀；Wayland（Wayfire）下 `xdotool`/`wmctrl` 无法枚举或激活原生 Wayland 窗口（或还原最小化窗口）；且此前仅在首轮用户消息中附带静态提示、未在启动时通过 `--prompt-file` 系统提示明确告知 OpenCoder 当前处于实时图形桌面 UI 环境。
+- **新增 `/usr/bin/ior-desktop`**（零第三方依赖纯 C/C++，`wlr_foreign_toplevel_v1.{h,c}` + `ior_desktop_wl.{h,cpp}` + `ior_desktop.cpp`，由 `CMakeLists.txt` 随 `libior.so` 一并构建安装）：
+  - `launch` / `open-url`：通过 `systemd-run --user --no-block --collect` 将 GUI 应用交由 `systemd --user` 独立托管，彻底脱离 `opencoder` 进程监管，并自动轮询等待窗口映射后经 `zwlr_foreign_toplevel_manager_v1` 解除最小化并 `activate(wl_seat)` 置顶到当前前台 UI。
+  - `windows` / `focus` / `minimize` / `maximize` / `unmaximize` / `fullscreen` / `close`：统一枚举与控制 Wayland 原生及 XWayland 窗口。
+- **启动即注入实时图形桌面 UI 系统提示（`desktop_ctx.rs` + `exec_loop.rs` + `runner.rs`）**：
+  - `Ctrl+K` 启动会话时即刻探测当前图形会话（OS、`XDG_SESSION_TYPE`、`XDG_CURRENT_DESKTOP`、`WAYLAND_DISPLAY`、`DISPLAY`）、可用 UI 工具（`ior-desktop` / `wl-copy` / `grim` / `xdotool` / `m0-*-launch` 等）及实时窗口快照（`ior-desktop windows`，300 ms 超时保护），写入 `0600` 临时 `--prompt-file` 透传给该会话的每一轮 `opencoder run`（若用户配置了 `opencoder.system_prompt` 则追加于后，永不丢失 UI 环境声明；临时文件随退出自动清理）。
+  - 明确告知 OpenCoder 当前正运行在用户实时图形桌面 UI 环境（非无头终端），严禁以 `chrome-headless`/`--headless` 或裸 `setsid`/`nohup` 替代可见桌面操作，并由 `desktop_ctx::ensure_desktop_env` 自动补齐缺失的 `XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` / `WAYLAND_DISPLAY` / `MOZ_ENABLE_WAYLAND` / `XDG_SESSION_TYPE`。
+- **实测验收**：真机通过 `opencoder run --prompt-file` 连续两轮实测「打开火狐浏览器，进入GitHub页面」与环境自述：首轮直接执行 `ior-desktop open-url --browser firefox https://github.com` 并以 `ior-desktop windows` 确认 `firefox_firefox` 前台 `active,maximized`，退出 3 秒后仍归属 `systemd --user`（`PPID=2125`）存活并显示 `GitHub — Mozilla Firefox`；次轮续接同一 `-s <session>` 准确确认处于 Linux Wayland（`m0-wayfire`）实时图形桌面 UI 环境；最小化后 `ior-desktop focus firefox` 立即还原并置顶前台。
+
 ### feat(opencoder,voice,fcitx5)：新增 `Ctrl+K` 持续语音控制 OpenCoder CLI（VAD 断句 + 会话上下文保活 + `steer` 强制补充）（2026-12-16）
 
 - **`[opencoder]` 配置与零依赖能量 VAD 断句**：

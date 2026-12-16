@@ -14,22 +14,13 @@ use std::time::Duration;
 use crate::voice::VoiceSettings;
 
 use super::asr_stage::{self, TranscribedCommand};
+use super::desktop_ctx;
 use super::notify;
 use super::runner::{self, CancelReason, TurnError, TurnRequest};
 use super::settings::OpencoderSettings;
 use super::signals::{self, OcEvent, OcSignals, Utterance};
 
 const RECV_POLL: Duration = Duration::from_millis(50);
-
-const FIRST_TURN_VOICE_PREAMBLE: &str = "\
-[Linux Voice Control Context]\n\
-You are being controlled via continuous voice input on a Linux desktop. \
-The command below comes from ASR and may contain minor homophone typos — \
-infer the user's intent and execute Linux tasks directly. \
-When launching any GUI application, detach it completely from stdio and \
-this session (e.g. `setsid <app> </dev/null >/dev/null 2>&1 &`) so the \
-command finishes promptly without hanging. Reply concisely in Chinese.\n\n\
-Voice command: ";
 
 const STEER_PREFIX: &str = "[补充指令 / Steer] 请按用户最新强制补充立刻调整并执行：";
 
@@ -62,7 +53,9 @@ pub fn run(
         .spawn(move || asr_stage::run(&asr_oc, &asr_voice, &asr_sig, &asr_ev, utterance_rx, cmd_tx))
         .expect("spawn ior-oc-asr");
 
-    let prompt_file = stage_prompt_file(&oc.system_prompt);
+    let live_env = desktop_ctx::capture_live_env();
+    let startup_prompt = desktop_ctx::build_startup_system_prompt(&live_env, &oc.system_prompt);
+    let prompt_file = stage_prompt_file(&startup_prompt);
     let mut session_id: Option<String> = None;
     let mut turn_count: u32 = 0;
     let mut carry_unpersisted: Option<String> = None;
@@ -98,9 +91,11 @@ pub fn run(
         turn_count = turn_count.saturating_add(1);
         let queued_now = signals::queued(signals);
         let display_cmd = combined.clone();
+        let fallback_preamble =
+            (session_id.is_none() && prompt_file.is_none()).then_some(startup_prompt.as_str());
         let prompt = format_turn_prompt(
             &combined,
-            session_id.is_none() && prompt_file.is_none(),
+            fallback_preamble,
             is_steer,
             carry_unpersisted.take().as_deref(),
         );
@@ -260,12 +255,13 @@ pub fn run(
     let _ = asr_handle.join();
 }
 
-/// Formats the prompt sent to `opencoder run` (voice preamble on turn 1,
-/// explicit steer prefix on mid-run forcible supplements, plus carried original
-/// intent if turn 1 was steered before persisting a session ID).
+/// Formats the prompt sent to `opencoder run` (optional fallback preamble if
+/// staging `--prompt-file` failed, explicit steer prefix on mid-run forcible
+/// supplements, plus carried original intent if turn 1 was steered before
+/// persisting a session ID).
 pub fn format_turn_prompt(
     transcript: &str,
-    include_preamble: bool,
+    fallback_preamble: Option<&str>,
     is_steer: bool,
     carried_original: Option<&str>,
 ) -> String {
@@ -274,10 +270,9 @@ pub fn format_turn_prompt(
         (true, None) => format!("{STEER_PREFIX}{transcript}"),
         (false, _) => transcript.to_string(),
     };
-    if include_preamble {
-        format!("{FIRST_TURN_VOICE_PREAMBLE}{body}")
-    } else {
-        body
+    match fallback_preamble.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pre) => format!("{pre}\n\nVoice command: {body}"),
+        None => body,
     }
 }
 

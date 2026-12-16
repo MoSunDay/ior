@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use voice::hotkey::{MOD_CTRL, MOD_SHIFT};
 
+use crate::opencoder::desktop_ctx::{
+    build_startup_system_prompt, parse_window_lines, DesktopEnvSnapshot,
+};
 use crate::opencoder::parse::{build_argv, extract_progress_line, extract_session_id, strip_ansi};
 use crate::opencoder::runner::{run_turn, CancelReason, TurnError, TurnRequest};
 use crate::opencoder::settings::{resolve_hotkey, settings_from_config};
@@ -208,4 +211,61 @@ fn runner_steer_sends_sigint_and_preserves_session_id() {
     );
     assert!(t0.elapsed() < Duration::from_secs(2));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_prompt_declares_live_ui_environment_and_appends_user_extra() {
+    let windows = parse_window_lines(
+        "terminator-rust\tactive,maximized\tterminator-rust\n\
+         firefox_firefox\tmaximized\tGitHub — Mozilla Firefox\n",
+    );
+    assert_eq!(windows.len(), 2);
+    assert!(windows[1].contains("firefox_firefox [maximized] — GitHub — Mozilla Firefox"));
+
+    let linux_env = DesktopEnvSnapshot {
+        os: "linux",
+        session_type: "wayland".to_string(),
+        desktop: "m0-wayfire".to_string(),
+        wayland_display: "wayland-1".to_string(),
+        x11_display: ":0".to_string(),
+        has_ior_desktop: true,
+        desktop_tools: vec!["ior-desktop".into(), "wl-copy".into(), "grim".into()],
+        open_windows: windows,
+    };
+    let prompt = build_startup_system_prompt(&linux_env, "优先使用中文回复。");
+    assert!(prompt.contains("实时图形桌面 UI"));
+    assert!(prompt.contains("非无头终端"));
+    assert!(prompt.contains("wayland (桌面: m0-wayfire)"));
+    assert!(prompt.contains("wayland-1"));
+    assert!(prompt.contains("ior-desktop open-url"));
+    assert!(prompt.contains("ior-desktop focus"));
+    assert!(prompt.contains("chrome-headless"));
+    assert!(prompt.contains("GitHub — Mozilla Firefox"));
+    assert!(prompt.contains("优先使用中文回复。"));
+
+    let linux_no_bridge = DesktopEnvSnapshot {
+        has_ior_desktop: false,
+        desktop_tools: vec!["xdg-open".into()],
+        open_windows: Vec::new(),
+        ..linux_env
+    };
+    let fallback_prompt = build_startup_system_prompt(&linux_no_bridge, "");
+    assert!(fallback_prompt.contains("实时图形桌面 UI"));
+    assert!(fallback_prompt.contains("systemd-run --user --no-block --collect"));
+    assert!(!fallback_prompt.contains("ior-desktop open-url"));
+
+    let mac_env = DesktopEnvSnapshot {
+        os: "macos",
+        session_type: "macos-gui".to_string(),
+        desktop: "Aqua".to_string(),
+        wayland_display: String::new(),
+        x11_display: String::new(),
+        has_ior_desktop: false,
+        desktop_tools: vec!["open".into(), "osascript".into()],
+        open_windows: Vec::new(),
+    };
+    let mac_prompt = build_startup_system_prompt(&mac_env, "");
+    assert!(mac_prompt.contains("实时图形桌面 UI"));
+    assert!(mac_prompt.contains("open -a <AppName>"));
+    assert!(mac_prompt.contains("osascript"));
 }
