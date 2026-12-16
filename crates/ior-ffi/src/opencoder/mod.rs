@@ -15,6 +15,7 @@ pub mod desktop_ctx;
 pub mod exec_loop;
 pub mod live_preview;
 pub mod notify;
+pub mod oc_env;
 pub mod parse;
 pub mod runner;
 pub mod settings;

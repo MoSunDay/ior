@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### feat(opencoder)：新增场景专属 OpenCoder Env（`ior-desktop-ui`）并原生注册 `ior-desktop` CLI（2026-12-16）
+
+- **场景专属 Env 隔离（不影响全局与其他代码仓库）**：新增 [oc_env.rs](crates/ior-ffi/src/opencoder/oc_env.rs)，默认空 `opencoder.workdir` 指向专属语音 UI 工作区（Linux `~/.local/share/fcitx5/ior/opencoder-ui`，macOS `~/Library/Application Support/ior/opencoder-ui`），通过 `.opencoder/config.json` 的 `project.env = "ior-desktop-ui"` 仅在本场景激活专属 Env（全局 `active_env` 与其他仓库保持 `none`）。
+- **原生 CLI 注册与无头技能关闭**：`Ctrl+K` 启动时幂等创建/同步 `~/.opencoder/envs/ior-desktop-ui/`：
+  - `cli.json`：原生注册 `ior-desktop`（`enabled: true`、`inject_to: ["all"]`），向主代理及所有子代理直接注入完整截屏看图（`see`/`screenshot`/`screen`）、获取点击坐标、鼠标点击/拖拽滑动/滚轮、快捷键/文本输入与前台窗口控制手册。
+  - `skills.json`：仅在此专属 Env 内关闭 `chrome-headless`（`enabled: false`），杜绝无头浏览器替代前台可见 UI；`config.json` 保留空对象以无缝继承全局模型与 Provider 配置，且重复运行保留用户对 `config.json`/`skills.json` 的手工定制。
+  - 专属工作区同时写入 `AGENTS.md`，强化「`windows`/`focus` → `see` 定位坐标 → `click`/`type`/`scroll`/`drag` → `see` 核验」Computer Use 闭环。
+- **真机实测通过**：经已安装 `libior_engine.so` 实测自动生成全部 Env 与工作区文件；`opencoder config env` 验证专属工作区为 `effective Env: ior-desktop-ui` 而 `/home/m/ior` 仍为 `none`；`opencoder config show` 验证 `cli.ior-desktop.enabled = true`、`inject_to = ["parent","explore","build"]`、`skills.chrome-headless.enabled = false`；不传 `--prompt-file` 直接运行 `opencoder run --workdir ~/.local/share/fcitx5/ior/opencoder-ui` 即准确掌握 `ior-desktop see` 截屏定位坐标与 `click`/`scroll`/`wait` 全流程。
+
 ### feat(opencoder,fcitx5)：补齐 `ior-desktop` Wayland 原生 Computer Use CLI（点击/拖拽滑动/滚轮/快捷键/输入）与多模态视觉看屏定位 `see`（2026-12-16）
 
 - **Wayland 原生虚拟输入与逻辑坐标体系**（纯 C/C++ 无守护进程、无需 root/uinput，`wlr_virtual_input_v1.{h,c}` + `ior_desktop_screen.cpp` + `ior_desktop_pointer.cpp` + `ior_desktop_xkb.cpp` + `ior_desktop_keyboard.cpp`）：

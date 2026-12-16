@@ -15,7 +15,8 @@ pub struct Opencoder {
     pub hotkey: String,
     /// CLI executable or whitespace-separated argv prefix (default `"opencoder"`).
     pub command: String,
-    /// Working directory passed via `--workdir` (`""` resolves to `$HOME`).
+    /// Working directory passed via `--workdir` (`""` resolves to the dedicated
+    /// UI-control workspace bound to OpenCoder Env `ior-desktop-ui`).
     pub workdir: String,
     /// Optional `--model` override (`""` uses OpenCoder's default model).
     pub model: String,

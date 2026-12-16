@@ -122,8 +122,8 @@ pub fn build_startup_system_prompt(env: &DesktopEnvSnapshot, user_extra: &str) -
     let mut out = String::with_capacity(1800);
     out.push_str(
         "[实时图形桌面 UI 操作环境 / Live Graphical Desktop UI Environment]\n\
-         你现在正运行在用户的实时图形桌面 UI 环境中（非无头终端 / 非纯 CLI 服务器）。\n\
-         用户正在通过输入法 Ctrl+K 连续语音模式，直接让你操作当前屏幕上的图形桌面 UI（打开/切换/聚焦可见应用与浏览器网页、窗口管理、剪贴板、截图、系统操作等）。\n\n\
+         你现在正运行在用户的实时图形桌面 UI 环境中（非无头终端 / 非纯 CLI 服务器），已激活专属 OpenCoder Env `ior-desktop-ui` 并注册了 `ior-desktop` CLI。\n\
+         用户正在通过输入法 Ctrl+K 连续语音模式，直接让你操作当前屏幕上的图形桌面 UI（截屏看图、定位坐标、点击/拖拽滑动/滚轮、输入文本、打开/切换可见应用与浏览器网页等）。\n\n\
          [当前检测到的桌面 UI 环境]\n",
     );
     let _ = writeln!(out, "- 操作系统: {}", env.os);
