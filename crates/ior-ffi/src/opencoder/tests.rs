@@ -1,0 +1,211 @@
+//! Unit and subprocess-runner tests for the OpenCoder voice-control module.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use voice::hotkey::{MOD_CTRL, MOD_SHIFT};
+
+use crate::opencoder::parse::{build_argv, extract_progress_line, extract_session_id, strip_ansi};
+use crate::opencoder::runner::{run_turn, CancelReason, TurnError, TurnRequest};
+use crate::opencoder::settings::{resolve_hotkey, settings_from_config};
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn temp_dir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ior-oc-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    dir
+}
+
+pub(super) fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    path
+}
+
+#[test]
+fn parse_strips_ansi_and_extracts_session_and_progress() {
+    let raw = "\x1b[2m[session 01M9ZCMY4PF65STNPGY0J840Z6]\x1b[0m\n";
+    let clean = strip_ansi(raw);
+    assert_eq!(
+        extract_session_id(&clean).as_deref(),
+        Some("01M9ZCMY4PF65STNPGY0J840Z6")
+    );
+    assert_eq!(
+        extract_session_id("resume with: opencoder -s ABC_123-xyz").as_deref(),
+        Some("ABC_123-xyz")
+    );
+    let prog = strip_ansi("\x1b[36m▸ bash\x1b[0m google-chrome &");
+    assert_eq!(
+        extract_progress_line(&prog).as_deref(),
+        Some("bash google-chrome &")
+    );
+}
+
+#[test]
+fn settings_and_argv_enforces_hotkey_rules() {
+    let cfg = ior_config::Config::default();
+    let voice_hk = (0x60, MOD_CTRL);
+    let polish_hk = (0x31, MOD_CTRL);
+    let s = settings_from_config(&cfg, voice_hk, polish_hk);
+    assert_eq!(s.hotkey.keysym, b'k' as u32);
+    assert_eq!(s.hotkey.mods, MOD_CTRL);
+    assert_eq!(s.hotkey_label.to_str().unwrap(), "ctrl+k");
+
+    // Plain key or colliding hotkey is rejected.
+    assert_eq!(resolve_hotkey("k", voice_hk, polish_hk).keysym, 0);
+    assert_eq!(resolve_hotkey("shift+k", voice_hk, polish_hk).keysym, 0);
+    assert_eq!(resolve_hotkey("ctrl+grave", voice_hk, polish_hk).keysym, 0);
+    assert_eq!(resolve_hotkey("ctrl+1", voice_hk, polish_hk).keysym, 0);
+    assert_eq!(
+        resolve_hotkey("ctrl+shift+k", voice_hk, polish_hk).mods,
+        MOD_CTRL | MOD_SHIFT
+    );
+
+    let req1 = TurnRequest {
+        settings: &s,
+        session_id: None,
+        prompt: "打开终端",
+        prompt_file: None,
+    };
+    let argv1 = build_argv(&req1);
+    assert!(argv1.contains(&"run".to_string()));
+    assert!(!argv1.contains(&"-s".to_string()));
+    assert_eq!(argv1.last().map(String::as_str), Some("打开终端"));
+
+    let req2 = TurnRequest {
+        settings: &s,
+        session_id: Some("SID-99"),
+        prompt: "再打开浏览器",
+        prompt_file: None,
+    };
+    let argv2 = build_argv(&req2);
+    let idx = argv2.iter().position(|a| a == "-s").expect("-s flag");
+    assert_eq!(argv2[idx + 1], "SID-99");
+}
+
+#[test]
+fn runner_handles_detached_gui_grandchild_and_prompt_cancel() {
+    let dir = temp_dir("runner");
+    let fast_script = write_exec_script(
+        &dir,
+        "fake-oc-gui.sh",
+        "#!/bin/sh\n\
+         # Simulate a GUI app inheriting stdio FDs after opencoder exits.\n\
+         (sleep 5) &\n\
+         echo '已打开计算器'\n\
+         printf '\\033[36m▸ bash\\033[0m gnome-calculator &\\n' >&2\n\
+         printf '\\033[2m[session SESS_GUI_1]\\033[0m\\n' >&2\n\
+         exit 0\n",
+    );
+    let mut cfg = ior_config::Config::default();
+    cfg.opencoder.command = fast_script.to_string_lossy().into_owned();
+    cfg.opencoder.workdir = dir.to_string_lossy().into_owned();
+    cfg.opencoder.timeout_ms = 5_000;
+    let settings = settings_from_config(&cfg, (0, 0), (0, 0));
+
+    let started = Instant::now();
+    let mut progs = Vec::new();
+    let res = run_turn(
+        &TurnRequest {
+            settings: &settings,
+            session_id: None,
+            prompt: "打开计算器",
+            prompt_file: None,
+        },
+        |_| {},
+        |p| progs.push(p.to_string()),
+        || None,
+    )
+    .expect("run_turn succeeds despite grandchild holding pipe");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "must not block waiting for 5s grandchild"
+    );
+    assert_eq!(res.session_id.as_deref(), Some("SESS_GUI_1"));
+    assert_eq!(res.output, "已打开计算器");
+    assert!(progs.iter().any(|p| p.contains("gnome-calculator")));
+
+    // Cancel path kills a slow process promptly.
+    let slow_script = write_exec_script(&dir, "fake-oc-slow.sh", "#!/bin/sh\nsleep 30\n");
+    cfg.opencoder.command = slow_script.to_string_lossy().into_owned();
+    let slow_settings = settings_from_config(&cfg, (0, 0), (0, 0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let kicker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        cancel_bg.store(true, Ordering::Release);
+    });
+    let t0 = Instant::now();
+    let err = run_turn(
+        &TurnRequest {
+            settings: &slow_settings,
+            session_id: None,
+            prompt: "慢任务",
+            prompt_file: None,
+        },
+        |_| {},
+        |_| {},
+        || cancel.load(Ordering::Acquire).then_some(CancelReason::Exit),
+    )
+    .unwrap_err();
+    kicker.join().expect("kicker");
+    assert_eq!(err, TurnError::Cancelled { session_id: None });
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runner_steer_sends_sigint_and_preserves_session_id() {
+    let dir = temp_dir("steer");
+    let script = write_exec_script(
+        &dir,
+        "fake-oc-sigint.sh",
+        "#!/bin/sh\n\
+         trap 'printf \"[interrupted]\\n[session SESS_INT_7]\\n\" >&2; exit 0' INT\n\
+         sleep 30 &\n\
+         wait $!\n",
+    );
+    let mut cfg = ior_config::Config::default();
+    cfg.opencoder.command = script.to_string_lossy().into_owned();
+    cfg.opencoder.workdir = dir.to_string_lossy().into_owned();
+    let settings = settings_from_config(&cfg, (0, 0), (0, 0));
+    let steer = Arc::new(AtomicBool::new(false));
+    let steer_bg = Arc::clone(&steer);
+    let kicker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        steer_bg.store(true, Ordering::Release);
+    });
+    let t0 = Instant::now();
+    let err = run_turn(
+        &TurnRequest {
+            settings: &settings,
+            session_id: None,
+            prompt: "长任务",
+            prompt_file: None,
+        },
+        |_| {},
+        |_| {},
+        || steer.load(Ordering::Acquire).then_some(CancelReason::Steer),
+    )
+    .unwrap_err();
+    kicker.join().expect("kicker");
+    assert_eq!(
+        err,
+        TurnError::Steered {
+            session_id: Some("SESS_INT_7".to_string())
+        }
+    );
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&dir);
+}

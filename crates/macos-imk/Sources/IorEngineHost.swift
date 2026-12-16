@@ -219,7 +219,7 @@ final class IorEngineHost {
 
     private func refreshVoicePollTimer() {
         guard let raw = raw else { return }
-        if ior_engine_voice_hotkey_keysym(raw) == 0 {
+        if ior_engine_voice_hotkey_keysym(raw) == 0 && ior_engine_opencoder_hotkey_keysym(raw) == 0 {
             voicePollTimer?.invalidate()
             voicePollTimer = nil
             return
@@ -301,12 +301,22 @@ final class IorEngineHost {
 
     private func updateUI(client: IMKTextInput?) {
         guard let raw = raw else { return }
+        let ocState = ior_engine_opencoder_state(raw)
         let voiceState = ior_engine_voice_state(raw)
         let visible = ior_host_panel_visible(raw) != 0
 
         if !visible {
             clearMarkedText(client: client)
             panel.hide()
+            return
+        }
+
+        if ocState != UInt32(IOR_OPENCODER_STATE_IDLE) {
+            clearMarkedText(client: client)
+            let snapshot = VoicePanelBuilder.buildOpencoder(raw: raw, ocState: ocState)
+            panel.update(snapshot) { size in
+                CaretLocator.panelOrigin(for: client, panelSize: size)
+            }
             return
         }
 

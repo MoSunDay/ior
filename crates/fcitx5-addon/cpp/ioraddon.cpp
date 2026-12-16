@@ -179,7 +179,8 @@ void IorEngine::refreshVoicePollTimer() {
     if (eventLoop_ == nullptr || raw_ == nullptr) {
         return;
     }
-    if (ior_engine_voice_hotkey_keysym(raw_) == 0u) {
+    if (ior_engine_voice_hotkey_keysym(raw_) == 0u &&
+        ior_engine_opencoder_hotkey_keysym(raw_) == 0u) {
         voicePollEvent_.reset();
         return;
     }
@@ -300,6 +301,11 @@ void IorEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
     if (settingsAction_ != nullptr) {
         ic->statusArea().addAction(fcitx::StatusGroup::InputMethod,
                                    settingsAction_.get());
+    }
+    // Carry an active OpenCoder voice-control panel across window switches.
+    if (raw_ != nullptr &&
+        ior_engine_opencoder_state(raw_) != IOR_OPENCODER_STATE_IDLE) {
+        updateUI(*ic);
     }
 }
 
@@ -442,6 +448,49 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
     if (ior_host_panel_visible(raw_) == 0u) {
         hasVoiceLayout_ = false;
         panel.reset();
+        ic.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        return;
+    }
+
+    const uint32_t ocState = ior_engine_opencoder_state(raw_);
+    if (ocState != IOR_OPENCODER_STATE_IDLE) {
+        ior::OpencoderPanelInput in;
+        in.state = ocState;
+        in.sessionOpen = ior_engine_opencoder_session_open(raw_) != 0u;
+        in.speaking = ior_engine_opencoder_speaking(raw_) != 0u;
+        in.turnCount = ior_engine_opencoder_turn_count(raw_);
+        in.queuedCount = ior_engine_opencoder_queued_count(raw_);
+        in.hotkeyName = ior_engine_opencoder_hotkey_name(raw_);
+        in.liveTranscript = ior_engine_opencoder_live_transcript(raw_);
+        in.command = ior_engine_opencoder_command_text(raw_);
+        in.output = ior_engine_opencoder_output_text(raw_);
+        in.error = ior_engine_opencoder_last_error(raw_);
+
+        const auto layout = ior::buildOpencoderPanelLayout(in);
+        if (hasVoiceLayout_ && voiceLayoutIc_.get() == &ic &&
+            layout == voiceLayout_) {
+            return;
+        }
+        panel.setPreedit(fcitx::Text());
+        panel.setAuxUp(spansToFcitxText(layout.header));
+        panel.setAuxDown(fcitx::Text());
+        if (layout.rows.empty()) {
+            panel.setCandidateList(nullptr);
+        } else {
+            auto list = std::make_unique<fcitx::DisplayOnlyCandidateList>();
+            std::vector<fcitx::Text> items;
+            items.reserve(layout.rows.size());
+            for (const auto& row : layout.rows) {
+                items.push_back(spansToFcitxText(row));
+            }
+            list->setContent(std::move(items));
+            list->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
+            list->setCursorIndex(-1);
+            panel.setCandidateList(std::move(list));
+        }
+        voiceLayout_ = layout;
+        voiceLayoutIc_ = ic.watch();
+        hasVoiceLayout_ = true;
         ic.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
         return;
     }

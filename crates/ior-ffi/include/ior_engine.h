@@ -31,6 +31,13 @@ typedef struct IorEngineC IorEngineC;
 #define IOR_VOICE_STATE_FINALIZING 2u
 #define IOR_VOICE_STATE_ERROR 3u
 
+// OpenCoder continuous voice-control state codes (`ior_engine_opencoder_state`).
+#define IOR_OPENCODER_STATE_IDLE 0u
+#define IOR_OPENCODER_STATE_LISTENING 1u
+#define IOR_OPENCODER_STATE_TRANSCRIBING 2u
+#define IOR_OPENCODER_STATE_RUNNING 3u
+#define IOR_OPENCODER_STATE_ERROR 4u
+
 // Canonical modifier bitmask shared by Linux fcitx5 and macOS KeyTranslator.
 #define IOR_MOD_SHIFT 0x0001u
 #define IOR_MOD_CTRL  0x0004u
@@ -102,6 +109,26 @@ uint32_t ior_engine_voice_polish_hotkey_mods(const IorEngineC* engine);
 const char* ior_engine_voice_polish_hotkey_name(const IorEngineC* engine);
 uint32_t ior_engine_voice_polish(IorEngineC* engine);
 uint32_t ior_engine_voice_polish_armed(const IorEngineC* engine);
+
+// OpenCoder CLI continuous voice-control symbols (ABI v3, additive)
+uint32_t ior_engine_opencoder_hotkey_keysym(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_hotkey_mods(const IorEngineC* engine);
+const char* ior_engine_opencoder_hotkey_name(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_state(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_session_open(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_speaking(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_turn_count(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_queued_count(const IorEngineC* engine);
+const char* ior_engine_opencoder_session_id(const IorEngineC* engine);
+const char* ior_engine_opencoder_live_transcript(const IorEngineC* engine);
+const char* ior_engine_opencoder_command_text(const IorEngineC* engine);
+const char* ior_engine_opencoder_output_text(const IorEngineC* engine);
+const char* ior_engine_opencoder_last_error(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_start(IorEngineC* engine);
+uint32_t ior_engine_opencoder_stop(IorEngineC* engine);
+uint32_t ior_engine_opencoder_cancel_turn(IorEngineC* engine);
+uint32_t ior_engine_opencoder_flush_utterance(IorEngineC* engine);
+uint32_t ior_engine_opencoder_poll(IorEngineC* engine);
 
 // Model & polish-prompt configuration UI + hot reload (ABI v3, additive)
 const char* ior_engine_config_default_llm_system_prompt(void);

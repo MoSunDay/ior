@@ -31,6 +31,7 @@ pub mod pcm_stream;
 pub mod sensevoice;
 pub mod sherpa_hotwords;
 mod temp_wav;
+pub mod vad;
 
 /// One downloadable model in the phase-2 voice manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]

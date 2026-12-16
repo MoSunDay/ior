@@ -151,6 +151,40 @@ where
     Ok(pcm)
 }
 
+/// Reads a single pushed chunk with `timeout`, returning `Ok(Some(chunk))`
+/// (empty vec on timeout so callers can poll control flags), `Ok(None)` on
+/// clean close / `should_stop`, or `Err(msg)` on host capture failure.
+pub fn read_chunk(
+    reader: &mut PcmReader,
+    timeout: Duration,
+    should_stop: Option<&dyn Fn() -> bool>,
+) -> Result<Option<Vec<u8>>, String> {
+    let (lock, cvar) = &*reader.inner;
+    if should_stop.is_some_and(|check| check()) {
+        close_from_reader(lock, cvar);
+        return Ok(None);
+    }
+    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.chunks.is_empty() && !queue.closed {
+        let (guard, _) = cvar
+            .wait_timeout(queue, timeout.min(WAIT_TICK))
+            .unwrap_or_else(|e| e.into_inner());
+        queue = guard;
+    }
+    if let Some(chunk) = queue.chunks.pop_front() {
+        return Ok(Some(chunk));
+    }
+    if let Some(err) = queue.error.take() {
+        return Err(err);
+    }
+    if queue.closed || should_stop.is_some_and(|check| check()) {
+        queue.closed = true;
+        cvar.notify_all();
+        return Ok(None);
+    }
+    Ok(Some(Vec::new()))
+}
+
 fn close_from_reader(lock: &Mutex<Queue>, cvar: &Condvar) {
     let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
     queue.closed = true;

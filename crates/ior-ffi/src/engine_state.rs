@@ -21,6 +21,7 @@ use ior_config as user_config;
 use crate::config_store::{self, ModelConfigBufs};
 use crate::host_state::{self, HostState};
 use crate::lexicon_store::{self, LexiconTracker};
+use crate::opencoder;
 use crate::paths::{self, RuntimePaths};
 use crate::startup::{
     startup_dictionary_for, startup_lm_from, startup_user_config_from, to_engine_config,
@@ -36,6 +37,7 @@ pub struct IorEngine {
     pub candidates_buf: Vec<CString>,
     pub page_keys: crate::keysym::PageKeys,
     pub voice: voice::VoiceRuntime,
+    pub opencoder: opencoder::OpencoderRuntime,
     pub paths: RuntimePaths,
     pub host: HostState,
     pub user_config: user_config::Config,
@@ -96,11 +98,12 @@ pub fn new_engine_with_user_config(
 ) -> IorEngine {
     let voice_settings = voice::settings::settings_from_config(&user);
     let mut engine = new_engine_with_voice(to_engine_config(&user), dict, lm_model, voice_settings);
-    engine.host.quick_add_hotkey = host_state::resolve_quick_add_hotkey(
-        &user.dict.quick_add_hotkey,
-        voice::hotkey(&engine.voice),
-        voice::polish_hotkey(&engine.voice),
-    );
+    let voice_hk = voice::hotkey(&engine.voice);
+    let polish_hk = voice::polish_hotkey(&engine.voice);
+    let oc_settings = opencoder::settings::settings_from_config(&user, voice_hk, polish_hk);
+    opencoder::reload_settings(&mut engine.opencoder, oc_settings);
+    engine.host.quick_add_hotkey =
+        host_state::resolve_quick_add_hotkey(&user.dict.quick_add_hotkey, voice_hk, polish_hk);
     engine.model_config_bufs = config_store::model_config_bufs(&user);
     engine.user_config = user;
     engine
@@ -137,6 +140,12 @@ pub fn new_engine_with_voice(
     let mut session = session::new_session_with(engine_config, dict);
     session::set_lm(&mut session, lm_model);
     let default_user = user_config::Config::default();
+    let voice_rt = voice::new_runtime(voice_settings);
+    let oc_settings = opencoder::settings::settings_from_config(
+        &default_user,
+        voice::hotkey(&voice_rt),
+        voice::polish_hotkey(&voice_rt),
+    );
     let mut engine = IorEngine {
         session,
         preedit_buf: CString::new("").expect("empty CString"),
@@ -144,7 +153,8 @@ pub fn new_engine_with_voice(
         commit_taken: false,
         candidates_buf: Vec::new(),
         page_keys,
-        voice: voice::new_runtime(voice_settings),
+        voice: voice_rt,
+        opencoder: opencoder::new_runtime(oc_settings),
         paths: RuntimePaths {
             config_candidates: Vec::new(),
             data_dirs: Vec::new(),

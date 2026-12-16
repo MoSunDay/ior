@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### feat(opencoder,voice,fcitx5)：新增 `Ctrl+K` 持续语音控制 OpenCoder CLI（VAD 断句 + 会话上下文保活 + `steer` 强制补充）（2026-12-16）
+
+- **`[opencoder]` 配置与零依赖能量 VAD 断句**：
+  - `ior-config` 新增顶层 `[opencoder]` 配置节（默认 `enabled = true`、`hotkey = "ctrl+k"`、`command = "opencoder"`、`workdir = ""`→`$HOME`、`silence_ms = 1500`、`vad_threshold = 450`、`min_speech_ms = 300`、`max_utterance_ms = 30000`、`timeout_ms = 180000`、`notify = true`，及可选 `model`/`agent`/`system_prompt`）。
+  - `voice::vad` 新增纯函数式 20 ms 帧 RMS + 自适应噪声底 + 300 ms pre-roll 语音端点检测器，支持静默自动断句、`Enter` 提前刷新与 `Esc` 丢弃当前话语。
+- **持续 OpenCoder 会话上下文管理与运行中 `steer` 强制提交**：
+  - `ior-ffi::opencoder` 实现三阶段并发管线（`ior-oc-capture` 持续采集+可选 live 预览 / `ior-oc-asr` 并发最终转写+个人词库纠偏 / `ior-oc-exec` 执行器）：首轮注入 Linux 桌面语音控制与 GUI 应用 `setsid` 脱离指引并提取 `[session <ID>]`，后续各轮通过 `-s <session_id>` 复用同一上下文。
+  - 执行中识别到真实补充指令时，立即向在途 `opencoder run` 发送优雅 `SIGINT` 落盘当前轮并回收 `session_id`，随即携带 `[补充指令 / Steer]` 前缀强制提交转向；空白噪声不会打断正在执行的任务；runner 带管道排空宽限避免被打开的 GUI 子进程继承 FD 阻塞。
+  - `host_panel::reset` 失焦保活（打开 App 切窗口不中断 `Ctrl+K` 会话）；`Esc` 仅中断当前话语/任务并保留上下文；再次按 `Ctrl+K` 立即停录、终止进程组、清空上下文回到空态。
+- **双端浮窗、桌面通知兜底与 C ABI v3 纯增补**：
+  - `ior_engine.h` / `ffi_opencoder.rs` 增补 18 个 `ior_engine_opencoder_*` C ABI 符号；Linux fcitx5（`voice_panel.cpp` / `ioraddon.cpp`）与 macOS IMK（`VoicePanelBuilder.swift` / `IorEngineHost.swift`）同步渲染 OpenCoder 监听/说话/识别/执行/出错浮窗，Linux 侧另配 `notify-send` 原地覆写通知兜底失焦场景。
+
 ### feat(lexicon,voice,ui)：统一个人词库、现代词库扩容、多渠道录词与语音 ASR/LLM 语义理解全链路交付（2026-12-12）
 
 - **统一个人词库底座（可查看 / 可原地修改含改名 / 双端实时生效）**：
