@@ -16,6 +16,7 @@ use crate::voice::VoiceSettings;
 use super::asr_stage::{self, TranscribedCommand};
 use super::desktop_ctx;
 use super::notify;
+use super::oc_env;
 use super::runner::{self, CancelReason, TurnError, TurnRequest};
 use super::settings::OpencoderSettings;
 use super::signals::{self, OcEvent, OcSignals, Utterance};
@@ -53,6 +54,9 @@ pub fn run(
         .spawn(move || asr_stage::run(&asr_oc, &asr_voice, &asr_sig, &asr_ev, utterance_rx, cmd_tx))
         .expect("spawn ior-oc-asr");
 
+    if oc.uses_dedicated_env && !cfg!(test) {
+        oc_env::ensure_dedicated_env(&oc.workdir);
+    }
     let live_env = desktop_ctx::capture_live_env();
     let startup_prompt = desktop_ctx::build_startup_system_prompt(&live_env, &oc.system_prompt);
     let prompt_file = stage_prompt_file(&startup_prompt);

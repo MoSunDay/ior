@@ -11,6 +11,7 @@ use voice::hotkey::{MOD_CTRL, MOD_SHIFT};
 use crate::opencoder::desktop_ctx::{
     build_startup_system_prompt, parse_screen_geometry, parse_window_lines, DesktopEnvSnapshot,
 };
+use crate::opencoder::oc_env;
 use crate::opencoder::parse::{build_argv, extract_progress_line, extract_session_id, strip_ansi};
 use crate::opencoder::runner::{run_turn, CancelReason, TurnError, TurnRequest};
 use crate::opencoder::settings::{resolve_hotkey, settings_from_config};
@@ -283,4 +284,52 @@ fn startup_prompt_declares_live_ui_environment_and_appends_user_extra() {
     assert!(mac_prompt.contains("实时图形桌面 UI"));
     assert!(mac_prompt.contains("open -a <AppName>"));
     assert!(mac_prompt.contains("osascript"));
+}
+
+#[test]
+fn dedicated_opencoder_env_provisions_cli_skills_and_workspace_binding() {
+    let dir = temp_dir("oc-env");
+    let envs_root = dir.join("envs");
+    let workspace = dir.join("opencoder-ui");
+
+    oc_env::ensure_dedicated_env_at(&envs_root, &workspace).expect("provision env");
+
+    let env_dir = envs_root.join(oc_env::DEDICATED_ENV_NAME);
+    let cli_json = fs::read_to_string(env_dir.join("cli.json")).expect("cli.json");
+    assert!(cli_json.contains("\"ior-desktop\""));
+    assert!(cli_json.contains("\"enabled\": true"));
+    assert!(cli_json.contains("\"inject_to\": [\"all\"]"));
+    assert!(cli_json.contains("ior-desktop see"));
+    assert!(cli_json.contains("ior-desktop screenshot"));
+    assert!(cli_json.contains("ior-desktop click"));
+    assert!(cli_json.contains("ior-desktop drag"));
+    assert!(cli_json.contains("ior-desktop scroll"));
+
+    let skills_json = fs::read_to_string(env_dir.join("skills.json")).expect("skills.json");
+    assert!(skills_json.contains("\"chrome-headless\""));
+    assert!(skills_json.contains("\"enabled\": false"));
+
+    let ws_cfg =
+        fs::read_to_string(workspace.join(".opencoder").join("config.json")).expect("ws cfg");
+    assert!(ws_cfg.contains("\"env\": \"ior-desktop-ui\""));
+    let agents_md = fs::read_to_string(workspace.join("AGENTS.md")).expect("AGENTS.md");
+    assert!(agents_md.contains("ior-desktop-ui"));
+
+    // Re-running preserves user edits in config.json/skills.json while syncing cli.json.
+    fs::write(env_dir.join("config.json"), "{\"model\":\"custom/m\"}\n").expect("edit cfg");
+    fs::write(env_dir.join("cli.json"), "{}\n").expect("stale cli");
+    oc_env::ensure_dedicated_env_at(&envs_root, &workspace).expect("re-provision");
+    assert_eq!(
+        fs::read_to_string(env_dir.join("config.json")).unwrap(),
+        "{\"model\":\"custom/m\"}\n"
+    );
+    assert!(fs::read_to_string(env_dir.join("cli.json"))
+        .unwrap()
+        .contains("ior-desktop see"));
+
+    let def_cfg = ior_config::Config::default();
+    let s = settings_from_config(&def_cfg, (0, 0), (0, 0));
+    assert!(s.uses_dedicated_env);
+    assert!(s.workdir.ends_with("opencoder-ui"));
+    let _ = fs::remove_dir_all(&dir);
 }

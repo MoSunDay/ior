@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use ior_config as user_config;
 use voice::hotkey::{self, Hotkey, MOD_ALT, MOD_CTRL, MOD_SUPER};
 
+use super::oc_env;
+
 /// Frozen `[opencoder]` settings handed to capture & executor worker threads.
 #[derive(Debug, Clone)]
 pub struct OpencoderSettings {
@@ -19,6 +21,9 @@ pub struct OpencoderSettings {
     pub command_argv: Vec<String>,
     /// Resolved working directory (`--workdir`).
     pub workdir: PathBuf,
+    /// True when `opencoder.workdir` was empty and resolved to the dedicated
+    /// `ior-desktop-ui` Env workspace.
+    pub uses_dedicated_env: bool,
     /// Optional `--model` override.
     pub model: String,
     /// Optional `--agent` override.
@@ -50,6 +55,7 @@ pub fn settings_from_config(
     let hotkey = resolve_hotkey(&oc.hotkey, voice_hk, polish_hk);
     let hotkey_label = make_hotkey_label(hotkey);
     let command_argv = parse_command_argv(&oc.command);
+    let uses_dedicated_env = oc.workdir.trim().is_empty();
     let workdir = resolve_workdir(&oc.workdir);
     OpencoderSettings {
         enabled: oc.enabled,
@@ -57,6 +63,7 @@ pub fn settings_from_config(
         hotkey_label,
         command_argv,
         workdir,
+        uses_dedicated_env,
         model: oc.model.trim().to_string(),
         agent: oc.agent.trim().to_string(),
         system_prompt: oc.system_prompt.trim().to_string(),
@@ -105,13 +112,14 @@ pub fn parse_command_argv(spec: &str) -> Vec<String> {
     }
 }
 
-/// Resolves `opencoder.workdir`: empty defaults to `$HOME`; leading `~/` expands.
+/// Resolves `opencoder.workdir`: empty defaults to the dedicated UI-control
+/// workspace bound to OpenCoder Env `ior-desktop-ui`; leading `~/` expands.
 pub fn resolve_workdir(spec: &str) -> PathBuf {
     let trimmed = spec.trim();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     if trimmed.is_empty() {
-        return home.unwrap_or_else(|| PathBuf::from("."));
+        return oc_env::default_ui_workspace_dir();
     }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     if trimmed == "~" {
         return home.unwrap_or_else(|| PathBuf::from(trimmed));
     }
