@@ -8,6 +8,10 @@ namespace ior {
 
 std::string toLowerAscii(const std::string& s);
 bool containsIgnoreCase(const std::string& haystack, const std::string& needle);
+std::string detectWaylandDisplay();
+std::string activeWaylandAppId();
+std::string captureWaylandWindowsText();
+bool isTerminalAppId(const std::string& appId);
 
 // Lists all open Wayland/XWayland toplevel windows as `app_id\tflags\ttitle`.
 int listWaylandWindows();

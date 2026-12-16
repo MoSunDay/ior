@@ -15,6 +15,8 @@ find_package(Fcitx5Config REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
+pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
+pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
 
 # Build the shared Rust engine + host controller first (produces staticlib + cdylib).
 add_custom_target(
@@ -35,8 +37,21 @@ target_link_libraries(
 set_target_properties(ior PROPERTIES CXX_STANDARD 17
                                       CXX_STANDARD_REQUIRED ON)
 
-add_executable(ior-desktop ior_desktop.cpp ior_desktop_wl.cpp wlr_foreign_toplevel_v1.c)
-target_link_libraries(ior-desktop PRIVATE PkgConfig::WAYLAND_CLIENT)
+add_executable(ior-desktop
+  ior_desktop.cpp
+  ior_desktop_wl.cpp
+  ior_desktop_screen.cpp
+  ior_desktop_pointer.cpp
+  ior_desktop_xkb.cpp
+  ior_desktop_keyboard.cpp
+  ior_desktop_grid.cpp
+  ior_desktop_vision.cpp
+  wlr_foreign_toplevel_v1.c
+  wlr_virtual_input_v1.c)
+target_link_libraries(ior-desktop PRIVATE
+  PkgConfig::WAYLAND_CLIENT
+  PkgConfig::XKBCOMMON
+  PkgConfig::CAIRO)
 set_target_properties(ior-desktop PROPERTIES CXX_STANDARD 17
                                               CXX_STANDARD_REQUIRED ON)
 

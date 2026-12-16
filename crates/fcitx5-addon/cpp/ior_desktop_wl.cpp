@@ -124,34 +124,6 @@ const wl_registry_listener kRegistryListener = {
     onRegistryRemove,
 };
 
-std::string detectWaylandDisplay() {
-    if (const char* env = std::getenv("WAYLAND_DISPLAY");
-        env != nullptr && env[0] != '\0') {
-        return env;
-    }
-    const char* rt = std::getenv("XDG_RUNTIME_DIR");
-    std::string dir = (rt != nullptr && rt[0] != '\0')
-                          ? std::string(rt)
-                          : ("/run/user/" + std::to_string(::getuid()));
-    DIR* dp = ::opendir(dir.c_str());
-    if (dp == nullptr) {
-        return {};
-    }
-    std::string found;
-    while (struct dirent* ent = ::readdir(dp)) {
-        const std::string name = ent->d_name;
-        if (name.rfind("wayland-", 0) == 0 && name.find(".lock") == std::string::npos) {
-            struct stat st {};
-            if (::stat((dir + "/" + name).c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
-                found = name;
-                break;
-            }
-        }
-    }
-    ::closedir(dp);
-    return found;
-}
-
 bool connectWayland(WaylandSession& sess) {
     const std::string disp = detectWaylandDisplay();
     sess.display = wl_display_connect(disp.empty() ? nullptr : disp.c_str());
@@ -254,6 +226,81 @@ bool containsIgnoreCase(const std::string& haystack, const std::string& needle) 
         return true;
     }
     return toLowerAscii(haystack).find(toLowerAscii(needle)) != std::string::npos;
+}
+
+std::string detectWaylandDisplay() {
+    if (const char* env = std::getenv("WAYLAND_DISPLAY");
+        env != nullptr && env[0] != '\0') {
+        return env;
+    }
+    const char* rt = std::getenv("XDG_RUNTIME_DIR");
+    std::string dir = (rt != nullptr && rt[0] != '\0')
+                          ? std::string(rt)
+                          : ("/run/user/" + std::to_string(::getuid()));
+    DIR* dp = ::opendir(dir.c_str());
+    if (dp == nullptr) {
+        return {};
+    }
+    std::string found;
+    while (struct dirent* ent = ::readdir(dp)) {
+        const std::string name = ent->d_name;
+        if (name.rfind("wayland-", 0) == 0 && name.find(".lock") == std::string::npos) {
+            struct stat st {};
+            if (::stat((dir + "/" + name).c_str(), &st) == 0 && S_ISSOCK(st.st_mode)) {
+                found = name;
+                break;
+            }
+        }
+    }
+    ::closedir(dp);
+    return found;
+}
+
+std::string activeWaylandAppId() {
+    WaylandSession sess;
+    if (!connectWayland(sess)) {
+        disconnectWayland(sess);
+        return {};
+    }
+    std::string active;
+    for (const ToplevelInfo* info : sess.toplevels) {
+        if (!info->closed && info->activated) {
+            active = info->appId;
+            break;
+        }
+    }
+    disconnectWayland(sess);
+    return active;
+}
+
+std::string captureWaylandWindowsText() {
+    WaylandSession sess;
+    if (!connectWayland(sess)) {
+        disconnectWayland(sess);
+        return {};
+    }
+    std::string out;
+    for (const ToplevelInfo* info : sess.toplevels) {
+        if (!info->closed) {
+            out += info->appId + "\t" + formatStateFlags(*info) + "\t" + info->title + "\n";
+        }
+    }
+    disconnectWayland(sess);
+    return out;
+}
+
+bool isTerminalAppId(const std::string& appId) {
+    const std::string low = toLowerAscii(appId);
+    static const char* kTerms[] = {
+        "terminator", "kitty", "alacritty", "foot", "wezterm",
+        "gnome-terminal", "konsole", "xterm", "xfce4-terminal", "tilix", "urxvt",
+    };
+    for (const char* t : kTerms) {
+        if (low.find(t) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int listWaylandWindows() {
