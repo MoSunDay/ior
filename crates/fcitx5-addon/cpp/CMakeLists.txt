@@ -1,7 +1,7 @@
 # fcitx5 "ior" addon: thin C++ shell linked against the shared Rust ior-ffi crate.
 # Written for fcitx5 5.1.x; see README.md in this directory.
 cmake_minimum_required(VERSION 3.16)
-project(fcitx5-ior CXX)
+project(fcitx5-ior C CXX)
 
 set(IOR_WORKSPACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." CACHE PATH
     "Cargo workspace root (contains target/)")
@@ -34,6 +34,11 @@ target_link_libraries(
   ${IOR_RUST_STATICLIB} pthread dl m c)
 set_target_properties(ior PROPERTIES CXX_STANDARD 17
                                       CXX_STANDARD_REQUIRED ON)
+
+add_executable(ior-desktop ior_desktop.cpp ior_desktop_wl.cpp wlr_foreign_toplevel_v1.c)
+target_link_libraries(ior-desktop PRIVATE PkgConfig::WAYLAND_CLIENT)
+set_target_properties(ior-desktop PROPERTIES CXX_STANDARD 17
+                                              CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
 if(NOT FCITX_INSTALL_ADDONDIR)
@@ -69,6 +74,7 @@ install(FILES
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_io_dialogs.py"
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_page.py"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ior")
+install(TARGETS ior-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(PROGRAMS
         "${IOR_WORKSPACE_DIR}/scripts/ior-settings"
         "${IOR_WORKSPACE_DIR}/scripts/ior-lex"

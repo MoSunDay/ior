@@ -11,6 +11,7 @@
 
 pub mod asr_stage;
 pub mod capture_loop;
+pub mod desktop_ctx;
 pub mod exec_loop;
 pub mod live_preview;
 pub mod notify;

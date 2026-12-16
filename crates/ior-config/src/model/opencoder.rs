@@ -21,8 +21,8 @@ pub struct Opencoder {
     pub model: String,
     /// Optional `--agent` override (`""` uses OpenCoder's default agent).
     pub agent: String,
-    /// Optional `--prompt-file` override text (`""` uses OpenCoder's default
-    /// system prompt plus a lightweight first-turn Linux voice-control preamble).
+    /// Optional additional instructions appended to the built-in startup
+    /// desktop UI system prompt passed via `--prompt-file`.
     pub system_prompt: String,
     /// Trailing silence (ms) after speech before an utterance auto-submits.
     pub silence_ms: u32,

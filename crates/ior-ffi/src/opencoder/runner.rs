@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::desktop_ctx;
 use super::parse::{
     build_argv, extract_progress_line, extract_session_id, pick_error_detail, strip_ansi,
     take_valid_utf8,
@@ -266,6 +267,7 @@ fn spawn_opencoder(argv: &[String]) -> std::io::Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    desktop_ctx::ensure_desktop_env(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

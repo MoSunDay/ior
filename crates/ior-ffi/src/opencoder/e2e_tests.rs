@@ -135,15 +135,21 @@ fn end_to_end_ctrl_k_session_context_focus_survival_enter_esc_and_reset() {
             "#!/bin/sh\n\
              LOG='{}'\n\
              SID=''\n\
+             PF=''\n\
              while [ $# -gt 0 ]; do\n\
                case \"$1\" in\n\
                  -s) SID=\"$2\"; shift 2 ;;\n\
+                 --prompt-file) PF=\"$2\"; shift 2 ;;\n\
                  --) shift; break ;;\n\
                  *) shift ;;\n\
                esac\n\
              done\n\
+             UI_TAG='MISSING'\n\
+             if [ -n \"$PF\" ] && [ -f \"$PF\" ] && grep -q '实时图形桌面 UI' \"$PF\"; then\n\
+               UI_TAG='UI_OK'\n\
+             fi\n\
              PROMPT=$(printf '%s' \"$*\" | tr '\\n' ' ')\n\
-             printf 'SID=%s|PROMPT=%s\\n' \"$SID\" \"$PROMPT\" >> \"$LOG\"\n\
+             printf 'SID=%s|UI=%s|PROMPT=%s\\n' \"$SID\" \"$UI_TAG\" \"$PROMPT\" >> \"$LOG\"\n\
              if [ -z \"$SID\" ]; then\n\
                COUNT=$(wc -l < \"$LOG\" | tr -d ' ')\n\
                SID=\"SESS_$COUNT\"\n\
@@ -250,15 +256,19 @@ fn end_to_end_ctrl_k_session_context_focus_survival_enter_esc_and_reset() {
     let logged = fs::read_to_string(&log_file).expect("read log");
     let lines: Vec<&str> = logged.lines().collect();
     assert_eq!(lines.len(), 3, "{logged}");
-    assert!(lines[0].starts_with("SID=|"), "turn 1 fresh: {}", lines[0]);
     assert!(
-        lines[1].starts_with("SID=SESS_1|PROMPT=查一下磁盘"),
-        "turn 2 resumes SESS_1: {}",
+        lines[0].starts_with("SID=|UI=UI_OK|PROMPT=打开终端"),
+        "turn 1 fresh with startup UI prompt: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("SID=SESS_1|UI=UI_OK|PROMPT=查一下磁盘"),
+        "turn 2 resumes SESS_1 with UI prompt: {}",
         lines[1]
     );
     assert!(
-        lines[2].starts_with("SID=|"),
-        "new session fresh: {}",
+        lines[2].starts_with("SID=|UI=UI_OK|PROMPT=重新开始"),
+        "new session fresh with startup UI prompt: {}",
         lines[2]
     );
     let _ = fs::remove_dir_all(&dir);
