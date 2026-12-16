@@ -11,6 +11,7 @@ use crate::ffi::{as_mut, as_ref, c_path, empty_ptr};
 use crate::host_keys;
 use crate::host_panel;
 use crate::host_state;
+use crate::opencoder;
 use crate::voice;
 
 /// Creates an engine with optional directory overrides (null or empty =
@@ -275,6 +276,7 @@ pub unsafe extern "C" fn ior_host_pin_mode(engine: *const IorEngine) -> u32 {
 pub unsafe extern "C" fn ior_host_voice_set_host_capture(engine: *mut IorEngine, enable: u32) {
     if let Some(engine) = as_mut(engine) {
         voice::set_host_capture(&mut engine.voice, enable != 0);
+        opencoder::set_host_capture(&mut engine.opencoder, enable != 0);
     }
 }
 
@@ -309,7 +311,11 @@ pub unsafe extern "C" fn ior_host_voice_push_pcm(
     }
     // SAFETY: caller guarantees `data` is readable for `len` bytes.
     let slice = unsafe { std::slice::from_raw_parts(data, len) };
-    u32::from(voice::push_pcm(&engine.voice, slice))
+    if opencoder::is_session_open(&engine.opencoder) {
+        u32::from(opencoder::push_pcm(&engine.opencoder, slice))
+    } else {
+        u32::from(voice::push_pcm(&engine.voice, slice))
+    }
 }
 
 /// Closes the active host PCM capture stream (or fails it with `error_utf8`).
@@ -332,7 +338,11 @@ pub unsafe extern "C" fn ior_host_voice_host_capture_eof(
         let s = unsafe { CStr::from_ptr(error_utf8) }.to_string_lossy();
         (!s.is_empty()).then(|| s.into_owned())
     };
-    voice::host_capture_eof(&engine.voice, err.as_deref());
+    if opencoder::is_session_open(&engine.opencoder) {
+        opencoder::host_capture_eof(&engine.opencoder, err.as_deref());
+    } else {
+        voice::host_capture_eof(&engine.voice, err.as_deref());
+    }
 }
 
 /// Configured voice capture sample rate in Hz (e.g. 16000) so the macOS host

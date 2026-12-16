@@ -6,9 +6,11 @@ use crate::value::{Table, Value};
 
 mod dict;
 mod llm;
+mod opencoder;
 
 pub use dict::Dict;
 pub use llm::{ApiProtocol, Asr, HotwordsMode, Llm};
+pub use opencoder::Opencoder;
 
 /// `engine.enter_action`: what Enter does to the un-committed preedit.
 /// Mirrors engine-core's `EnterAction`.
@@ -304,6 +306,8 @@ pub struct Config {
     pub asr: Asr,
     /// `[llm]`: the optional polish chat endpoint.
     pub llm: Llm,
+    /// `[opencoder]`: hands-free voice-to-OpenCoder CLI execution controls.
+    pub opencoder: Opencoder,
 }
 
 impl Default for Config {
@@ -318,6 +322,7 @@ impl Default for Config {
             voice: Voice::default(),
             asr: Asr::default(),
             llm: Llm::default(),
+            opencoder: Opencoder::default(),
         }
     }
 }
@@ -482,6 +487,10 @@ pub fn to_table(config: &Config) -> Table {
     root.insert("voice".into(), Value::Table(voice));
     root.insert("asr".into(), Value::Table(llm::asr_table(&config.asr)));
     root.insert("llm".into(), Value::Table(llm));
+    root.insert(
+        "opencoder".into(),
+        Value::Table(opencoder::opencoder_table(&config.opencoder)),
+    );
     root
 }
 
@@ -511,6 +520,7 @@ mod tests {
         assert_eq!(c.voice, Voice::default());
         assert_eq!(c.asr, Asr::default());
         assert_eq!(c.llm, Llm::default());
+        assert_eq!(c.opencoder, Opencoder::default());
     }
 
     #[test]

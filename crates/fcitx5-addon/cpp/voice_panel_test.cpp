@@ -243,6 +243,76 @@ void testWrappingNormalizationAndTailCap() {
     expect(!safe.empty(), "malformed_utf8_safe", "empty output");
 }
 
+void testOpencoderPanelLayouts() {
+    ior::OpencoderPanelInput in;
+    in.state = ior::kOpencoderStateListening;
+    in.sessionOpen = true;
+    in.hotkeyName = "ctrl+k";
+
+    const auto idle = ior::buildOpencoderPanelLayout(in);
+    expect(flatten(idle.header) == "OpenCoder·监听中 · 说话自动执行 · ctrl+k 退出",
+           "oc_listening_header", flatten(idle.header));
+    expect(idle.rows.empty(), "oc_listening_no_rows",
+           std::to_string(idle.rows.size()));
+
+    in.speaking = true;
+    in.liveTranscript = "帮我打开浏览器";
+    const auto speaking = ior::buildOpencoderPanelLayout(in);
+    expect(flatten(speaking.header) ==
+               "OpenCoder·说话中 · Enter 立即发送 · Esc 中断 · ctrl+k 退出",
+           "oc_speaking_header", flatten(speaking.header));
+    expect(speaking.rows.size() == 1 &&
+               flatten(speaking.rows[0]) == "听写：帮我打开浏览器",
+           "oc_speaking_row",
+           speaking.rows.empty() ? "<empty>" : flatten(speaking.rows[0]));
+
+    in.speaking = false;
+    in.liveTranscript.clear();
+    in.state = ior::kOpencoderStateRunning;
+    in.queuedCount = 1;
+    in.command = "打开浏览器";
+    in.output = "bash google-chrome &";
+    const auto running = ior::buildOpencoderPanelLayout(in);
+    expect(flatten(running.header) ==
+               "OpenCoder·执行中(+1)… · Esc 中断 · ctrl+k 退出",
+           "oc_running_header", flatten(running.header));
+    expect(running.rows.size() == 2, "oc_running_two_rows",
+           std::to_string(running.rows.size()));
+    if (running.rows.size() == 2) {
+        expect(flatten(running.rows[0]) == "指令：打开浏览器", "oc_running_cmd",
+               flatten(running.rows[0]));
+        expect(flatten(running.rows[1]) == "执行：bash google-chrome &",
+               "oc_running_progress", flatten(running.rows[1]));
+    }
+
+    in.state = ior::kOpencoderStateListening;
+    in.turnCount = 2;
+    in.queuedCount = 0;
+    in.output = "已为你打开浏览器";
+    const auto done = ior::buildOpencoderPanelLayout(in);
+    expect(flatten(done.header) ==
+               "OpenCoder #2·监听中 · 说话自动执行 · ctrl+k 退出",
+           "oc_done_header", flatten(done.header));
+    expect(done.rows.size() == 2 &&
+               flatten(done.rows[1]) == "回复：已为你打开浏览器",
+           "oc_done_reply",
+           done.rows.size() < 2 ? "<missing>" : flatten(done.rows[1]));
+
+    in.state = ior::kOpencoderStateError;
+    in.sessionOpen = false;
+    in.command.clear();
+    in.output.clear();
+    in.error = "opencoder CLI not found";
+    const auto fatal = ior::buildOpencoderPanelLayout(in);
+    expect(flatten(fatal.header) ==
+               "OpenCoder 失败 · 再按 ctrl+k 重试 · Esc 关闭",
+           "oc_fatal_header", flatten(fatal.header));
+    expect(fatal.rows.size() == 1 &&
+               flatten(fatal.rows[0]) == "错误：opencoder CLI not found",
+           "oc_fatal_row",
+           fatal.rows.empty() ? "<empty>" : flatten(fatal.rows[0]));
+}
+
 } // namespace
 
 int main() {
@@ -252,6 +322,7 @@ int main() {
     testFinalizingStates();
     testErrorStateAndHeadTruncation();
     testWrappingNormalizationAndTailCap();
+    testOpencoderPanelLayouts();
     if (gFailures != 0) {
         std::cerr << gFailures << " test(s) failed\n";
         return EXIT_FAILURE;

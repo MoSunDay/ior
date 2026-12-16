@@ -15,10 +15,16 @@
 
 namespace ior {
 
-// Voice phase codes matching crates/fcitx5-addon/src/voice/mod.rs.
+// Voice phase codes matching crates/ior-ffi/src/voice/mod.rs.
 constexpr uint32_t kVoiceStateRecording = 1;
 constexpr uint32_t kVoiceStateFinalizing = 2;
 constexpr uint32_t kVoiceStateError = 3;
+
+// OpenCoder continuous voice-control phase codes (`ior_engine_opencoder_state`).
+constexpr uint32_t kOpencoderStateListening = 1;
+constexpr uint32_t kOpencoderStateTranscribing = 2;
+constexpr uint32_t kOpencoderStateRunning = 3;
+constexpr uint32_t kOpencoderStateError = 4;
 
 // Panel column and line budgets (56 half-width columns == 28 CJK glyphs,
 // closely matching the width of the top hotkey hint bar so the popup does not
@@ -80,8 +86,24 @@ std::string wrapVoiceBlock(std::string_view text, size_t maxCols,
                            size_t firstLinePrefixCols, size_t maxLines,
                            bool keepTail);
 
+struct OpencoderPanelInput {
+    uint32_t state = 0; // 1 listening, 2 transcribing, 3 running, 4 error
+    bool sessionOpen = false;
+    bool speaking = false;
+    uint32_t turnCount = 0;
+    uint32_t queuedCount = 0;
+    std::string hotkeyName; // e.g. "ctrl+k"
+    std::string liveTranscript;
+    std::string command;
+    std::string output;
+    std::string error;
+};
+
 // Builds the header and body rows for an active voice phase (1/2/3).
 VoicePanelLayout buildVoicePanelLayout(const VoicePanelInput& input);
+
+// Builds the header and body rows for an active OpenCoder phase (1/2/3/4).
+VoicePanelLayout buildOpencoderPanelLayout(const OpencoderPanelInput& input);
 
 } // namespace ior
 

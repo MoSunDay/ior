@@ -382,4 +382,70 @@ VoicePanelLayout buildVoicePanelLayout(const VoicePanelInput& input) {
     return layout;
 }
 
+VoicePanelLayout buildOpencoderPanelLayout(const OpencoderPanelInput& input) {
+    VoicePanelLayout layout;
+    const std::string hk =
+        input.hotkeyName.empty() ? "ctrl+k" : input.hotkeyName;
+    const std::string cleanLive = normalizeVoiceInlineText(input.liveTranscript);
+    const std::string cleanCmd = normalizeVoiceInlineText(input.command);
+    const std::string cleanOut = normalizeVoiceInlineText(input.output);
+    const std::string cleanErr = normalizeVoiceInlineText(input.error);
+
+    if (input.state == kOpencoderStateListening) {
+        std::string badge;
+        if (input.speaking) {
+            badge = "OpenCoder·说话中";
+        } else if (input.turnCount > 0) {
+            badge = "OpenCoder #" + std::to_string(input.turnCount) + "·监听中";
+        } else {
+            badge = "OpenCoder·监听中";
+        }
+        layout.header.push_back({badge, true});
+        std::string hint = input.speaking
+                               ? (" · Enter 立即发送 · Esc 中断 · " + hk + " 退出")
+                               : (" · 说话自动执行 · " + hk + " 退出");
+        layout.header.push_back({hint, false});
+    } else if (input.state == kOpencoderStateTranscribing) {
+        layout.header.push_back({"OpenCoder·识别中…", true});
+        layout.header.push_back({" · Esc 中断 · " + hk + " 退出", false});
+    } else if (input.state == kOpencoderStateRunning) {
+        std::string badge =
+            input.queuedCount > 0
+                ? ("OpenCoder·执行中(+" + std::to_string(input.queuedCount) + ")…")
+                : "OpenCoder·执行中…";
+        layout.header.push_back({badge, true});
+        layout.header.push_back({" · Esc 中断 · " + hk + " 退出", false});
+    } else if (input.state == kOpencoderStateError) {
+        if (input.sessionOpen) {
+            layout.header.push_back({"OpenCoder·出错", true});
+            layout.header.push_back(
+                {" · 继续说话重试 · Esc 清除 · " + hk + " 退出", false});
+        } else {
+            layout.header.push_back({"OpenCoder 失败", true});
+            layout.header.push_back(
+                {" · 再按 " + hk + " 重试 · Esc 关闭", false});
+        }
+    }
+
+    if (!cleanLive.empty()) {
+        layout.rows.push_back(makeLabeledRow(
+            "听写：", cleanLive, kVoiceSecondaryMaxLines, true));
+    }
+    if (!cleanCmd.empty()) {
+        layout.rows.push_back(makeLabeledRow(
+            "指令：", cleanCmd, kVoiceSecondaryMaxLines, true));
+    }
+    if (input.state == kOpencoderStateError) {
+        layout.rows.push_back(makeLabeledRow(
+            "错误：", cleanErr.empty() ? "failed" : cleanErr,
+            kVoiceErrorMaxLines, false));
+    } else if (!cleanOut.empty()) {
+        const std::string_view label =
+            input.state == kOpencoderStateRunning ? "执行：" : "回复：";
+        layout.rows.push_back(
+            makeLabeledRow(label, cleanOut, kVoicePrimaryMaxLines, true));
+    }
+    return layout;
+}
+
 } // namespace ior
