@@ -2,7 +2,11 @@
 // Launches GUI apps via `systemd-run --user --no-block --collect` so they run
 // under `systemd --user` outside OpenCoder's process supervisor, and focuses
 // them onto the live desktop via `zwlr_foreign_toplevel_manager_v1`.
+#include "ior_desktop_a11y.h"
+#include "ior_desktop_batch.h"
 #include "ior_desktop_input.h"
+#include "ior_desktop_json.h"
+#include "ior_desktop_meta.h"
 #include "ior_desktop_vision.h"
 #include "ior_desktop_wl.h"
 
@@ -42,6 +46,13 @@ int spawnDetachedSystemd(const std::vector<std::string>& appArgv) {
             if (const char* val = std::getenv(key); val != nullptr && val[0] != '\0') {
                 cmd.push_back(std::string("--setenv=") + key + "=" + val);
             }
+        }
+        // Enable AT-SPI2 accessibility trees on launched GUI apps unless explicitly disabled.
+        if (const char* a11y = std::getenv("ACCESSIBILITY_ENABLED");
+            a11y == nullptr || std::strcmp(a11y, "0") != 0) {
+            cmd.push_back("--setenv=ACCESSIBILITY_ENABLED=1");
+            cmd.push_back("--setenv=GNOME_ACCESSIBILITY=1");
+            cmd.push_back("--setenv=GTK_A11Y=atspi");
         }
         cmd.push_back("--");
         cmd.insert(cmd.end(), appArgv.begin(), appArgv.end());
@@ -225,24 +236,32 @@ void printUsage(FILE* out) {
     std::fprintf(
         out,
         "usage: ior-desktop <subcommand> [args...]\n"
+        "  Diagnostics & State (Cua-aligned):\n"
+        "    doctor [--json] | list-tools [--json] | describe <tool> [--json]\n"
+        "    state [--json] [--screenshot] [--grid] [--som] [--a11y]\n"
         "  Window & App:\n"
-        "    windows | focus|minimize|maximize|unmaximize|fullscreen|close <query>\n"
+        "    windows [--json] | focus|minimize|maximize|unmaximize|fullscreen|close <query>\n"
         "    launch [--wait <q>|--no-wait] <cmd> [args...]\n"
         "    open-url [--browser firefox|chrome] <url>\n"
-        "  Computer Use (Wayland native):\n"
-        "    screen\n"
-        "    move <x> <y>\n"
-        "    click [--button left|right|middle] [--double|--count N] <x> <y>\n"
-        "    right-click <x> <y> | double-click <x> <y>\n"
-        "    drag|swipe <x1> <y1> <x2> <y2> [--steps N] [--duration-ms MS]\n"
-        "    scroll <up|down|left|right> [steps] [--at x y] [--step-px N]\n"
-        "    key <combo> [combo2 ...]   (e.g. Return, Escape, ctrl+l, alt+Left)\n"
-        "    type [--enter] [--paste|--keys] <text>\n"
+        "  Accessibility (Linux AT-SPI2):\n"
+        "    a11y <tree|find|act|set-text> [args...]\n"
+        "    act <ref> [--action <name>] [--json]\n"
+        "  Computer Use Input (Wayland native):\n"
+        "    screen [--json]\n"
+        "    move <x> <y> [--json]\n"
+        "    click [--button left|right|middle] [--double|--triple|--count N] [--ref eN | <x> <y>] [--json]\n"
+        "    right-click|double-click|middle-click|triple-click <x> <y> [--json]\n"
+        "    drag|swipe <x1> <y1> <x2> <y2> [--steps N] [--duration-ms MS] [--json]\n"
+        "    drag-path <x1,y1> <x2,y2> [x3,y3 ...] [--steps N] [--duration-ms MS] [--json]\n"
+        "    scroll <up|down|left|right> [steps] [--at x y] [--step-px N] [--json]\n"
+        "    key|hotkey <combo> [combo2 ...] [--json]\n"
+        "    type [--enter] [--paste|--keys] [--json] <text>\n"
         "    clipboard <get|set <text>>\n"
+        "    batch [--json] <json-array|@file|->\n"
         "    wait <ms>\n"
         "  Vision & Screenshot:\n"
-        "    screenshot [--grid] [--region x,y,w,h] [--out path]\n"
-        "    see [--no-grid] [--region x,y,w,h] [--image path] [--model m] [--keep-image] [question]\n");
+        "    screenshot [--grid] [--som] [--region x,y,w,h] [--out path] [--json]\n"
+        "    see [--no-grid] [--som] [--region x,y,w,h] [--image path] [--model m] [--keep-image] [--json] [question]\n");
 }
 
 } // namespace
@@ -257,8 +276,20 @@ int main(int argc, char** argv) {
         printUsage(stdout);
         return 0;
     }
+    if (sub == "doctor") {
+        return ior::cmdDoctor(argc, argv);
+    }
+    if (sub == "list-tools") {
+        return ior::cmdListTools(argc, argv);
+    }
+    if (sub == "describe") {
+        return ior::cmdDescribe(argc, argv);
+    }
+    if (sub == "state") {
+        return ior::cmdState(argc, argv);
+    }
     if (sub == "windows") {
-        return ior::listWaylandWindows();
+        return ior::listWaylandWindows(ior::hasFlag(argc, argv, "--json"));
     }
     if (sub == "focus" || sub == "minimize" || sub == "maximize" ||
         sub == "unmaximize" || sub == "fullscreen" || sub == "close") {
@@ -276,7 +307,7 @@ int main(int argc, char** argv) {
         return cmdOpenUrl(argc, argv);
     }
     if (sub == "screen") {
-        return ior::cmdScreen();
+        return ior::cmdScreen(argc, argv);
     }
     if (sub == "move") {
         return ior::cmdMove(argc, argv);
@@ -290,14 +321,26 @@ int main(int argc, char** argv) {
     if (sub == "double-click") {
         return ior::cmdClick(argc, argv, BTN_LEFT, 2);
     }
+    if (sub == "middle-click") {
+        return ior::cmdClick(argc, argv, BTN_MIDDLE, 1);
+    }
+    if (sub == "triple-click") {
+        return ior::cmdClick(argc, argv, BTN_LEFT, 3);
+    }
     if (sub == "drag" || sub == "swipe") {
         return ior::cmdDrag(argc, argv);
+    }
+    if (sub == "drag-path") {
+        return ior::cmdDragPath(argc, argv);
     }
     if (sub == "scroll") {
         return ior::cmdScroll(argc, argv);
     }
-    if (sub == "key") {
+    if (sub == "key" || sub == "hotkey") {
         return ior::cmdKey(argc, argv);
+    }
+    if (sub == "batch") {
+        return ior::cmdBatch(argc, argv);
     }
     if (sub == "type") {
         return ior::cmdType(argc, argv);
@@ -310,6 +353,12 @@ int main(int argc, char** argv) {
     }
     if (sub == "see") {
         return ior::cmdSee(argc, argv);
+    }
+    if (sub == "a11y") {
+        return ior::cmdA11y(argc, argv);
+    }
+    if (sub == "act") {
+        return ior::cmdAct(argc, argv);
     }
     if (sub == "wait") {
         return cmdWait(argc, argv);

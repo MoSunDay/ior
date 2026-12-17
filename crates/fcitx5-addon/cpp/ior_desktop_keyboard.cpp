@@ -1,10 +1,12 @@
 // Pure-functional keyboard & clipboard CLI commands (`key`, `type`, `clipboard`).
 #include "ior_desktop_input.h"
+#include "ior_desktop_json.h"
 #include "ior_desktop_wl.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -19,6 +21,12 @@ bool setClipboardText(const std::string& text) {
         ::close(pipefd[1]);
         ::dup2(pipefd[0], STDIN_FILENO);
         ::close(pipefd[0]);
+        const int devNull = ::open("/dev/null", O_WRONLY);
+        if (devNull >= 0) {
+            ::dup2(devNull, STDOUT_FILENO);
+            ::dup2(devNull, STDERR_FILENO);
+            ::close(devNull);
+        }
         ::execlp("wl-copy", "wl-copy", nullptr);
         ::_exit(127);
     }
@@ -53,19 +61,53 @@ int getClipboardText() {
 
 } // namespace
 
-int cmdKey(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "usage: ior-desktop key <combo> [combo2 ...]\n");
-        return 2;
+bool performTypeText(VirtualKeyboardState& s, const std::string& text,
+                     TypeMode mode, bool enter, int delayMs,
+                     bool& usedPasteOut) {
+    const bool usePaste = (mode != TypeMode::KeysOnly);
+    usedPasteOut = false;
+    if (usePaste) {
+        if (setClipboardText(text)) {
+            sleepBriefMs(45);
+            KeyCombo paste;
+            paste.ctrl = true;
+            paste.shift = isTerminalAppId(activeWaylandAppId());
+            paste.keyName = "v";
+            sendVirtualKeyCombo(s, paste);
+            sleepBriefMs(45);
+            usedPasteOut = true;
+        } else if (mode == TypeMode::PasteOnly || !isPurePrintableAscii(text)) {
+            std::fprintf(stderr, "ior-desktop: wl-copy failed for paste\n");
+            return false;
+        }
     }
+    if (!usedPasteOut) {
+        sendVirtualAsciiText(s, text, delayMs);
+    }
+    if (enter) {
+        sleepBriefMs(30);
+        KeyCombo ret;
+        ret.keyName = "Return";
+        sendVirtualKeyCombo(s, ret);
+    }
+    return true;
+}
+
+int cmdKey(int argc, char** argv) {
+    const bool jsonOut = hasFlag(argc, argv, "--json");
     std::vector<KeyCombo> combos;
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--json") == 0) continue;
         KeyCombo c;
         if (!parseKeyCombo(argv[i], c)) {
             std::fprintf(stderr, "ior-desktop: invalid key combo '%s'\n", argv[i]);
             return 2;
         }
         combos.push_back(c);
+    }
+    if (combos.empty()) {
+        std::fprintf(stderr, "usage: ior-desktop key <combo> [combo2 ...] [--json]\n");
+        return 2;
     }
     VirtualKeyboardState s;
     if (!openVirtualKeyboard(s)) return 1;
@@ -77,16 +119,19 @@ int cmdKey(int argc, char** argv) {
         if (i + 1 < combos.size()) sleepBriefMs(35);
     }
     closeVirtualKeyboard(s);
-    std::printf("key\tcount=%zu\n", combos.size());
+    if (jsonOut) std::printf("{\"ok\":true,\"action\":\"key\",\"count\":%zu}\n", combos.size());
+    else std::printf("key\tcount=%zu\n", combos.size());
     return 0;
 }
 
 int cmdType(int argc, char** argv) {
+    const bool jsonOut = hasFlag(argc, argv, "--json");
     bool enter = false;
     TypeMode mode = TypeMode::Auto;
     int delayMs = 12;
     std::string text;
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--json") == 0) continue;
         if (std::strcmp(argv[i], "--enter") == 0) {
             enter = true;
         } else if (std::strcmp(argv[i], "--paste") == 0) {
@@ -108,41 +153,22 @@ int cmdType(int argc, char** argv) {
         }
     }
     if (text.empty()) {
-        std::fprintf(stderr, "usage: ior-desktop type [--enter] [--paste|--keys] <text>\n");
+        std::fprintf(stderr, "usage: ior-desktop type [--enter] [--paste|--keys] [--json] <text>\n");
         return 2;
     }
-    const bool usePaste = (mode != TypeMode::KeysOnly);
     VirtualKeyboardState s;
     if (!openVirtualKeyboard(s)) return 1;
     bool pasted = false;
-    if (usePaste) {
-        if (setClipboardText(text)) {
-            sleepBriefMs(45);
-            KeyCombo paste;
-            paste.ctrl = true;
-            paste.shift = isTerminalAppId(activeWaylandAppId());
-            paste.keyName = "v";
-            sendVirtualKeyCombo(s, paste);
-            sleepBriefMs(45);
-            pasted = true;
-        } else if (mode == TypeMode::PasteOnly || !isPurePrintableAscii(text)) {
-            std::fprintf(stderr, "ior-desktop: wl-copy failed for paste\n");
-            closeVirtualKeyboard(s);
-            return 1;
-        }
-    }
-    if (!pasted) {
-        sendVirtualAsciiText(s, text, delayMs);
-    }
-    if (enter) {
-        sleepBriefMs(30);
-        KeyCombo ret;
-        ret.keyName = "Return";
-        sendVirtualKeyCombo(s, ret);
-    }
+    const bool ok = performTypeText(s, text, mode, enter, delayMs, pasted);
     closeVirtualKeyboard(s);
-    std::printf("typed\tbytes=%zu\tmode=%s\tenter=%s\n", text.size(),
-                pasted ? "paste" : "keys", enter ? "true" : "false");
+    if (!ok) return 1;
+    if (jsonOut) {
+        std::printf("{\"ok\":true,\"action\":\"type\",\"bytes\":%zu,\"mode\":%s,\"enter\":%s}\n",
+                    text.size(), jsonQuote(pasted ? "paste" : "keys").c_str(), jsonBool(enter));
+    } else {
+        std::printf("typed\tbytes=%zu\tmode=%s\tenter=%s\n", text.size(),
+                    pasted ? "paste" : "keys", enter ? "true" : "false");
+    }
     return 0;
 }
 

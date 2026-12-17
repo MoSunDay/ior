@@ -39,11 +39,15 @@ set_target_properties(ior PROPERTIES CXX_STANDARD 17
 
 add_executable(ior-desktop
   ior_desktop.cpp
+  ior_desktop_meta.cpp
+  ior_desktop_a11y.cpp
   ior_desktop_wl.cpp
   ior_desktop_screen.cpp
   ior_desktop_pointer.cpp
   ior_desktop_xkb.cpp
   ior_desktop_keyboard.cpp
+  ior_desktop_batch_parse.cpp
+  ior_desktop_batch.cpp
   ior_desktop_grid.cpp
   ior_desktop_vision.cpp
   wlr_foreign_toplevel_v1.c
@@ -88,6 +92,8 @@ install(FILES
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_dialogs.py"
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_io_dialogs.py"
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_page.py"
+        "${IOR_WORKSPACE_DIR}/scripts/ior_desktop_a11y_core.py"
+        "${IOR_WORKSPACE_DIR}/scripts/ior_desktop_a11y.py"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ior")
 install(TARGETS ior-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(PROGRAMS

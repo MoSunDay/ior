@@ -299,11 +299,18 @@ fn dedicated_opencoder_env_provisions_cli_skills_and_workspace_binding() {
     assert!(cli_json.contains("\"ior-desktop\""));
     assert!(cli_json.contains("\"enabled\": true"));
     assert!(cli_json.contains("\"inject_to\": [\"all\"]"));
+    assert!(cli_json.contains("ior-desktop doctor --json"));
+    assert!(cli_json.contains("ior-desktop state --json"));
+    assert!(cli_json.contains("ior-desktop a11y tree"));
+    assert!(cli_json.contains("ior-desktop act <ref>"));
+    assert!(cli_json.contains("ior-desktop batch --json"));
+    assert!(cli_json.contains("ior-desktop drag-path"));
     assert!(cli_json.contains("ior-desktop see"));
     assert!(cli_json.contains("ior-desktop screenshot"));
     assert!(cli_json.contains("ior-desktop click"));
     assert!(cli_json.contains("ior-desktop drag"));
     assert!(cli_json.contains("ior-desktop scroll"));
+    assert!(cli_json.contains("--som"));
 
     let skills_json = fs::read_to_string(env_dir.join("skills.json")).expect("skills.json");
     assert!(skills_json.contains("\"chrome-headless\""));

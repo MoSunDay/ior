@@ -3,6 +3,7 @@
 // multimodal model (via `opencoder run --image`) to understand the UI state
 // and return clickable `(x, y)` coordinates, then cleans up temp artifacts.
 #include "ior_desktop_vision.h"
+#include "ior_desktop_json.h"
 #include "ior_desktop_wl.h"
 
 #include <cctype>
@@ -142,14 +143,18 @@ std::string extractOpencoderSessionId(const std::string& stderrText) {
 }
 
 int cmdSee(int argc, char** argv) {
-    bool drawGrid = true, hasRegion = false, keepImage = false;
+    const bool jsonOut = hasFlag(argc, argv, "--json");
+    bool drawGrid = true, drawSom = false, hasRegion = false, keepImage = false;
     RegionRect region;
     std::string imagePath, model, question;
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--json") == 0) continue;
         if (std::strcmp(argv[i], "--no-grid") == 0) {
             drawGrid = false;
         } else if (std::strcmp(argv[i], "--grid") == 0) {
             drawGrid = true;
+        } else if (std::strcmp(argv[i], "--som") == 0) {
+            drawSom = true;
         } else if (std::strcmp(argv[i], "--keep-image") == 0) {
             keepImage = true;
         } else if (std::strcmp(argv[i], "--region") == 0 && i + 1 < argc) {
@@ -179,10 +184,18 @@ int cmdSee(int argc, char** argv) {
 
     const bool ownsImage = imagePath.empty();
     int ox = 0, oy = 0, w = 0, h = 0;
+    size_t somCount = 0;
+    std::string a11ySummary;
     if (ownsImage) {
         imagePath = makeTempDesktopPath("ior-see", ".png");
         if (!captureLogicalScreenshot(imagePath, drawGrid, hasRegion, region, ox, oy, w, h)) {
             return 1;
+        }
+        if (drawSom) {
+            const auto boxes = queryA11ySomBoxes();
+            somCount = boxes.size();
+            drawSomBoxesOnPng(imagePath, boxes, ox, oy);
+            a11ySummary = queryA11yCompactSummary(35);
         }
     } else {
         readPngDimensions(imagePath, w, h);
@@ -191,8 +204,8 @@ int cmdSee(int argc, char** argv) {
     const std::string promptPath = makeTempDesktopPath("ior-see-pf", ".txt");
     const std::string sysPrompt =
         "你是 Linux 图形桌面视觉理解与 UI 定位助手（只分析附带截图，严禁调用任何工具）。\n"
-        "截图像素与桌面逻辑坐标系 1:1 对应；若图上带有红/青网格及数字标尺，标尺即精确逻辑像素坐标。\n"
-        "请用简洁中文回答：1) 概括当前前台界面状态；2) 凡涉及可点击/可输入/可滚动的目标控件，务必给出中心逻辑坐标，格式如 `(x=960, y=140)`，可直接用于 `ior-desktop click <x> <y>`。\n";
+        "截图像素与桌面逻辑坐标系 1:1 对应；若图上带有红/青网格与数字标尺，标尺即精确逻辑像素坐标；若图上带有洋红 SoM 标号框 e1..eN，请一并指出对应 ref。\n"
+        "请用简洁中文回答：1) 概括当前前台界面状态；2) 凡涉及可点击/可输入/可滚动的目标控件，务必给出中心逻辑坐标 `(x=..., y=...)`（有 SoM 标号时附带 `ref=eN`），可直接用于 `ior-desktop click <x> <y>` 或 `ior-desktop act eN`。\n";
     if (!writePrivateFile(promptPath, sysPrompt)) {
         if (ownsImage && !keepImage) ::unlink(imagePath.c_str());
         std::fprintf(stderr, "ior-desktop: failed to stage vision prompt\n");
@@ -204,6 +217,7 @@ int cmdSee(int argc, char** argv) {
                              " (逻辑原点 origin=" + std::to_string(ox) + "," +
                              std::to_string(oy) + ")\n";
     if (!winText.empty()) fullPrompt += "当前窗口列表:\n" + winText + "\n";
+    if (!a11ySummary.empty()) fullPrompt += "AT-SPI 交互元素摘要:\n" + a11ySummary + "\n";
     fullPrompt += "分析需求: " + question;
 
     std::vector<std::string> cmd = {
@@ -232,13 +246,23 @@ int cmdSee(int argc, char** argv) {
                      trimWhitespace(outStderr).c_str());
         return 1;
     }
+    const std::string answer = trimWhitespace(outStdout);
+    if (jsonOut) {
+        std::printf(
+            "{\"ok\":true,\"width\":%d,\"height\":%d,\"origin_x\":%d,\"origin_y\":%d,"
+            "\"grid\":%s,\"som\":%s,\"som_boxes\":%zu,\"image\":%s,\"analysis\":%s}\n",
+            w, h, ox, oy, jsonBool(drawGrid), jsonBool(drawSom), somCount,
+            (keepImage || !ownsImage) ? jsonQuote(imagePath).c_str() : "null",
+            jsonQuote(answer).c_str());
+        return 0;
+    }
     if (keepImage || !ownsImage) {
         std::printf("screen\t%dx%d\torigin=%d,%d\timage=%s\n", w, h, ox, oy, imagePath.c_str());
     } else {
-        std::printf("screen\t%dx%d\torigin=%d,%d\tgrid=%s\n", w, h, ox, oy,
-                    drawGrid ? "on" : "off");
+        std::printf("screen\t%dx%d\torigin=%d,%d\tgrid=%s\tsom=%zu\n", w, h, ox, oy,
+                    drawGrid ? "on" : "off", somCount);
     }
-    std::printf("%s\n", trimWhitespace(outStdout).c_str());
+    std::printf("%s\n", answer.c_str());
     return 0;
 }
 

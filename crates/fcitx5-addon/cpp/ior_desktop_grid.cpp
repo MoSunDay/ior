@@ -2,6 +2,7 @@
 // coordinate grid overlay (`screenshot` subcommand).
 #include "ior_desktop_vision.h"
 #include "ior_desktop_input.h"
+#include "ior_desktop_json.h"
 
 #include <cairo.h>
 #include <cstdio>
@@ -157,6 +158,38 @@ bool drawCoordinateGridOnPng(const std::string& pngPath, int originX, int origin
     return st == CAIRO_STATUS_SUCCESS;
 }
 
+bool drawSomBoxesOnPng(const std::string& pngPath,
+                       const std::vector<SomBox>& boxes, int originX,
+                       int originY) {
+    if (boxes.empty()) return true;
+    cairo_surface_t* surf = cairo_image_surface_create_from_png(pngPath.c_str());
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        return false;
+    }
+    const int w = cairo_image_surface_get_width(surf);
+    const int h = cairo_image_surface_get_height(surf);
+    cairo_t* cr = cairo_create(surf);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 11.0);
+    for (const auto& b : boxes) {
+        const double rx = static_cast<double>(b.x - originX);
+        const double ry = static_cast<double>(b.y - originY);
+        if (rx + b.w <= 0 || ry + b.h <= 0 || rx >= w || ry >= h) continue;
+        cairo_set_line_width(cr, 2.0);
+        cairo_set_source_rgba(cr, 0.92, 0.16, 0.72, 0.85);
+        cairo_rectangle(cr, rx + 1.0, ry + 1.0, std::max(2, b.w - 2), std::max(2, b.h - 2));
+        cairo_stroke(cr);
+        const double lx = rx < 0.0 ? 2.0 : rx;
+        const double ly = (ry - 16.0 >= 0.0) ? (ry - 16.0) : (ry + 2.0);
+        drawPillLabel(cr, lx, ly, b.ref.c_str());
+    }
+    cairo_destroy(cr);
+    const cairo_status_t st = cairo_surface_write_to_png(surf, pngPath.c_str());
+    cairo_surface_destroy(surf);
+    return st == CAIRO_STATUS_SUCCESS;
+}
+
 bool captureLogicalScreenshot(const std::string& path, bool drawGrid,
                               bool hasRegion, const RegionRect& region,
                               int& outOriginX, int& outOriginY, int& outW,
@@ -190,13 +223,18 @@ bool captureLogicalScreenshot(const std::string& path, bool drawGrid,
 }
 
 int cmdScreenshot(int argc, char** argv) {
+    const bool jsonOut = hasFlag(argc, argv, "--json");
     bool drawGrid = false;
+    bool drawSom = false;
     bool hasRegion = false;
     RegionRect region;
     std::string outPath;
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--json") == 0) continue;
         if (std::strcmp(argv[i], "--grid") == 0) {
             drawGrid = true;
+        } else if (std::strcmp(argv[i], "--som") == 0) {
+            drawSom = true;
         } else if (std::strcmp(argv[i], "--region") == 0 && i + 1 < argc) {
             if (!parseRegionSpec(argv[++i], region)) {
                 std::fprintf(stderr, "ior-desktop: invalid --region x,y,w,h\n");
@@ -208,7 +246,7 @@ int cmdScreenshot(int argc, char** argv) {
         } else if (outPath.empty()) {
             outPath = argv[i];
         } else {
-            std::fprintf(stderr, "usage: ior-desktop screenshot [--grid] [--region x,y,w,h] [--out path]\n");
+            std::fprintf(stderr, "usage: ior-desktop screenshot [--grid] [--som] [--region x,y,w,h] [--out path] [--json]\n");
             return 2;
         }
     }
@@ -217,8 +255,22 @@ int cmdScreenshot(int argc, char** argv) {
     if (!captureLogicalScreenshot(outPath, drawGrid, hasRegion, region, ox, oy, w, h)) {
         return 1;
     }
-    std::printf("screenshot\t%s\t%dx%d\torigin=%d,%d\tgrid=%s\n", outPath.c_str(),
-                w, h, ox, oy, drawGrid ? "on" : "off");
+    size_t somCount = 0;
+    if (drawSom) {
+        const auto boxes = queryA11ySomBoxes();
+        somCount = boxes.size();
+        drawSomBoxesOnPng(outPath, boxes, ox, oy);
+    }
+    if (jsonOut) {
+        std::printf(
+            "{\"ok\":true,\"path\":%s,\"width\":%d,\"height\":%d,\"origin_x\":%d,"
+            "\"origin_y\":%d,\"grid\":%s,\"som\":%s,\"som_boxes\":%zu}\n",
+            jsonQuote(outPath).c_str(), w, h, ox, oy, jsonBool(drawGrid),
+            jsonBool(drawSom), somCount);
+    } else {
+        std::printf("screenshot\t%s\t%dx%d\torigin=%d,%d\tgrid=%s\tsom=%zu\n",
+                    outPath.c_str(), w, h, ox, oy, drawGrid ? "on" : "off", somCount);
+    }
     return 0;
 }
 

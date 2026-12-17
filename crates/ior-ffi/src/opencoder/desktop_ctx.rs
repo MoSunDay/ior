@@ -197,16 +197,15 @@ fn append_linux_rules(out: &mut String, has_ior_desktop: bool) {
                  * 打开网页：`ior-desktop open-url --browser firefox <url>` / `ior-desktop open-url --browser chrome <url>` / `ior-desktop open-url <url>`\n\
                  * 启动 GUI 应用并前置：`ior-desktop launch <app> [args...]`（如 `ior-desktop launch wechat`）\n\
                  * 查看/切窗/控制：`ior-desktop windows`、`ior-desktop focus <name>`、`ior-desktop minimize|maximize|unmaximize|fullscreen|close <name>`\n\
-               - 【视觉截图与多模态理解当前状态】（1:1 逻辑像素坐标，默认叠加坐标网格标尺）：\n\
-                 * 多模态看屏并定位控件：`ior-desktop see \"<问题或要找的按钮/输入框>\"`（自动截屏并由多模态模型返回当前 UI 状态及可直接点击的 `(x, y)` 逻辑坐标；支持 `--region x,y,w,h` 局部放大、`--no-grid`、`--model <m>`、`--keep-image`）\n\
-                 * 仅截屏：`ior-desktop screenshot [--grid] [--region x,y,w,h] [--out path]`；查看逻辑屏幕尺寸：`ior-desktop screen`\n\
-               - 【鼠标点击、拖拽滑动、滚轮与键盘输入】（全部使用与 `screen`/`see` 一致的逻辑像素坐标）：\n\
-                 * 点击/双击/右键：`ior-desktop click <x> <y>`、`ior-desktop double-click <x> <y>`、`ior-desktop right-click <x> <y>`、`ior-desktop move <x> <y>`\n\
-                 * 拖拽/滑动：`ior-desktop drag <x1> <y1> <x2> <y2> [--steps N] [--duration-ms MS]`（同别名 `swipe`）\n\
-                 * 滚轮滚动：`ior-desktop scroll <up|down|left|right> [steps] [--at x y]`\n\
-                 * 快捷键与按键：`ior-desktop key <combo> [combo2 ...]`（如 `Return`、`Escape`、`ctrl+l`、`ctrl+t`、`alt+Left`、`Page_Down`）\n\
-                 * 输入文本：`ior-desktop type [--enter] [--paste|--keys] <text>`（默认自动走剪贴板粘贴避开中文输入法拦截并适配终端 `ctrl+shift+v` / GUI `ctrl+v`，支持中英文与 URL；密码框等禁止粘贴场景可用 `--keys`）\n\
-                 * 剪贴板与等待：`ior-desktop clipboard <get|set <text>>`、`ior-desktop wait <ms>`\n\
+               - 【状态与自检】：`ior-desktop state --json [--a11y] [--som]`、`ior-desktop doctor --json`、`ior-desktop list-tools --json`、`ior-desktop describe <tool>`\n\
+               - 【AT-SPI2 无障碍树与后台直达】（原生控件毫秒级直达、不抢鼠标）：`ior-desktop a11y tree --interactive-only --json`、`ior-desktop a11y find \"<词>\" --json`、`ior-desktop act <ref> --json`、`ior-desktop a11y set-text <ref> \"<文>\" --json`、`ior-desktop click --ref <ref>`\n\
+               - 【视觉截图与多模态定位】（1:1 逻辑像素坐标，支持 `--som` Set-of-Marks 标号与网格标尺）：\n\
+                 * 多模态看屏定位：`ior-desktop see [--som] [--region x,y,w,h] [--json] \"<问题或目标控件>\"`；仅截屏：`ior-desktop screenshot [--grid] [--som] [--json]`；屏幕：`ior-desktop screen --json`\n\
+               - 【鼠标点击、拖拽滑动、滚轮、键盘与单会话批量动作 `batch`】：\n\
+                 * 点击：`ior-desktop click|double-click|right-click|middle-click|triple-click <x> <y>`、`move <x> <y>`\n\
+                 * 拖拽/滑动：`ior-desktop drag <x1> <y1> <x2> <y2>`（别名 `swipe`）、多点路径 `ior-desktop drag-path x1,y1 x2,y2 ...`\n\
+                 * 滚轮：`ior-desktop scroll <up|down|left|right> [steps] [--at x y]`；按键：`ior-desktop key|hotkey <combo>`；输入：`ior-desktop type [--enter] [--paste|--keys] <text>`；剪贴板：`clipboard get|set`；等待：`wait <ms>`\n\
+                 * 单会话批量动作（多步及 `mouse_down`/`mouse_up`/`key_down`/`key_up` 首选）：`ior-desktop batch --json '[...]'`\n\
                - 若 `ior-desktop` 不可用，则退回：`systemd-run --user --no-block --collect <app> [args...]`。\n\
              4. 观察→操作→验证闭环与前台可见性：需要点击页面元素、输入搜索词、滚动浏览或判断当前界面状态时，先用 `ior-desktop see \"...\"` 看图获取精确坐标，再执行 `click`/`type`/`scroll`/`drag`/`key`，关键步骤完成后再次 `ior-desktop see` 或 `ior-desktop windows` 确认前台 UI 结果后再回复。\n",
         );

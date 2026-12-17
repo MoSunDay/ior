@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### feat(opencoder,fcitx5)：参考 Cua (`cua-driver`) 演进 `ior-desktop` Computer Use CLI（`doctor`/`state`/`a11y`/`act`/`--som`/`batch`）并注册到专属 Env `ior-desktop-ui`（2026-12-17）
+
+- **Cua 风格自检、桌面状态快照与工具自省（`ior_desktop_json.h` + `ior_desktop_meta.{h,cpp}`）**：
+  - `doctor [--json]`：实测探测 Wayland 显示及 4 协议版本（`zwlr_foreign_toplevel_manager_v1`、`zwlr_virtual_pointer_manager_v1`、`zwp_virtual_keyboard_manager_v1`、`zxdg_output_manager_v1`）、`grim`/`wl-copy`/`wl-paste`/`opencoder`、AT-SPI2 总线及 `ior-desktop-ui` Env CLI 注册状态。
+  - `state [--json] [--screenshot] [--grid] [--som] [--a11y]`：一次返回逻辑屏幕尺寸、当前前台窗口、窗口列表、可选截图与 AT-SPI 交互元素摘要；`list-tools [--json]` 与 `describe <tool> [--json]` 提供 33 项工具自省；`screen`/`windows`/`screenshot`/`see` 全面支持 `--json`（保留原 TSV 默认兼容）；`launch`/`open-url` 启动 GUI 应用时自动透传 `ACCESSIBILITY_ENABLED=1` / `GNOME_ACCESSIBILITY=1` / `GTK_A11Y=atspi`。
+- **细粒度 Cua 输入原语与单会话持久化批量动作 `batch`（`ior_desktop_batch.{h,cpp}` + `ior_desktop_batch_parse.cpp` + `ior_desktop_pointer.cpp` + `ior_desktop_xkb.cpp` + `ior_desktop_keyboard.cpp`）**：
+  - 补齐 `middle-click`、`triple-click`、`hotkey`、`drag-path x1,y1 x2,y2 ...` 与 `--json`；在零后台守护进程下，通过单次持久化 Wayland 虚拟指针+虚拟键盘会话实现 `batch --json <json-array|@file|->`，原生支持跨步按住 `mouse_down`/`mouse_up`/`key_down`/`key_up` 及多路径点折线 `drag_path`（兼容 `combo`/`key` 与 `points`/`path` 字段别名），会话退出或异常时强制释放所有已按住键防卡键。
+  - 修复 `wl-copy` 子进程继承 `stdout`/`stderr` 管道 FD 导致调用方（如 OpenCoder bash 工具 `capture_output`）阻塞的问题，12 步含粘贴批量操作耗时由 15 s 超时降至 744 ms。
+- **Linux AT-SPI2 无障碍树、后台语义直达与 Set-of-Marks 标号（`scripts/ior_desktop_a11y{_core,}.py` + `ior_desktop_a11y.{h,cpp}` + `ior_desktop_grid.cpp` + `ior_desktop_vision.cpp`）**：
+  - 纯函数式（0 `class`）AT-SPI2 辅助模块安装至 `/usr/share/ior/`，提供 `a11y tree|find|act|set-text` 与 `act <ref>`：BFS 枚举交互控件并分配 `e1..eN`、精准区分 `screen` vs `window-relative` 坐标空间、以 `0600` 原子缓存 `/tmp/ior-desktop-refs-<uid>.json`，支持经 `Atspi.Action.do_action` / `EditableText` 后台直达操作（不移动鼠标指针、不抢焦点）。
+  - Cairo `drawSomBoxesOnPng` 为可信 `screen` 坐标元素叠加洋红 Set-of-Marks 边框与 `[eN]` 角标，`screenshot --som`、`see --som` 与 `click --ref eN`（`window-relative` 自动路由后台 `act`）全线贯通。
+- **OpenCoder 专属 Env 注册升级与真机全链路闭环验收**：
+  - `oc_env.rs` / `desktop_ctx.rs` 将完整 Cua 对齐 `ior-desktop` CLI 规范同步注册至 `~/.opencoder/envs/ior-desktop-ui/cli.json`（`enabled: true`、`inject_to: ["all"]`，3344 字符），并在专属工作区同步 `AGENTS.md`（全局与其他代码仓库保持 `effective Env: none`）。
+  - 新增 `scripts/tests/test_ior_desktop_a11y.py` 并扩展 `ior_desktop_test.cpp` 与 `opencoder/tests.rs`；全量 Rust / C++ / Python / 行数 / C ABI 门禁全绿；真机实测 `doctor --json`、AT-SPI2 后台 `act`/`set-text`/`click --ref`、单会话 12 步 `batch`（744 ms，精确 200×150 折线拖拽 + `key_down ctrl` 全选）及无 `--prompt-file` 下 OpenCoder 在 `ior-desktop-ui` Env 中准确规划 3 类 Cua 场景命令全部通过。
+
 ### feat(opencoder)：新增场景专属 OpenCoder Env（`ior-desktop-ui`）并原生注册 `ior-desktop` CLI（2026-12-16）
 
 - **场景专属 Env 隔离（不影响全局与其他代码仓库）**：新增 [oc_env.rs](crates/ior-ffi/src/opencoder/oc_env.rs)，默认空 `opencoder.workdir` 指向专属语音 UI 工作区（Linux `~/.local/share/fcitx5/ior/opencoder-ui`，macOS `~/Library/Application Support/ior/opencoder-ui`），通过 `.opencoder/config.json` 的 `project.env = "ior-desktop-ui"` 仅在本场景激活专属 Env（全局 `active_env` 与其他仓库保持 `none`）。
