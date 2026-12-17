@@ -103,6 +103,33 @@ fn input_parsers_and_classifiers() {
 }
 
 #[test]
+fn tray_sni_parser_and_matcher_work_for_wechat() {
+    use crate::tray::{parse_sni_entry, tray_matches_query, TrayItem};
+    assert_eq!(
+        parse_sni_entry("org.kde.StatusNotifierItem-1196056-1"),
+        (
+            "org.kde.StatusNotifierItem-1196056-1".into(),
+            "/StatusNotifierItem".into()
+        )
+    );
+    assert_eq!(
+        parse_sni_entry(":1.871/StatusNotifierItem"),
+        (":1.871".into(), "/StatusNotifierItem".into())
+    );
+    let item = TrayItem {
+        service: "org.kde.StatusNotifierItem-1196056-1".into(),
+        object_path: "/StatusNotifierItem".into(),
+        id: "wechat".into(),
+        title: "wechat".into(),
+        tooltip: "微信".into(),
+        status: "Active".into(),
+    };
+    assert!(tray_matches_query(&item, "wechat"));
+    assert!(tray_matches_query(&item, "微信"));
+    assert!(!tray_matches_query(&item, "firefox"));
+}
+
+#[test]
 fn batch_parser_supports_cua_actions_and_aliases() {
     let raw = r#"[
         {"action":"click","x":120,"y":240,"button":"middle"},

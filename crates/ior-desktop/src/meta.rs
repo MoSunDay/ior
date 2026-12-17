@@ -9,6 +9,7 @@ use crate::cairo_grid::{
 };
 use crate::input_parse::has_flag;
 use crate::json::{json_obj, to_json, JsonVal};
+use crate::tray::{query_tray, tray_item_to_json};
 
 #[cfg(not(target_os = "linux"))]
 use crate::platform_stub::{
@@ -38,7 +39,8 @@ pub const TOOLS: &[ToolDescriptor] = &[
     ToolDescriptor { name: "call", category: "orchestration", summary: "Invoke any Cua Computer Use tool via JSON payload", usage: "ior-desktop call <tool> '<json>'", example: "ior-desktop call left_click '{\"x\":960,\"y\":482}'" },
     ToolDescriptor { name: "screen", category: "perception", summary: "Query logical desktop bounds, origin, and per-output scale", usage: "ior-desktop screen [--json]", example: "ior-desktop screen --json" },
     ToolDescriptor { name: "windows", category: "window", summary: "List open Wayland/XWayland toplevel windows and state flags", usage: "ior-desktop windows [--json]", example: "ior-desktop windows --json" },
-    ToolDescriptor { name: "focus", category: "window", summary: "Unminimize and activate matching window to foreground UI", usage: "ior-desktop focus <query>", example: "ior-desktop focus firefox" },
+    ToolDescriptor { name: "tray", category: "window", summary: "List or activate Linux system tray (StatusNotifierItem) apps such as WeChat/Telegram", usage: "ior-desktop tray [list | activate <query>] [--json]", example: "ior-desktop tray activate wechat --json" },
+    ToolDescriptor { name: "focus", category: "window", summary: "Unminimize/activate matching window or wake tray-minimized app to foreground UI", usage: "ior-desktop focus <query>", example: "ior-desktop focus wechat" },
     ToolDescriptor { name: "minimize", category: "window", summary: "Minimize matching window", usage: "ior-desktop minimize <query>", example: "ior-desktop minimize firefox" },
     ToolDescriptor { name: "maximize", category: "window", summary: "Maximize and activate matching window", usage: "ior-desktop maximize <query>", example: "ior-desktop maximize firefox" },
     ToolDescriptor { name: "unmaximize", category: "window", summary: "Restore maximized window", usage: "ior-desktop unmaximize <query>", example: "ior-desktop unmaximize firefox" },
@@ -273,6 +275,7 @@ pub fn cmd_state(args: &[String]) -> i32 {
         (true, s.width, s.height, s.min_x, s.min_y)
     });
     let wins = query_windows().unwrap_or_default();
+    let tray_items = query_tray();
     let active_win = wins.iter().find(|w| w.active);
 
     let mut shot_path = String::new();
@@ -317,6 +320,10 @@ pub fn cmd_state(args: &[String]) -> i32 {
                 "windows",
                 JsonVal::Arr(wins.iter().map(window_to_json).collect()),
             ),
+            (
+                "tray",
+                JsonVal::Arr(tray_items.iter().map(tray_item_to_json).collect()),
+            ),
         ];
         if !shot_path.is_empty() {
             fields.push((
@@ -346,6 +353,9 @@ pub fn cmd_state(args: &[String]) -> i32 {
     }
     for w in &wins {
         println!("window\t{}\t{}\t{}", w.app_id, w.flags, w.title);
+    }
+    for it in &tray_items {
+        println!("tray\t{}\t{}\t{}", it.id, it.title, it.tooltip);
     }
     if !shot_path.is_empty() {
         println!(

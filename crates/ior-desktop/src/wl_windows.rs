@@ -329,6 +329,12 @@ pub fn apply_window_action(action: &str, query: &str) -> i32 {
     }
     close_session(sess);
     if matched == 0 {
+        if action == "focus" {
+            if let Ok(it) = crate::tray::activate_tray_by_query(query) {
+                println!("tray_activated\t{}\t{}", it.id, it.tooltip);
+                return 0;
+            }
+        }
         eprintln!("ior-desktop: no window matching '{query}'");
         1
     } else {
@@ -336,7 +342,7 @@ pub fn apply_window_action(action: &str, query: &str) -> i32 {
     }
 }
 
-pub fn wait_and_focus_window(query: &str, max_wait_ms: u64) -> bool {
+pub fn wait_and_focus_any(queries: &[&str], max_wait_ms: u64) -> bool {
     let step = 200u64;
     let mut elapsed = 0u64;
     while elapsed <= max_wait_ms {
@@ -344,7 +350,10 @@ pub fn wait_and_focus_window(query: &str, max_wait_ms: u64) -> bool {
             let mut found = false;
             unsafe {
                 for node in &sess.toplevels {
-                    if matches_window(node, query) {
+                    if queries
+                        .iter()
+                        .any(|q| !q.trim().is_empty() && matches_window(node, q))
+                    {
                         focus_node(&sess, node);
                         println!("visible\t{}\t{}", node.app_id, node.title);
                         found = true;
@@ -364,4 +373,8 @@ pub fn wait_and_focus_window(query: &str, max_wait_ms: u64) -> bool {
         elapsed += step;
     }
     false
+}
+
+pub fn wait_and_focus_window(query: &str, max_wait_ms: u64) -> bool {
+    wait_and_focus_any(&[query], max_wait_ms)
 }

@@ -8,9 +8,9 @@ use std::time::Duration;
 use crate::meta::is_executable;
 
 #[cfg(not(target_os = "linux"))]
-use crate::platform_stub::wait_and_focus_window;
+use crate::platform_stub::{apply_window_action, query_windows, wait_and_focus_window};
 #[cfg(target_os = "linux")]
-use crate::wl_windows::wait_and_focus_window;
+use crate::wl_windows::{apply_window_action, query_windows, wait_and_focus_window};
 
 const PASS_ENV: &[&str] = &[
     "WAYLAND_DISPLAY",
@@ -112,13 +112,36 @@ pub fn cmd_launch(args: &[String]) -> i32 {
     if wait_query.is_empty() && !no_wait {
         wait_query = infer_wait_query(&app_argv[0]);
     }
+    // For bare GUI app launches (no file/URL arguments), wake an existing
+    // visible window or system-tray instance (e.g. WeChat/Telegram/Feishu)
+    // instead of spawning a duplicate process that fails to raise its window.
+    if app_argv.len() == 1 && !wait_query.is_empty() {
+        let q_low = wait_query.to_ascii_lowercase();
+        let has_win = query_windows().is_some_and(|wins| {
+            wins.iter().any(|w| {
+                w.app_id.to_ascii_lowercase().contains(&q_low)
+                    || w.title.to_ascii_lowercase().contains(&q_low)
+            })
+        });
+        if has_win && apply_window_action("focus", &wait_query) == 0 {
+            return 0;
+        }
+        if let Ok(it) = crate::tray::activate_tray_by_query(&wait_query) {
+            println!("tray_activated\t{}\t{}", it.id, it.tooltip);
+            return 0;
+        }
+    }
     if !spawn_detached_systemd(app_argv) {
         eprintln!("ior-desktop: failed to launch {}", app_argv[0]);
         return 1;
     }
     if !wait_query.is_empty() {
         std::thread::sleep(Duration::from_millis(400));
-        if !wait_and_focus_window(&wait_query, 7000) {
+        if !wait_and_focus_window(&wait_query, 5000) {
+            if let Ok(it) = crate::tray::activate_tray_by_query(&wait_query) {
+                println!("tray_activated\t{}\t{}", it.id, it.tooltip);
+                return 0;
+            }
             println!("launched\t{}\t(window not yet matched)", app_argv[0]);
         }
     } else {

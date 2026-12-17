@@ -9,6 +9,7 @@ use ior_desktop::cairo_grid::cmd_screenshot;
 use ior_desktop::cua_call::cmd_call;
 use ior_desktop::input_parse::{has_flag, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use ior_desktop::meta::{cmd_describe, cmd_doctor, cmd_list_tools, cmd_state};
+use ior_desktop::tray::cmd_tray;
 use ior_desktop::vision::cmd_see;
 
 #[cfg(not(target_os = "linux"))]
@@ -32,7 +33,8 @@ fn usage_text() -> &'static str {
         "    state [--json] [--screenshot] [--grid] [--som] [--a11y]\n",
         "    call <cua_tool> ['<json-args>']\n",
         "  Window & App:\n",
-        "    windows [--json] | focus|minimize|maximize|unmaximize|fullscreen|close <query>\n",
+        "    windows [--json] | tray [list|activate <query>] [--json]\n",
+        "    focus|minimize|maximize|unmaximize|fullscreen|close <query>\n",
         "    launch [--wait <q>|--no-wait] <cmd> [args...]\n",
         "    open-url [--browser firefox|chrome] <url>\n",
         "  Accessibility (native Linux AT-SPI2, zero Python):\n",
@@ -69,6 +71,7 @@ fn dispatch(sub: &str, rest: &[String]) -> i32 {
         "state" => cmd_state(rest),
         "call" => cmd_call(rest),
         "windows" => list_windows(has_flag(rest, "--json")),
+        "tray" => cmd_tray(rest),
         "focus" | "minimize" | "maximize" | "unmaximize" | "fullscreen" | "close" => {
             let Some(q) = rest.first() else {
                 eprintln!("usage: ior-desktop {sub} <app_id_or_title_substr>");
