@@ -4,6 +4,7 @@
 #include "ior_desktop_wl.h"
 #include "wlr_virtual_input_v1.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -104,8 +105,9 @@ bool lookupKeysym(xkb_keymap* km, xkb_keysym_t target, uint32_t& evdevOut,
 
 void pressEvdevWithMods(VirtualKeyboardState& s, uint32_t evdevKey,
                         uint32_t mods, int holdMs) {
-    if (mods != 0) {
-        zwp_virtual_keyboard_v1_modifiers(s.vkbd, mods, 0, 0, 0);
+    const uint32_t combined = s.depressedMods | mods;
+    if (combined != s.depressedMods) {
+        zwp_virtual_keyboard_v1_modifiers(s.vkbd, combined, 0, 0, 0);
     }
     zwp_virtual_keyboard_v1_key(s.vkbd, monotonicNowMs(), evdevKey,
                                 WL_KEYBOARD_KEY_STATE_PRESSED);
@@ -113,10 +115,22 @@ void pressEvdevWithMods(VirtualKeyboardState& s, uint32_t evdevKey,
     sleepBriefMs(holdMs);
     zwp_virtual_keyboard_v1_key(s.vkbd, monotonicNowMs(), evdevKey,
                                 WL_KEYBOARD_KEY_STATE_RELEASED);
-    if (mods != 0) {
-        zwp_virtual_keyboard_v1_modifiers(s.vkbd, 0, 0, 0, 0);
+    if (combined != s.depressedMods) {
+        zwp_virtual_keyboard_v1_modifiers(s.vkbd, s.depressedMods, 0, 0, 0);
     }
     wl_display_roundtrip(s.display);
+}
+
+uint32_t modifierMaskForName(const VirtualKeyboardState& s, const std::string& raw) {
+    const std::string m = toLowerAscii(raw);
+    if (m == "ctrl" || m == "control" || m == "ctrl_l" || m == "control_l") return s.modCtrl;
+    if (m == "shift" || m == "shift_l") return s.modShift;
+    if (m == "alt" || m == "mod1" || m == "alt_l") return s.modAlt;
+    if (m == "super" || m == "meta" || m == "win" || m == "logo" || m == "mod4" ||
+        m == "command" || m == "cmd") {
+        return s.modSuper;
+    }
+    return 0U;
 }
 
 } // namespace
@@ -145,7 +159,8 @@ bool parseKeyCombo(const std::string& spec, KeyCombo& out) {
         if (m == "ctrl" || m == "control") out.ctrl = true;
         else if (m == "shift") out.shift = true;
         else if (m == "alt" || m == "mod1") out.alt = true;
-        else if (m == "super" || m == "meta" || m == "win" || m == "logo" || m == "mod4")
+        else if (m == "super" || m == "meta" || m == "win" || m == "logo" || m == "mod4" ||
+                 m == "command" || m == "cmd")
             out.superMod = true;
         else return false;
     }
@@ -162,6 +177,15 @@ bool isPurePrintableAscii(const std::string& text) {
 
 void closeVirtualKeyboard(VirtualKeyboardState& s) {
     if (s.vkbd != nullptr) {
+        for (auto it = s.heldEvdevKeys.rbegin(); it != s.heldEvdevKeys.rend(); ++it) {
+            zwp_virtual_keyboard_v1_key(s.vkbd, monotonicNowMs(), *it,
+                                        WL_KEYBOARD_KEY_STATE_RELEASED);
+        }
+        s.heldEvdevKeys.clear();
+        if (s.depressedMods != 0) {
+            s.depressedMods = 0;
+            zwp_virtual_keyboard_v1_modifiers(s.vkbd, 0, 0, 0, 0);
+        }
         wl_display_flush(s.display);
         wl_display_roundtrip(s.display);
         sleepBriefMs(30);
@@ -234,6 +258,56 @@ bool sendVirtualKeyCombo(VirtualKeyboardState& s, const KeyCombo& combo) {
     if (combo.alt) mods |= s.modAlt;
     if (combo.superMod) mods |= s.modSuper;
     pressEvdevWithMods(s, evdev, mods, 25);
+    return true;
+}
+
+bool virtualKeyDown(VirtualKeyboardState& s, const std::string& keySpec) {
+    const uint32_t modBit = modifierMaskForName(s, keySpec);
+    if (modBit != 0) {
+        s.depressedMods |= modBit;
+        zwp_virtual_keyboard_v1_modifiers(s.vkbd, s.depressedMods, 0, 0, 0);
+        wl_display_roundtrip(s.display);
+        return true;
+    }
+    uint32_t evdev = 0;
+    bool needsShift = false;
+    if (!lookupKeysym(s.keymap, resolveNamedKeysym(keySpec), evdev, needsShift)) {
+        std::fprintf(stderr, "ior-desktop: unknown key '%s'\n", keySpec.c_str());
+        return false;
+    }
+    if (needsShift) {
+        s.depressedMods |= s.modShift;
+        zwp_virtual_keyboard_v1_modifiers(s.vkbd, s.depressedMods, 0, 0, 0);
+    }
+    zwp_virtual_keyboard_v1_key(s.vkbd, monotonicNowMs(), evdev,
+                                WL_KEYBOARD_KEY_STATE_PRESSED);
+    wl_display_roundtrip(s.display);
+    if (std::find(s.heldEvdevKeys.begin(), s.heldEvdevKeys.end(), evdev) ==
+        s.heldEvdevKeys.end()) {
+        s.heldEvdevKeys.push_back(evdev);
+    }
+    return true;
+}
+
+bool virtualKeyUp(VirtualKeyboardState& s, const std::string& keySpec) {
+    const uint32_t modBit = modifierMaskForName(s, keySpec);
+    if (modBit != 0) {
+        s.depressedMods &= ~modBit;
+        zwp_virtual_keyboard_v1_modifiers(s.vkbd, s.depressedMods, 0, 0, 0);
+        wl_display_roundtrip(s.display);
+        return true;
+    }
+    uint32_t evdev = 0;
+    bool needsShift = false;
+    if (!lookupKeysym(s.keymap, resolveNamedKeysym(keySpec), evdev, needsShift)) {
+        return false;
+    }
+    zwp_virtual_keyboard_v1_key(s.vkbd, monotonicNowMs(), evdev,
+                                WL_KEYBOARD_KEY_STATE_RELEASED);
+    wl_display_roundtrip(s.display);
+    s.heldEvdevKeys.erase(
+        std::remove(s.heldEvdevKeys.begin(), s.heldEvdevKeys.end(), evdev),
+        s.heldEvdevKeys.end());
     return true;
 }
 

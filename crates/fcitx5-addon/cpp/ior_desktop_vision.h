@@ -3,7 +3,10 @@
 #ifndef FCITX5_IOR_DESKTOP_VISION_H_
 #define FCITX5_IOR_DESKTOP_VISION_H_
 
+#include "ior_desktop_a11y.h"
+
 #include <string>
+#include <vector>
 
 namespace ior {
 
@@ -20,6 +23,9 @@ bool readPngDimensions(const std::string& path, int& outW, int& outH);
 bool parseRegionSpec(const std::string& spec, RegionRect& out);
 bool drawCoordinateGridOnPng(const std::string& pngPath, int originX, int originY,
                              int* outWidth = nullptr, int* outHeight = nullptr);
+bool drawSomBoxesOnPng(const std::string& pngPath,
+                       const std::vector<SomBox>& boxes, int originX,
+                       int originY);
 bool captureLogicalScreenshot(const std::string& path, bool drawGrid,
                               bool hasRegion, const RegionRect& region,
                               int& outOriginX, int& outOriginY, int& outW,

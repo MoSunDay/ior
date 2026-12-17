@@ -1,5 +1,6 @@
 // Wayland `zwlr_foreign_toplevel_manager_v1` window listing & foreground focus.
 #include "ior_desktop_wl.h"
+#include "ior_desktop_json.h"
 #include "wlr_foreign_toplevel_v1.h"
 
 #include <cctype>
@@ -303,20 +304,56 @@ bool isTerminalAppId(const std::string& appId) {
     return false;
 }
 
-int listWaylandWindows() {
+bool queryWaylandWindows(std::vector<WaylandWindowInfo>& out) {
+    out.clear();
     WaylandSession sess;
     if (!connectWayland(sess)) {
-        std::fprintf(stderr, "ior-desktop: Wayland foreign-toplevel unavailable\n");
         disconnectWayland(sess);
-        return 1;
+        return false;
     }
     for (const ToplevelInfo* info : sess.toplevels) {
         if (!info->closed) {
-            std::printf("%s\t%s\t%s\n", info->appId.c_str(),
-                        formatStateFlags(*info).c_str(), info->title.c_str());
+            WaylandWindowInfo w;
+            w.appId = info->appId;
+            w.title = info->title;
+            w.flags = formatStateFlags(*info);
+            w.active = info->activated;
+            w.minimized = info->minimized;
+            w.maximized = info->maximized;
+            w.fullscreen = info->fullscreen;
+            out.push_back(std::move(w));
         }
     }
     disconnectWayland(sess);
+    return true;
+}
+
+int listWaylandWindows(bool jsonOutput) {
+    std::vector<WaylandWindowInfo> wins;
+    if (!queryWaylandWindows(wins)) {
+        std::fprintf(stderr, "ior-desktop: Wayland foreign-toplevel unavailable\n");
+        return 1;
+    }
+    if (jsonOutput) {
+        std::printf("[");
+        for (size_t i = 0; i < wins.size(); ++i) {
+            const auto& w = wins[i];
+            if (i > 0) std::printf(",");
+            std::printf(
+                "{\"app_id\":%s,\"title\":%s,\"flags\":%s,\"active\":%s,"
+                "\"minimized\":%s,\"maximized\":%s,\"fullscreen\":%s}",
+                jsonQuote(w.appId).c_str(), jsonQuote(w.title).c_str(),
+                jsonQuote(w.flags).c_str(), jsonBool(w.active),
+                jsonBool(w.minimized), jsonBool(w.maximized),
+                jsonBool(w.fullscreen));
+        }
+        std::printf("]\n");
+        return 0;
+    }
+    for (const auto& w : wins) {
+        std::printf("%s\t%s\t%s\n", w.appId.c_str(), w.flags.c_str(),
+                    w.title.c_str());
+    }
     return 0;
 }
 

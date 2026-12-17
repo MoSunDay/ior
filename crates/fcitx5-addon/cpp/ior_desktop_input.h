@@ -1,5 +1,5 @@
 // Pure-functional Wayland screen geometry, virtual pointer, virtual keyboard,
-// and clipboard helpers for `ior-desktop` Computer Use commands.
+// clipboard, and persistent session primitives for `ior-desktop` Computer Use.
 #ifndef FCITX5_IOR_DESKTOP_INPUT_H_
 #define FCITX5_IOR_DESKTOP_INPUT_H_
 
@@ -10,6 +10,8 @@
 struct wl_display;
 struct wl_registry;
 struct wl_seat;
+struct zwlr_virtual_pointer_manager_v1;
+struct zwlr_virtual_pointer_v1;
 struct zwp_virtual_keyboard_manager_v1;
 struct zwp_virtual_keyboard_v1;
 struct xkb_context;
@@ -36,12 +38,27 @@ struct DesktopScreen {
     std::vector<DesktopOutputInfo> outputs;
 };
 
+struct ScreenPoint {
+    int32_t x = 0;
+    int32_t y = 0;
+};
+
 struct KeyCombo {
     bool ctrl = false;
     bool shift = false;
     bool alt = false;
     bool superMod = false;
     std::string keyName;
+};
+
+struct VirtualPointerState {
+    wl_display* display = nullptr;
+    wl_registry* registry = nullptr;
+    wl_seat* seat = nullptr;
+    zwlr_virtual_pointer_manager_v1* vptrMgr = nullptr;
+    zwlr_virtual_pointer_v1* vptr = nullptr;
+    DesktopScreen screen;
+    std::vector<uint32_t> heldButtons;
 };
 
 struct VirtualKeyboardState {
@@ -56,6 +73,8 @@ struct VirtualKeyboardState {
     uint32_t modCtrl = 0;
     uint32_t modAlt = 0;
     uint32_t modSuper = 0;
+    uint32_t depressedMods = 0;
+    std::vector<uint32_t> heldEvdevKeys;
 };
 
 enum class TypeMode {
@@ -69,27 +88,46 @@ uint32_t monotonicNowMs();
 void sleepBriefMs(int ms);
 bool parseMouseButton(const std::string& name, uint32_t& codeOut);
 bool parseKeyCombo(const std::string& spec, KeyCombo& out);
+bool parsePointSpec(const std::string& spec, ScreenPoint& out);
 bool isPurePrintableAscii(const std::string& text);
 uint32_t clampToExtent(int32_t coord, int32_t origin, int32_t extent);
 
 // Screen geometry via `zxdg_output_manager_v1` (with `wl_output` fallback).
 bool queryDesktopScreen(DesktopScreen& out);
-int cmdScreen();
+int cmdScreen(int argc, char** argv);
 
-// Virtual keyboard session helpers (`ior_desktop_xkb.cpp`).
+// Persistent virtual pointer primitives (`ior_desktop_pointer.cpp`).
+bool openVirtualPointer(VirtualPointerState& s);
+void closeVirtualPointer(VirtualPointerState& s);
+void pointerMoveAbs(VirtualPointerState& s, int32_t x, int32_t y);
+void pointerButtonEvent(VirtualPointerState& s, uint32_t button, bool pressed);
+void pointerClickAt(VirtualPointerState& s, int32_t x, int32_t y,
+                    uint32_t button, int count);
+void pointerDragPath(VirtualPointerState& s,
+                     const std::vector<ScreenPoint>& path, uint32_t button,
+                     int32_t stepsPerSeg, int32_t durationMs);
+bool pointerScrollSteps(VirtualPointerState& s, const std::string& dir,
+                        int32_t steps, int32_t stepPx, bool hasAt, int32_t atX,
+                        int32_t atY);
+
+// Persistent virtual keyboard primitives (`ior_desktop_xkb.cpp`).
 bool openVirtualKeyboard(VirtualKeyboardState& s);
 void closeVirtualKeyboard(VirtualKeyboardState& s);
 bool sendVirtualKeyCombo(VirtualKeyboardState& s, const KeyCombo& combo);
+bool virtualKeyDown(VirtualKeyboardState& s, const std::string& keySpec);
+bool virtualKeyUp(VirtualKeyboardState& s, const std::string& keySpec);
 void sendVirtualAsciiText(VirtualKeyboardState& s, const std::string& text,
                           int delayMs);
+bool performTypeText(VirtualKeyboardState& s, const std::string& text,
+                     TypeMode mode, bool enter, int delayMs,
+                     bool& usedPasteOut);
 
-// Pointer subcommands (`move`, `click`, `right-click`, `double-click`, `drag`/`swipe`, `scroll`).
+// Pointer, keyboard, and clipboard CLI subcommands.
 int cmdMove(int argc, char** argv);
 int cmdClick(int argc, char** argv, uint32_t defaultButton, int defaultCount);
 int cmdDrag(int argc, char** argv);
+int cmdDragPath(int argc, char** argv);
 int cmdScroll(int argc, char** argv);
-
-// Keyboard & clipboard subcommands (`key`, `type`, `clipboard`).
 int cmdKey(int argc, char** argv);
 int cmdType(int argc, char** argv);
 int cmdClipboard(int argc, char** argv);

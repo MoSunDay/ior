@@ -1,6 +1,7 @@
 // Pure-functional Wayland screen geometry (`zxdg_output_manager_v1` + `wl_output`)
 // and virtual-pointer connection helpers shared by `screen` and pointer commands.
 #include "ior_desktop_input.h"
+#include "ior_desktop_json.h"
 #include "ior_desktop_wl.h"
 #include "wlr_virtual_input_v1.h"
 
@@ -207,11 +208,30 @@ bool queryDesktopScreen(DesktopScreen& out) {
     return out.width > 0 && out.height > 0;
 }
 
-int cmdScreen() {
+int cmdScreen(int argc, char** argv) {
+    const bool jsonOutput = hasFlag(argc, argv, "--json");
     DesktopScreen scr;
     if (!queryDesktopScreen(scr)) {
         std::fprintf(stderr, "ior-desktop: failed to query Wayland outputs\n");
         return 1;
+    }
+    if (jsonOutput) {
+        std::printf("{\"width\":%d,\"height\":%d,\"origin_x\":%d,\"origin_y\":%d,\"outputs\":[",
+                    scr.width, scr.height, scr.minX, scr.minY);
+        for (size_t i = 0; i < scr.outputs.size(); ++i) {
+            const auto& o = scr.outputs[i];
+            const double sc = (o.logicalW > 0 && o.physW > 0)
+                                  ? static_cast<double>(o.physW) / o.logicalW
+                                  : static_cast<double>(o.intScale);
+            if (i > 0) std::printf(",");
+            std::printf(
+                "{\"name\":%s,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,"
+                "\"phys_width\":%d,\"phys_height\":%d,\"scale\":%.2f}",
+                jsonQuote(o.name).c_str(), o.logicalX, o.logicalY, o.logicalW,
+                o.logicalH, o.physW, o.physH, sc);
+        }
+        std::printf("]}\n");
+        return 0;
     }
     std::printf("desktop\t%dx%d\torigin=%d,%d\n", scr.width, scr.height,
                 scr.minX, scr.minY);
