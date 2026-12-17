@@ -1,14 +1,19 @@
-//! Frozen settings snapshot for the continuous OpenCoder voice-control runtime.
+//! Frozen settings snapshot for the continuous OpenCoder full-duplex
+//! voice-control runtime.
 
 use std::ffi::CString;
 use std::path::PathBuf;
 
-use ior_config as user_config;
+use ior_config::{self as user_config, AecMode, TtsAudioFormat, TtsEngineMode};
+use net::auth::Secret;
 use voice::hotkey::{self, Hotkey, MOD_ALT, MOD_CTRL, MOD_SUPER};
+use voice::pipewire_aec::AecPreference;
+use voice::tts_engine::{self, TtsEngineConfig, TtsEngineOptions, TtsPolicy};
+use voice::tts_remote::{RemoteTtsSettings, TtsWireFormat};
 
 use super::oc_env;
 
-/// Frozen `[opencoder]` settings handed to capture & executor worker threads.
+/// Frozen `[opencoder]` + `[tts]` settings handed to worker threads.
 #[derive(Debug, Clone)]
 pub struct OpencoderSettings {
     /// Master enable flag (`opencoder.enabled`).
@@ -42,21 +47,48 @@ pub struct OpencoderSettings {
     pub timeout_ms: u64,
     /// Emit desktop notifications (`notify-send`) on key transitions.
     pub notify: bool,
+    /// Enable full-duplex voice conversation (streaming TTS + AEC + barge-in).
+    pub duplex: bool,
+    /// Desired AEC strategy (`auto` / `pipewire` / `software` / `off`).
+    pub aec_mode: AecPreference,
+    /// Enable speaking during TTS playback to duck & interrupt playback.
+    pub barge_in: bool,
+    /// Sustained near-end speech (ms) before hard-stopping TTS playback.
+    pub barge_in_ms: u32,
+    /// Percentage threshold boost during software-AEC playback (`100..=400`).
+    pub barge_in_threshold_boost: u32,
+    /// Post-playback acoustic reverberation tail window (ms).
+    pub echo_tail_ms: u32,
+    /// Briefly announce tool progress milestones aloud.
+    pub speak_progress: bool,
+    /// Master TTS enable flag from `[tts].enabled`.
+    pub tts_enabled: bool,
+    /// Frozen TTS fallback engine chain resolved from `[tts]`.
+    pub tts_chain: Vec<TtsEngineConfig>,
+    /// Playback command (`"auto"` or explicit command string).
+    pub tts_playback_command: String,
 }
 
-/// Freezes `[opencoder]` settings from `config`, disabling the hotkey if it
-/// lacks a non-Shift modifier or collides with `voice_hk` / `polish_hk`.
+/// True when full-duplex streaming TTS + AEC is genuinely active for this session.
+pub fn duplex_active(oc: &OpencoderSettings) -> bool {
+    oc.duplex && oc.tts_enabled && !oc.tts_chain.is_empty()
+}
+
+/// Freezes `[opencoder]` + `[tts]` settings from `config`, disabling the
+/// hotkey if it lacks a non-Shift modifier or collides with `voice_hk`/`polish_hk`.
 pub fn settings_from_config(
     config: &user_config::Config,
     voice_hk: (u32, u32),
     polish_hk: (u32, u32),
 ) -> OpencoderSettings {
     let oc = &config.opencoder;
+    let tts = &config.tts;
     let hotkey = resolve_hotkey(&oc.hotkey, voice_hk, polish_hk);
     let hotkey_label = make_hotkey_label(hotkey);
     let command_argv = parse_command_argv(&oc.command);
     let uses_dedicated_env = oc.workdir.trim().is_empty();
     let workdir = resolve_workdir(&oc.workdir);
+    let tts_chain = resolve_tts_from_config(tts);
     OpencoderSettings {
         enabled: oc.enabled,
         hotkey,
@@ -73,7 +105,61 @@ pub fn settings_from_config(
         max_utterance_ms: oc.max_utterance_ms,
         timeout_ms: u64::from(oc.timeout_ms),
         notify: oc.notify,
+        duplex: oc.duplex,
+        aec_mode: map_aec_mode(oc.aec_mode),
+        barge_in: oc.barge_in,
+        barge_in_ms: oc.barge_in_ms,
+        barge_in_threshold_boost: oc.barge_in_threshold_boost,
+        echo_tail_ms: oc.echo_tail_ms,
+        speak_progress: oc.speak_progress,
+        tts_enabled: tts.enabled,
+        tts_chain,
+        tts_playback_command: tts.playback_command.trim().to_string(),
     }
+}
+
+fn map_aec_mode(mode: AecMode) -> AecPreference {
+    match mode {
+        AecMode::Auto => AecPreference::Auto,
+        AecMode::Pipewire => AecPreference::Pipewire,
+        AecMode::Software => AecPreference::Software,
+        AecMode::Off => AecPreference::Off,
+    }
+}
+
+fn resolve_tts_from_config(tts: &user_config::Tts) -> Vec<TtsEngineConfig> {
+    let policy = match tts.engine {
+        TtsEngineMode::Auto => TtsPolicy::Auto,
+        TtsEngineMode::Remote => TtsPolicy::Remote,
+        TtsEngineMode::Sherpa => TtsPolicy::Sherpa,
+        TtsEngineMode::Piper => TtsPolicy::Piper,
+        TtsEngineMode::Espeak => TtsPolicy::Espeak,
+        TtsEngineMode::Say => TtsPolicy::Say,
+        TtsEngineMode::Custom => TtsPolicy::Custom,
+    };
+    let format = match tts.response_format {
+        TtsAudioFormat::Wav => TtsWireFormat::Wav,
+        TtsAudioFormat::Pcm => TtsWireFormat::Pcm,
+    };
+    tts_engine::resolve_tts_chain(&TtsEngineOptions {
+        enabled: tts.enabled,
+        policy,
+        fallback: tts.fallback,
+        remote: RemoteTtsSettings {
+            endpoint: tts.endpoint.clone(),
+            model: tts.model.clone(),
+            voice: tts.voice.clone(),
+            api_key: Secret::new(tts.api_key.clone()),
+            api_key_env: tts.api_key_env.clone(),
+            format,
+            speed_percent: tts.speed_percent,
+            sample_rate: tts.sample_rate,
+            timeout_ms: u64::from(tts.timeout_ms),
+        },
+        local_command: tts.local_command.clone(),
+        sherpa_model_dir: tts.sherpa_model_dir.clone(),
+        piper_model: tts.piper_model.clone(),
+    })
 }
 
 /// Parses `opencoder.hotkey` with modifier and collision checks.

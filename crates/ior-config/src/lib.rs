@@ -84,9 +84,9 @@ mod lex;
 
 pub use error::ParseError;
 pub use model::{
-    default_switches, default_table, to_table, ApiProtocol, Asr, AsrEngineMode, Config, Dict,
-    DoublePinyin, Engine, EnterAction, Fuzzy, HotwordsMode, Llm, Opencoder, PunctValue, Voice,
-    VoiceAsr,
+    default_switches, default_table, to_table, AecMode, ApiProtocol, Asr, AsrEngineMode, Config,
+    Dict, DoublePinyin, Engine, EnterAction, Fuzzy, HotwordsMode, Llm, Opencoder, PunctValue, Tts,
+    TtsAudioFormat, TtsEngineMode, Voice, VoiceAsr,
 };
 pub use parser::{is_bare_key, parse};
 pub use patch::{apply, apply_with_warnings, merge_tables, serialize_config, serialize_table};

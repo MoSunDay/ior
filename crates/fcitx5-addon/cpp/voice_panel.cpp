@@ -389,6 +389,7 @@ VoicePanelLayout buildOpencoderPanelLayout(const OpencoderPanelInput& input) {
     const std::string cleanLive = normalizeVoiceInlineText(input.liveTranscript);
     const std::string cleanCmd = normalizeVoiceInlineText(input.command);
     const std::string cleanOut = normalizeVoiceInlineText(input.output);
+    const std::string cleanTts = normalizeVoiceInlineText(input.ttsText);
     const std::string cleanErr = normalizeVoiceInlineText(input.error);
 
     if (input.state == kOpencoderStateListening) {
@@ -396,25 +397,49 @@ VoicePanelLayout buildOpencoderPanelLayout(const OpencoderPanelInput& input) {
         if (input.speaking) {
             badge = "OpenCoder·说话中";
         } else if (input.turnCount > 0) {
-            badge = "OpenCoder #" + std::to_string(input.turnCount) + "·监听中";
+            badge = "OpenCoder #" + std::to_string(input.turnCount) +
+                    (input.duplexEnabled ? "·全双工监听" : "·监听中");
         } else {
-            badge = "OpenCoder·监听中";
+            badge = input.duplexEnabled ? "OpenCoder·全双工监听"
+                                        : "OpenCoder·监听中";
         }
         layout.header.push_back({badge, true});
-        std::string hint = input.speaking
-                               ? (" · Enter 立即发送 · Esc 中断 · " + hk + " 退出")
-                               : (" · 说话自动执行 · " + hk + " 退出");
+        std::string hint =
+            input.speaking
+                ? (" · Enter 立即发送 · Esc 中断 · " + hk + " 退出")
+                : (input.duplexEnabled
+                       ? (" · 说话自动对话 · " + hk + " 退出")
+                       : (" · 说话自动执行 · " + hk + " 退出"));
         layout.header.push_back({hint, false});
+    } else if (input.state == kOpencoderStateSpeaking) {
+        if (input.speaking) {
+            layout.header.push_back({"OpenCoder·打断听写中", true});
+            layout.header.push_back(
+                {" · Enter 立即发送 · Esc 中断 · " + hk + " 退出", false});
+        } else {
+            layout.header.push_back({"OpenCoder·播报中(全双工)", true});
+            layout.header.push_back(
+                {" · 说话即打断 · Esc 静音 · " + hk + " 退出", false});
+        }
     } else if (input.state == kOpencoderStateTranscribing) {
         layout.header.push_back({"OpenCoder·识别中…", true});
         layout.header.push_back({" · Esc 中断 · " + hk + " 退出", false});
     } else if (input.state == kOpencoderStateRunning) {
-        std::string badge =
-            input.queuedCount > 0
-                ? ("OpenCoder·执行中(+" + std::to_string(input.queuedCount) + ")…")
-                : "OpenCoder·执行中…";
+        std::string badge;
+        if (input.ttsPlaying) {
+            badge = "OpenCoder·执行/播报中…";
+        } else if (input.queuedCount > 0) {
+            badge = "OpenCoder·执行中(+" + std::to_string(input.queuedCount) +
+                    ")…";
+        } else {
+            badge = "OpenCoder·执行中…";
+        }
         layout.header.push_back({badge, true});
-        layout.header.push_back({" · Esc 中断 · " + hk + " 退出", false});
+        std::string hint =
+            input.ttsPlaying
+                ? (" · 说话即打断 · Esc 中断 · " + hk + " 退出")
+                : (" · Esc 中断 · " + hk + " 退出");
+        layout.header.push_back({hint, false});
     } else if (input.state == kOpencoderStateError) {
         if (input.sessionOpen) {
             layout.header.push_back({"OpenCoder·出错", true});
@@ -435,11 +460,15 @@ VoicePanelLayout buildOpencoderPanelLayout(const OpencoderPanelInput& input) {
         layout.rows.push_back(makeLabeledRow(
             "指令：", cleanCmd, kVoiceSecondaryMaxLines, true));
     }
+    if (!cleanTts.empty() && input.state != kOpencoderStateError) {
+        layout.rows.push_back(makeLabeledRow(
+            "播报：", cleanTts, kVoiceSecondaryMaxLines, true));
+    }
     if (input.state == kOpencoderStateError) {
         layout.rows.push_back(makeLabeledRow(
             "错误：", cleanErr.empty() ? "failed" : cleanErr,
             kVoiceErrorMaxLines, false));
-    } else if (!cleanOut.empty()) {
+    } else if (!cleanOut.empty() && cleanOut != cleanTts) {
         const std::string_view label =
             input.state == kOpencoderStateRunning ? "执行：" : "回复：";
         layout.rows.push_back(

@@ -65,6 +65,22 @@ pub unsafe extern "C" fn ior_engine_opencoder_speaking(engine: *const IorEngine)
 ///
 /// `engine` must be null or a live pointer from `ior_engine_new*`.
 #[no_mangle]
+pub unsafe extern "C" fn ior_engine_opencoder_duplex_enabled(engine: *const IorEngine) -> u32 {
+    as_ref(engine).map_or(0, |e| u32::from(opencoder::is_duplex_enabled(&e.opencoder)))
+}
+
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_opencoder_tts_playing(engine: *const IorEngine) -> u32 {
+    as_ref(engine).map_or(0, |e| u32::from(opencoder::is_tts_playing(&e.opencoder)))
+}
+
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
 pub unsafe extern "C" fn ior_engine_opencoder_turn_count(engine: *const IorEngine) -> u32 {
     as_ref(engine).map_or(0, |e| opencoder::turn_count(&e.opencoder))
 }
@@ -75,6 +91,14 @@ pub unsafe extern "C" fn ior_engine_opencoder_turn_count(engine: *const IorEngin
 #[no_mangle]
 pub unsafe extern "C" fn ior_engine_opencoder_queued_count(engine: *const IorEngine) -> u32 {
     as_ref(engine).map_or(0, |e| opencoder::queued_count(&e.opencoder))
+}
+
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_opencoder_barge_in_count(engine: *const IorEngine) -> u32 {
+    as_ref(engine).map_or(0, |e| opencoder::barge_in_count(&e.opencoder))
 }
 
 /// # Safety
@@ -131,6 +155,28 @@ pub unsafe extern "C" fn ior_engine_opencoder_output_text(
                 e.opencoder.view.progress.as_ptr()
             }
         }
+        None => empty_ptr(),
+    }
+}
+
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_opencoder_tts_text(engine: *const IorEngine) -> *const c_char {
+    match as_ref(engine) {
+        Some(e) => e.opencoder.view.tts_text.as_ptr(),
+        None => empty_ptr(),
+    }
+}
+
+/// # Safety
+///
+/// `engine` must be null or a live pointer from `ior_engine_new*`.
+#[no_mangle]
+pub unsafe extern "C" fn ior_engine_opencoder_aec_mode(engine: *const IorEngine) -> *const c_char {
+    match as_ref(engine) {
+        Some(e) => e.opencoder.view.aec_mode.as_ptr(),
         None => empty_ptr(),
     }
 }
@@ -216,8 +262,11 @@ mod tests {
             assert_eq!(ior_engine_opencoder_state(std::ptr::null()), 0);
             assert_eq!(ior_engine_opencoder_session_open(std::ptr::null()), 0);
             assert_eq!(ior_engine_opencoder_speaking(std::ptr::null()), 0);
+            assert_eq!(ior_engine_opencoder_duplex_enabled(std::ptr::null()), 0);
+            assert_eq!(ior_engine_opencoder_tts_playing(std::ptr::null()), 0);
             assert_eq!(ior_engine_opencoder_turn_count(std::ptr::null()), 0);
             assert_eq!(ior_engine_opencoder_queued_count(std::ptr::null()), 0);
+            assert_eq!(ior_engine_opencoder_barge_in_count(std::ptr::null()), 0);
             assert_eq!(read(ior_engine_opencoder_session_id(std::ptr::null())), "");
             assert_eq!(
                 read(ior_engine_opencoder_live_transcript(std::ptr::null())),
@@ -228,6 +277,8 @@ mod tests {
                 ""
             );
             assert_eq!(read(ior_engine_opencoder_output_text(std::ptr::null())), "");
+            assert_eq!(read(ior_engine_opencoder_tts_text(std::ptr::null())), "");
+            assert_eq!(read(ior_engine_opencoder_aec_mode(std::ptr::null())), "");
             assert_eq!(read(ior_engine_opencoder_last_error(std::ptr::null())), "");
             assert_eq!(ior_engine_opencoder_start(std::ptr::null_mut()), 0);
             assert_eq!(ior_engine_opencoder_stop(std::ptr::null_mut()), 0);

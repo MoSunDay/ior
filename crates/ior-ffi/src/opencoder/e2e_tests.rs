@@ -95,6 +95,8 @@ pub(super) fn hermetic_oc_engine(
     cfg.opencoder.min_speech_ms = 200;
     cfg.opencoder.vad_threshold = 400;
     cfg.opencoder.notify = false;
+    cfg.opencoder.duplex = false;
+    cfg.tts.enabled = false;
     let mut engine = engine_state::new_engine_with_user_config(cfg, Dictionary::builtin(), None);
     ior_voice::set_host_capture(&mut engine.voice, true);
     opencoder::set_host_capture(&mut engine.opencoder, true);

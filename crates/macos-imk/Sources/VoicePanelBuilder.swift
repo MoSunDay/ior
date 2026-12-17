@@ -70,11 +70,16 @@ enum VoicePanelBuilder {
         let hk = hkRaw.isEmpty ? "ctrl+k" : hkRaw
         let sessionOpen = ior_engine_opencoder_session_open(raw) != 0
         let speaking = ior_engine_opencoder_speaking(raw) != 0
+        let duplexEnabled = ior_engine_opencoder_duplex_enabled(raw) != 0
+        let ttsPlaying = ior_engine_opencoder_tts_playing(raw) != 0
         let turns = ior_engine_opencoder_turn_count(raw)
         let queued = ior_engine_opencoder_queued_count(raw)
+        let _ = ior_engine_opencoder_barge_in_count(raw)
+        let _ = copyCString(ior_engine_opencoder_aec_mode(raw))
         let live = normalizeInline(copyCString(ior_engine_opencoder_live_transcript(raw)))
         let cmd = normalizeInline(copyCString(ior_engine_opencoder_command_text(raw)))
         let output = normalizeInline(copyCString(ior_engine_opencoder_output_text(raw)))
+        let ttsText = normalizeInline(copyCString(ior_engine_opencoder_tts_text(raw)))
         let err = normalizeInline(copyCString(ior_engine_opencoder_last_error(raw)))
 
         var badge = ""
@@ -84,15 +89,29 @@ enum VoicePanelBuilder {
                 badge = "OpenCoder·说话中"
                 hint = " · Enter 立即发送 · Esc 中断 · \(hk) 退出"
             } else {
-                badge = turns > 0 ? "OpenCoder #\(turns)·监听中" : "OpenCoder·监听中"
-                hint = " · 说话自动执行 · \(hk) 退出"
+                let suffix = duplexEnabled ? "·全双工监听" : "·监听中"
+                badge = turns > 0 ? "OpenCoder #\(turns)\(suffix)" : "OpenCoder\(suffix)"
+                hint = duplexEnabled ? " · 说话自动对话 · \(hk) 退出" : " · 说话自动执行 · \(hk) 退出"
+            }
+        } else if ocState == UInt32(IOR_OPENCODER_STATE_SPEAKING) {
+            if speaking {
+                badge = "OpenCoder·打断听写中"
+                hint = " · Enter 立即发送 · Esc 中断 · \(hk) 退出"
+            } else {
+                badge = "OpenCoder·播报中(全双工)"
+                hint = " · 说话即打断 · Esc 静音 · \(hk) 退出"
             }
         } else if ocState == UInt32(IOR_OPENCODER_STATE_TRANSCRIBING) {
             badge = "OpenCoder·识别中…"
             hint = " · Esc 中断 · \(hk) 退出"
         } else if ocState == UInt32(IOR_OPENCODER_STATE_RUNNING) {
-            badge = queued > 0 ? "OpenCoder·执行中(+\(queued))…" : "OpenCoder·执行中…"
-            hint = " · Esc 中断 · \(hk) 退出"
+            if ttsPlaying {
+                badge = "OpenCoder·执行/播报中…"
+                hint = " · 说话即打断 · Esc 中断 · \(hk) 退出"
+            } else {
+                badge = queued > 0 ? "OpenCoder·执行中(+\(queued))…" : "OpenCoder·执行中…"
+                hint = " · Esc 中断 · \(hk) 退出"
+            }
         } else if sessionOpen {
             badge = "OpenCoder·出错"
             hint = " · 继续说话重试 · Esc 清除 · \(hk) 退出"
@@ -104,9 +123,12 @@ enum VoicePanelBuilder {
         var rows: [VoiceRow] = []
         if !live.isEmpty { rows.append(VoiceRow(label: "听写：", body: live)) }
         if !cmd.isEmpty { rows.append(VoiceRow(label: "指令：", body: cmd)) }
+        if !ttsText.isEmpty && ocState != UInt32(IOR_OPENCODER_STATE_ERROR) {
+            rows.append(VoiceRow(label: "播报：", body: ttsText))
+        }
         if ocState == UInt32(IOR_OPENCODER_STATE_ERROR) {
             rows.append(VoiceRow(label: "错误：", body: err.isEmpty ? "failed" : err))
-        } else if !output.isEmpty {
+        } else if !output.isEmpty && output != ttsText {
             let label = ocState == UInt32(IOR_OPENCODER_STATE_RUNNING) ? "执行：" : "回复："
             rows.append(VoiceRow(label: label, body: output))
         }

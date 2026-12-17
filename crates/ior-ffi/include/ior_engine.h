@@ -37,6 +37,7 @@ typedef struct IorEngineC IorEngineC;
 #define IOR_OPENCODER_STATE_TRANSCRIBING 2u
 #define IOR_OPENCODER_STATE_RUNNING 3u
 #define IOR_OPENCODER_STATE_ERROR 4u
+#define IOR_OPENCODER_STATE_SPEAKING 5u
 
 // Canonical modifier bitmask shared by Linux fcitx5 and macOS KeyTranslator.
 #define IOR_MOD_SHIFT 0x0001u
@@ -117,12 +118,17 @@ const char* ior_engine_opencoder_hotkey_name(const IorEngineC* engine);
 uint32_t ior_engine_opencoder_state(const IorEngineC* engine);
 uint32_t ior_engine_opencoder_session_open(const IorEngineC* engine);
 uint32_t ior_engine_opencoder_speaking(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_duplex_enabled(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_tts_playing(const IorEngineC* engine);
 uint32_t ior_engine_opencoder_turn_count(const IorEngineC* engine);
 uint32_t ior_engine_opencoder_queued_count(const IorEngineC* engine);
+uint32_t ior_engine_opencoder_barge_in_count(const IorEngineC* engine);
 const char* ior_engine_opencoder_session_id(const IorEngineC* engine);
 const char* ior_engine_opencoder_live_transcript(const IorEngineC* engine);
 const char* ior_engine_opencoder_command_text(const IorEngineC* engine);
 const char* ior_engine_opencoder_output_text(const IorEngineC* engine);
+const char* ior_engine_opencoder_tts_text(const IorEngineC* engine);
+const char* ior_engine_opencoder_aec_mode(const IorEngineC* engine);
 const char* ior_engine_opencoder_last_error(const IorEngineC* engine);
 uint32_t ior_engine_opencoder_start(IorEngineC* engine);
 uint32_t ior_engine_opencoder_stop(IorEngineC* engine);

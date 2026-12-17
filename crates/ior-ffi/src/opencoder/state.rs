@@ -3,20 +3,27 @@
 use std::ffi::CString;
 
 use super::signals::OcEvent;
-use super::{STATE_ERROR, STATE_IDLE, STATE_LISTENING, STATE_RUNNING, STATE_TRANSCRIBING};
+use super::{
+    STATE_ERROR, STATE_IDLE, STATE_LISTENING, STATE_RUNNING, STATE_SPEAKING, STATE_TRANSCRIBING,
+};
 
 /// C-string display snapshot owned by [`super::OpencoderRuntime`].
 pub struct OcView {
     pub phase: u32,
     pub session_open: bool,
     pub speaking: bool,
+    pub duplex_enabled: bool,
+    pub tts_playing: bool,
     pub turn_count: u32,
     pub queued_count: u32,
+    pub barge_in_count: u32,
     pub session_id: CString,
     pub live_transcript: CString,
     pub command: CString,
     pub output: CString,
     pub progress: CString,
+    pub tts_text: CString,
+    pub aec_mode: CString,
     pub last_error: CString,
 }
 
@@ -25,32 +32,46 @@ pub fn new_view() -> OcView {
         phase: STATE_IDLE,
         session_open: false,
         speaking: false,
+        duplex_enabled: false,
+        tts_playing: false,
         turn_count: 0,
         queued_count: 0,
+        barge_in_count: 0,
         session_id: empty_cstring(),
         live_transcript: empty_cstring(),
         command: empty_cstring(),
         output: empty_cstring(),
         progress: empty_cstring(),
+        tts_text: empty_cstring(),
+        aec_mode: empty_cstring(),
         last_error: empty_cstring(),
     }
 }
 
 pub fn clear_view(view: &mut OcView) {
     view.speaking = false;
+    view.duplex_enabled = false;
+    view.tts_playing = false;
     view.turn_count = 0;
     view.queued_count = 0;
+    view.barge_in_count = 0;
     view.session_id = empty_cstring();
     view.live_transcript = empty_cstring();
     view.command = empty_cstring();
     view.output = empty_cstring();
     view.progress = empty_cstring();
+    view.tts_text = empty_cstring();
+    view.aec_mode = empty_cstring();
     view.last_error = empty_cstring();
 }
 
 /// Applies one non-fatal worker event to `view`; returns `true` if UI changed.
 pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
     match ev {
+        OcEvent::AecReady(mode) => {
+            view.aec_mode = to_cstring(&mode);
+            true
+        }
         OcEvent::Speaking(flag) => {
             let prev = view.speaking;
             view.speaking = flag;
@@ -89,12 +110,16 @@ pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
             view.live_transcript = empty_cstring();
             view.output = empty_cstring();
             view.progress = empty_cstring();
+            view.tts_text = empty_cstring();
+            view.tts_playing = false;
             view.last_error = empty_cstring();
             view.phase = STATE_RUNNING;
             true
         }
         OcEvent::Steering { command } => {
             view.output = empty_cstring();
+            view.tts_text = empty_cstring();
+            view.tts_playing = false;
             view.progress = to_cstring(&format!("强制补充(steer)：{command}"));
             view.last_error = empty_cstring();
             view.phase = STATE_RUNNING;
@@ -106,6 +131,32 @@ pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
         }
         OcEvent::RunOutput(text) => {
             view.output = to_cstring(&text);
+            true
+        }
+        OcEvent::TtsSpeaking { active, text } => {
+            let prev_playing = view.tts_playing;
+            view.tts_playing = active;
+            if active {
+                view.tts_text = to_cstring(&text);
+                if view.phase == STATE_LISTENING {
+                    view.phase = STATE_SPEAKING;
+                }
+                true
+            } else {
+                view.tts_text = empty_cstring();
+                if view.phase == STATE_SPEAKING {
+                    view.phase = STATE_LISTENING;
+                }
+                prev_playing || view.phase == STATE_LISTENING
+            }
+        }
+        OcEvent::BargeIn { count } => {
+            view.barge_in_count = count;
+            view.tts_playing = false;
+            view.tts_text = empty_cstring();
+            if view.phase == STATE_SPEAKING {
+                view.phase = STATE_LISTENING;
+            }
             true
         }
         OcEvent::TurnDone {
@@ -122,11 +173,17 @@ pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
             view.output = to_cstring(&reply);
             view.progress = empty_cstring();
             view.last_error = empty_cstring();
-            view.phase = STATE_LISTENING;
+            view.phase = if view.tts_playing {
+                STATE_SPEAKING
+            } else {
+                STATE_LISTENING
+            };
             true
         }
         OcEvent::TurnCancelled => {
             view.progress = empty_cstring();
+            view.tts_playing = false;
+            view.tts_text = empty_cstring();
             view.last_error = empty_cstring();
             view.output = to_cstring("已中断当前指令，继续监听…");
             view.phase = STATE_LISTENING;
@@ -142,13 +199,19 @@ pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
                 view.command = to_cstring(&command);
             }
             view.progress = empty_cstring();
+            view.tts_playing = false;
+            view.tts_text = empty_cstring();
             view.last_error = to_cstring(&error);
             view.phase = STATE_ERROR;
             true
         }
         OcEvent::IdleListening => {
             if view.session_open {
-                view.phase = STATE_LISTENING;
+                view.phase = if view.tts_playing {
+                    STATE_SPEAKING
+                } else {
+                    STATE_LISTENING
+                };
                 return true;
             }
             false
@@ -189,6 +252,14 @@ pub fn output_text(view: &OcView) -> &str {
     }
 }
 
+pub fn tts_text(view: &OcView) -> &str {
+    view.tts_text.to_str().unwrap_or("")
+}
+
+pub fn aec_mode(view: &OcView) -> &str {
+    view.aec_mode.to_str().unwrap_or("")
+}
+
 pub fn last_error(view: &OcView) -> &str {
     view.last_error.to_str().unwrap_or("")
 }
@@ -197,7 +268,9 @@ pub fn last_error(view: &OcView) -> &str {
 pub fn mark_fatal_error(view: &mut OcView, msg: &str) {
     view.session_open = false;
     view.speaking = false;
+    view.tts_playing = false;
     view.queued_count = 0;
+    view.tts_text = empty_cstring();
     view.last_error = to_cstring(msg);
     view.phase = STATE_ERROR;
 }
@@ -205,9 +278,11 @@ pub fn mark_fatal_error(view: &mut OcView, msg: &str) {
 /// Resets in-progress turn buffers on `Esc` while keeping `session_id` & session open.
 pub fn reset_turn_view(view: &mut OcView) {
     view.speaking = false;
+    view.tts_playing = false;
     view.queued_count = 0;
     view.live_transcript = empty_cstring();
     view.progress = empty_cstring();
+    view.tts_text = empty_cstring();
     view.last_error = empty_cstring();
     view.phase = STATE_LISTENING;
 }

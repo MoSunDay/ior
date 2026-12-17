@@ -1,17 +1,19 @@
-//! Continuous OpenCoder CLI voice-control runtime (`ctrl+k`).
+//! Continuous OpenCoder CLI full-duplex voice-control runtime (`ctrl+k`).
 //!
-//! Pressing `ctrl+k` opens a continuous hands-free voice session bound to one
-//! persistent OpenCoder CLI session (`-s <session_id>`). Spoken commands are
-//! automatically segmented by VAD trailing silence (or flushed early via
-//! `Enter`), transcribed via the shared ASR + personal lexicon pipeline, and
-//! dispatched directly to `opencoder run` without committing into any text box.
-//! Pressing `Esc` cancels only the active utterance/command while keeping the
-//! OpenCoder session context intact; pressing `ctrl+k` again stops capture,
-//! kills any running `opencoder` task, and resets the session context to idle.
+//! Pressing `ctrl+k` opens a hands-free full-duplex voice session bound to one
+//! persistent OpenCoder CLI session (`-s <session_id>`):
+//! - Continuous mic capture + dual-layer AEC (PipeWire WebRTC + software NLMS)
+//!   + VAD segmentation + live ASR preview (`ior-oc-capture`);
+//! - Concurrent final ASR + personal lexicon correction + echo-text guard
+//!   (`ior-oc-asr`);
+//! - Streaming `opencoder run` execution + preemptive `steer` (`ior-oc-exec`);
+//! - Incremental sentence-chunked TTS synthesis + 20 ms interruptible playback
+//!   with soft ducking and sub-20 ms human barge-in (`ior-oc-tts`).
 
 pub mod asr_stage;
 pub mod capture_loop;
 pub mod desktop_ctx;
+pub mod echo_guard;
 pub mod exec_loop;
 pub mod live_preview;
 pub mod notify;
@@ -21,11 +23,13 @@ pub mod runner;
 pub mod settings;
 pub mod signals;
 pub mod state;
+pub mod tts_stage;
 
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use voice::echo_ref::{self, EchoRefBuffer};
 use voice::pcm_stream::{self, PcmFeed, PcmReader};
 
 use crate::voice::VoiceSettings;
@@ -39,6 +43,7 @@ pub const STATE_LISTENING: u32 = 1;
 pub const STATE_TRANSCRIBING: u32 = 2;
 pub const STATE_RUNNING: u32 = 3;
 pub const STATE_ERROR: u32 = 4;
+pub const STATE_SPEAKING: u32 = 5;
 
 /// Live OpenCoder voice-control runtime owned by [`crate::engine_state::IorEngine`].
 pub struct OpencoderRuntime {
@@ -51,6 +56,7 @@ pub struct OpencoderRuntime {
     zombies: Vec<JoinHandle<()>>,
     host_capture_enabled: bool,
     pcm_feed: Mutex<Option<PcmFeed>>,
+    echo_ref: Option<Arc<EchoRefBuffer>>,
 }
 
 /// Initializes an idle [`OpencoderRuntime`] with frozen settings.
@@ -65,6 +71,7 @@ pub fn new_runtime(settings: OpencoderSettings) -> OpencoderRuntime {
         zombies: Vec::new(),
         host_capture_enabled: false,
         pcm_feed: Mutex::new(None),
+        echo_ref: None,
     }
 }
 
@@ -98,12 +105,28 @@ pub fn is_speaking(runtime: &OpencoderRuntime) -> bool {
     runtime.view.speaking
 }
 
+pub fn is_duplex_enabled(runtime: &OpencoderRuntime) -> bool {
+    if runtime.view.session_open {
+        runtime.view.duplex_enabled
+    } else {
+        settings::duplex_active(&runtime.settings)
+    }
+}
+
+pub fn is_tts_playing(runtime: &OpencoderRuntime) -> bool {
+    runtime.view.tts_playing
+}
+
 pub fn turn_count(runtime: &OpencoderRuntime) -> u32 {
     runtime.view.turn_count
 }
 
 pub fn queued_count(runtime: &OpencoderRuntime) -> u32 {
     runtime.view.queued_count
+}
+
+pub fn barge_in_count(runtime: &OpencoderRuntime) -> u32 {
+    runtime.view.barge_in_count
 }
 
 pub fn hotkey_label(runtime: &OpencoderRuntime) -> &str {
@@ -126,8 +149,22 @@ pub fn output_text(runtime: &OpencoderRuntime) -> &str {
     state::output_text(&runtime.view)
 }
 
+pub fn tts_text(runtime: &OpencoderRuntime) -> &str {
+    state::tts_text(&runtime.view)
+}
+
+pub fn aec_mode(runtime: &OpencoderRuntime) -> &str {
+    state::aec_mode(&runtime.view)
+}
+
 pub fn last_error(runtime: &OpencoderRuntime) -> &str {
     state::last_error(&runtime.view)
+}
+
+/// Exposes the active far-end echo reference buffer (for deterministic duplex tests).
+#[cfg(test)]
+pub(crate) fn echo_ref(runtime: &OpencoderRuntime) -> Option<Arc<EchoRefBuffer>> {
+    runtime.echo_ref.as_ref().map(Arc::clone)
 }
 
 /// Enables/disables native host PCM capture (macOS `AVAudioEngine`).
@@ -177,6 +214,7 @@ pub fn start(runtime: &mut OpencoderRuntime, voice_settings: &VoiceSettings) -> 
     state::clear_view(&mut runtime.view);
 
     let signals = Arc::new(signals::new_signals());
+    let shared_echo_ref = Arc::new(echo_ref::new_echo_ref(voice_settings.sample_rate));
     let (event_tx, event_rx) = mpsc::channel();
     let (utt_tx, utt_rx) = mpsc::channel();
     let host_reader = uses_host_capture(runtime, &voice_settings.capture_command)
@@ -186,10 +224,19 @@ pub fn start(runtime: &mut OpencoderRuntime, voice_settings: &VoiceSettings) -> 
     let cap_voice = voice_settings.clone();
     let cap_sig = Arc::clone(&signals);
     let cap_ev = event_tx.clone();
+    let cap_ref = Arc::clone(&shared_echo_ref);
     let cap_handle = match std::thread::Builder::new()
         .name("ior-oc-capture".to_string())
         .spawn(move || {
-            capture_loop::run(&cap_oc, &cap_voice, &cap_sig, &cap_ev, utt_tx, host_reader)
+            capture_loop::run(
+                &cap_oc,
+                &cap_voice,
+                &cap_sig,
+                &cap_ev,
+                utt_tx,
+                host_reader,
+                cap_ref,
+            )
         }) {
         Ok(h) => h,
         Err(err) => {
@@ -202,10 +249,19 @@ pub fn start(runtime: &mut OpencoderRuntime, voice_settings: &VoiceSettings) -> 
     let exec_oc = runtime.settings.clone();
     let exec_voice = voice_settings.clone();
     let exec_sig = Arc::clone(&signals);
+    let exec_ref = Arc::clone(&shared_echo_ref);
     let exec_handle = match std::thread::Builder::new()
         .name("ior-oc-exec".to_string())
-        .spawn(move || exec_loop::run(&exec_oc, &exec_voice, &exec_sig, &event_tx, utt_rx))
-    {
+        .spawn(move || {
+            exec_loop::run(
+                &exec_oc,
+                &exec_voice,
+                &exec_sig,
+                &event_tx,
+                utt_rx,
+                exec_ref,
+            )
+        }) {
         Ok(h) => h,
         Err(err) => {
             signals::request_exit(&signals);
@@ -216,26 +272,34 @@ pub fn start(runtime: &mut OpencoderRuntime, voice_settings: &VoiceSettings) -> 
         }
     };
 
+    let duplex_on = settings::duplex_active(&runtime.settings);
     runtime.signals = Some(signals);
     runtime.rx = Some(event_rx);
     runtime.capture_handle = Some(cap_handle);
     runtime.exec_handle = Some(exec_handle);
+    runtime.echo_ref = Some(shared_echo_ref);
     runtime.view.session_open = true;
+    runtime.view.duplex_enabled = duplex_on;
     runtime.view.phase = STATE_LISTENING;
 
     let hk = hotkey_label(runtime).to_string();
-    notify::send(
-        runtime.settings.notify,
-        "OpenCoder 语音控制已开启",
-        &format!("直接说话即可执行，停顿自动提交，再按 {hk} 退出"),
-        3_500,
-        false,
-    );
+    let (title, body) = if duplex_on {
+        (
+            "OpenCoder 语音全双工已开启",
+            format!("直接说话即可对话，播报时开口随时打断，再按 {hk} 退出"),
+        )
+    } else {
+        (
+            "OpenCoder 语音控制已开启",
+            format!("直接说话即可执行，停顿自动提交，再按 {hk} 退出"),
+        )
+    };
+    notify::send(runtime.settings.notify, title, &body, 3_500, false);
     runtime.view.phase
 }
 
-/// Second `ctrl+k` press: stops capture, kills any running `opencoder` task,
-/// clears the OpenCoder session context, and returns cleanly to `STATE_IDLE`.
+/// Second `ctrl+k` press: stops capture, kills any running `opencoder` / TTS
+/// task, clears the OpenCoder session context, and returns cleanly to `STATE_IDLE`.
 pub fn stop(runtime: &mut OpencoderRuntime) -> u32 {
     let was_open = runtime.view.session_open;
     if let Some(sig) = &runtime.signals {
@@ -245,6 +309,7 @@ pub fn stop(runtime: &mut OpencoderRuntime) -> u32 {
     stash_old_handles(runtime);
     runtime.rx = None;
     runtime.signals = None;
+    runtime.echo_ref = None;
     runtime.view.session_open = false;
     state::clear_view(&mut runtime.view);
     runtime.view.phase = STATE_IDLE;
@@ -260,8 +325,8 @@ pub fn stop(runtime: &mut OpencoderRuntime) -> u32 {
     STATE_IDLE
 }
 
-/// `Esc` inside OpenCoder mode: cancels only the active utterance or running
-/// `opencoder` turn while preserving the `Ctrl+K` session & `session_id`.
+/// `Esc` inside OpenCoder mode: cancels only the active utterance, TTS playback,
+/// or running `opencoder` turn while preserving the `Ctrl+K` session & `session_id`.
 /// In fatal error state (session already closed), dismisses the error to idle.
 pub fn cancel_turn(runtime: &mut OpencoderRuntime) -> bool {
     if runtime.view.phase == STATE_IDLE {
@@ -328,6 +393,7 @@ fn stop_as_fatal(runtime: &mut OpencoderRuntime, msg: &str) {
     stash_old_handles(runtime);
     runtime.rx = None;
     runtime.signals = None;
+    runtime.echo_ref = None;
     note_fatal_error(runtime, msg);
 }
 
@@ -385,6 +451,9 @@ impl Drop for OpencoderRuntime {
     }
 }
 
+#[cfg(test)]
+#[path = "duplex_tests.rs"]
+mod duplex_tests;
 #[cfg(test)]
 #[path = "e2e_tests.rs"]
 mod e2e_tests;

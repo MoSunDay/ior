@@ -99,19 +99,33 @@ fn opencoder_panel_lines(engine: &IorEngine, oc_state: u32) -> (String, String) 
     let live = opencoder::live_transcript(&engine.opencoder);
     let cmd = opencoder::command_text(&engine.opencoder);
     let out = opencoder::output_text(&engine.opencoder);
+    let tts = opencoder::tts_text(&engine.opencoder);
     let line = if !live.is_empty() {
         live.to_string()
+    } else if !tts.is_empty() {
+        tts.to_string()
     } else if !out.is_empty() {
         out.to_string()
     } else {
         cmd.to_string()
     };
+    let duplex = opencoder::is_duplex_enabled(&engine.opencoder);
     let aux = match oc_state {
         opencoder::STATE_TRANSCRIBING => format!("OpenCoder 识别中… · Esc 中断 · {hk} 退出"),
+        opencoder::STATE_RUNNING if opencoder::is_tts_playing(&engine.opencoder) => {
+            format!("OpenCoder 执行/播报中… · 说话即打断 · Esc 中断 · {hk} 退出")
+        }
         opencoder::STATE_RUNNING => format!("OpenCoder 执行中… · Esc 中断 · {hk} 退出"),
+        opencoder::STATE_SPEAKING if opencoder::is_speaking(&engine.opencoder) => {
+            format!("OpenCoder 打断听写中 · Enter 立即发送 · Esc 中断 · {hk} 退出")
+        }
+        opencoder::STATE_SPEAKING => {
+            format!("OpenCoder 播报中(全双工) · 说话即打断 · Esc 静音 · {hk} 退出")
+        }
         _ if opencoder::is_speaking(&engine.opencoder) => {
             format!("OpenCoder 说话中 · Enter 立即发送 · Esc 中断 · {hk} 退出")
         }
+        _ if duplex => format!("OpenCoder 全双工监听 · 说话自动对话 · {hk} 退出"),
         _ => format!("OpenCoder 监听中 · 说话自动执行 · {hk} 退出"),
     };
     (line, aux)

@@ -351,6 +351,55 @@ else
     fail "fcitx5 not running"
 fi
 
+# --- layer 5b: full-duplex TTS & AEC readiness -----------------------------
+section "5b full-duplex (TTS / playback / AEC / C ABI)"
+if [ "$OS_NAME" = "Linux" ]; then
+    if [ -f /usr/lib/x86_64-linux-gnu/pipewire-0.3/libpipewire-module-echo-cancel.so ] \
+        || [ -f /usr/lib/aarch64-linux-gnu/pipewire-0.3/libpipewire-module-echo-cancel.so ] \
+        || [ -f /usr/lib64/pipewire-0.3/libpipewire-module-echo-cancel.so ] \
+        || [ -f /usr/lib/pipewire-0.3/libpipewire-module-echo-cancel.so ]; then
+        ok "PipeWire module-echo-cancel present"
+    else
+        warn "PipeWire module-echo-cancel not found (full-duplex degrades to pure-Rust software NLMS AEC)"
+    fi
+    if [ -f /usr/lib/x86_64-linux-gnu/spa-0.2/aec/libspa-aec-webrtc.so ] \
+        || [ -f /usr/lib/aarch64-linux-gnu/spa-0.2/aec/libspa-aec-webrtc.so ] \
+        || [ -f /usr/lib64/spa-0.2/aec/libspa-aec-webrtc.so ] \
+        || [ -f /usr/lib/spa-0.2/aec/libspa-aec-webrtc.so ]; then
+        ok "PipeWire SPA WebRTC AEC plugin present"
+    else
+        warn "PipeWire libspa-aec-webrtc.so not found (using software NLMS AEC)"
+    fi
+    if command -v pw-play >/dev/null 2>&1 || command -v paplay >/dev/null 2>&1 || command -v aplay >/dev/null 2>&1; then
+        ok "audio playback CLI present ($(command -v pw-play || command -v paplay || command -v aplay))"
+    else
+        warn "no Linux audio playback CLI (pw-play/paplay/aplay) on PATH"
+    fi
+fi
+TTS_FOUND=""
+for bin in sherpa-onnx-offline-tts piper espeak-ng espeak say; do
+    if command -v "$bin" >/dev/null 2>&1; then
+        TTS_FOUND="${TTS_FOUND:+$TTS_FOUND, }$bin"
+    fi
+done
+if [ -n "$TTS_FOUND" ]; then
+    ok "local TTS backend(s) on PATH: $TTS_FOUND"
+else
+    warn "no local TTS CLI on PATH (configure [tts].endpoint or install espeak-ng/piper/sherpa-onnx)"
+fi
+if [ -f "$CDYLIB" ]; then
+    dup_syms=0
+    for sym in ior_engine_opencoder_duplex_enabled ior_engine_opencoder_tts_playing \
+               ior_engine_opencoder_barge_in_count ior_engine_opencoder_aec_mode \
+               ior_engine_opencoder_tts_text; do
+        if nm -D --defined-only "$CDYLIB" 2>/dev/null | grep -qw "$sym"; then
+            dup_syms=$((dup_syms + 1))
+        fi
+    done
+    [ "$dup_syms" -eq 5 ] && ok "full-duplex C ABI v3 symbols present in $CDYLIB (5/5)" \
+        || warn "only $dup_syms/5 full-duplex C ABI symbols in $CDYLIB (rebuild release ior-ffi)"
+fi
+
 # --- layer 6: host-direct C ABI (opt-in) ----------------------------------
 if [ "${1:-}" = "--full" ]; then
     section "6 cabi (host-direct driver, real transcription)"

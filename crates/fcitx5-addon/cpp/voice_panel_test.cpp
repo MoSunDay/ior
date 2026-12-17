@@ -311,6 +311,32 @@ void testOpencoderPanelLayouts() {
                flatten(fatal.rows[0]) == "错误：opencoder CLI not found",
            "oc_fatal_row",
            fatal.rows.empty() ? "<empty>" : flatten(fatal.rows[0]));
+
+    // Full-duplex speaking & barge-in panel states.
+    ior::OpencoderPanelInput dup;
+    dup.state = ior::kOpencoderStateSpeaking;
+    dup.sessionOpen = true;
+    dup.duplexEnabled = true;
+    dup.ttsPlaying = true;
+    dup.hotkeyName = "ctrl+k";
+    dup.command = "查一下天气";
+    dup.ttsText = "今天北京晴朗。";
+    dup.output = "今天北京晴朗。微风。";
+    const auto ttsPanel = ior::buildOpencoderPanelLayout(dup);
+    expect(flatten(ttsPanel.header) ==
+               "OpenCoder·播报中(全双工) · 说话即打断 · Esc 静音 · ctrl+k 退出",
+           "oc_duplex_speaking_header", flatten(ttsPanel.header));
+    expect(ttsPanel.rows.size() == 3 &&
+               flatten(ttsPanel.rows[1]) == "播报：今天北京晴朗。",
+           "oc_duplex_speaking_tts_row",
+           ttsPanel.rows.size() < 2 ? "<missing>" : flatten(ttsPanel.rows[1]));
+
+    dup.speaking = true;
+    dup.liveTranscript = "不用了改查上海";
+    const auto barge = ior::buildOpencoderPanelLayout(dup);
+    expect(flatten(barge.header) ==
+               "OpenCoder·打断听写中 · Enter 立即发送 · Esc 中断 · ctrl+k 退出",
+           "oc_duplex_barge_header", flatten(barge.header));
 }
 
 } // namespace
