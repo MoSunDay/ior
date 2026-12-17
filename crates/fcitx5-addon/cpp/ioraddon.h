@@ -14,6 +14,7 @@
 #include <fcitx/addonfactory.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputmethodengine.h>
+#include <fcitx/instance.h>
 #include <fcitx/text.h>
 
 #include <cstdint>
@@ -43,6 +44,8 @@ public:
                fcitx::InputContextEvent& event) override;
     void activate(const fcitx::InputMethodEntry& entry,
                   fcitx::InputContextEvent& event) override;
+    void deactivate(const fcitx::InputMethodEntry& entry,
+                    fcitx::InputContextEvent& event) override;
 
     // fcitx5 Configuration UI (config_ui.cpp): exposes [asr] and [llm] model
     // URL / model name / API key / editable built-in polish prompt, persists to
@@ -57,6 +60,8 @@ public:
 private:
     void syncConfigFromEngine();
     void refreshVoicePollTimer();
+    void clearPanelOn(fcitx::InputContext* ic);
+    void clearAllOwnedPanels();
     void updateUI(fcitx::InputContext& ic);
     void armHintTimer(fcitx::InputContext& ic, uint64_t usec);
     void armVoiceErrorTimer(fcitx::InputContext& ic);
@@ -68,6 +73,10 @@ private:
     IorEngineC* raw_;
     IorConfig config_;
     fcitx::TrackableObjectReference<fcitx::InputContext> lastIc_;
+    // Single active popup owner IC across X11/Wayland classicui backends:
+    // switching focus or hiding must clear any previous IC's InputPanel so
+    // stale X11 popups never stay frozen when focus moves to Wayland.
+    fcitx::TrackableObjectReference<fcitx::InputContext> panelOwnerIc_;
     // Last formatted voice panel layout painted and its target IC: skip
     // classicui X11 clear+paint cycles when the rendered layout is unchanged.
     ior::VoicePanelLayout voiceLayout_;
@@ -84,6 +93,8 @@ private:
     std::unique_ptr<fcitx::EventSourceTime> repeatHeartbeatEvent_;
     std::unique_ptr<fcitx::EventSourceTime> modeHintEvent_;
     std::unique_ptr<fcitx::EventSourceTime> voiceErrorEvent_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> focusOutHandler_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>> focusInHandler_;
     std::unique_ptr<fcitx::SimpleAction> widthAction_;
     std::unique_ptr<fcitx::SimpleAction> deleteAction_;
     std::unique_ptr<fcitx::SimpleAction> pinAction_;

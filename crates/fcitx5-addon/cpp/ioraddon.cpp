@@ -9,6 +9,7 @@
 #include <fcitx/addonmanager.h>
 #include <fcitx/event.h>
 #include <fcitx/inputcontext.h>
+#include <fcitx/inputcontextmanager.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <fcitx/statusarea.h>
@@ -160,6 +161,43 @@ IorEngine::IorEngine(fcitx::Instance* instance, fcitx::EventLoop* eventLoop)
             [](fcitx::InputContext*) { launchSettingsApp(); });
         settingsAction_->registerAction("ior-settings",
                                         &instance_->userInterfaceManager());
+
+        // Clear any popup owned by an IC the instant it loses focus (critical
+        // across X11/XWayland <-> Wayland switches where fcitx5 classicui
+        // maintains separate popup windows per display backend).
+        focusOutHandler_ = instance_->watchEvent(
+            fcitx::EventType::InputContextFocusOut,
+            fcitx::EventWatcherPhase::Default, [this](fcitx::Event& event) {
+                auto& icEvent = static_cast<fcitx::InputContextEvent&>(event);
+                auto* ic = icEvent.inputContext();
+                if (ic == nullptr) {
+                    return;
+                }
+                if (panelOwnerIc_.get() == ic ||
+                    (instance_->inputMethodEngine(ic) == this &&
+                     !ic->inputPanel().empty())) {
+                    clearPanelOn(ic);
+                }
+            });
+
+        focusInHandler_ = instance_->watchEvent(
+            fcitx::EventType::InputContextFocusIn,
+            fcitx::EventWatcherPhase::PostInputMethod,
+            [this](fcitx::Event& event) {
+                if (raw_ == nullptr || instance_ == nullptr) {
+                    return;
+                }
+                auto& icEvent = static_cast<fcitx::InputContextEvent&>(event);
+                auto* ic = icEvent.inputContext();
+                if (ic == nullptr || instance_->inputMethodEngine(ic) != this) {
+                    return;
+                }
+                lastIc_ = ic->watch();
+                if (ior_engine_opencoder_state(raw_) !=
+                    IOR_OPENCODER_STATE_IDLE) {
+                    updateUI(*ic);
+                }
+            });
     }
 
     ior::initWaylandCommit(waylandCommit_, instance_);
@@ -302,11 +340,22 @@ void IorEngine::activate(const fcitx::InputMethodEntry& /*entry*/,
         ic->statusArea().addAction(fcitx::StatusGroup::InputMethod,
                                    settingsAction_.get());
     }
-    // Carry an active OpenCoder voice-control panel across window switches.
+    // Carry an active OpenCoder voice-control panel across window switches,
+    // clearing any previous IC's popup first so X11 and Wayland popups never
+    // coexist or freeze on an unfocused client.
+    if (auto* prev = panelOwnerIc_.get(); prev != nullptr && prev != ic) {
+        clearPanelOn(prev);
+    }
     if (raw_ != nullptr &&
         ior_engine_opencoder_state(raw_) != IOR_OPENCODER_STATE_IDLE) {
         updateUI(*ic);
     }
+}
+
+void IorEngine::deactivate(const fcitx::InputMethodEntry& entry,
+                           fcitx::InputContextEvent& event) {
+    clearPanelOn(event.inputContext());
+    reset(entry, event);
 }
 
 void IorEngine::reset(const fcitx::InputMethodEntry& /*entry*/,
@@ -319,7 +368,16 @@ void IorEngine::reset(const fcitx::InputMethodEntry& /*entry*/,
     ior::resetRepeatGuard(repeatGuard_);
     disarmRepeatHeartbeat();
     consumedKeycodes_.clear();
-    applyActions(ic, ior_host_reset(raw_));
+    uint32_t actions = ior_host_reset(raw_);
+    // When OpenCoder stays active across a window switch, `ior_host_reset`
+    // keeps `panel_visible = true`; never re-paint the OpenCoder popup on the
+    // leaving/resetting IC — hide it immediately so the newly focused IC owns
+    // the sole popup.
+    if (ior_engine_opencoder_state(raw_) != IOR_OPENCODER_STATE_IDLE) {
+        actions &= ~IOR_HOST_ACT_UPDATE_UI;
+        clearPanelOn(ic);
+    }
+    applyActions(ic, actions);
 }
 
 void IorEngine::armRepeatHeartbeat() {
@@ -381,11 +439,60 @@ void IorEngine::scheduleUserdbSave() {
     }
 }
 
+void IorEngine::clearPanelOn(fcitx::InputContext* ic) {
+    if (ic == nullptr) {
+        return;
+    }
+    if (panelOwnerIc_.get() == ic) {
+        panelOwnerIc_.unwatch();
+    }
+    if (voiceLayoutIc_.get() == ic) {
+        voiceLayoutIc_.unwatch();
+        hasVoiceLayout_ = false;
+    }
+    ic->inputPanel().reset();
+    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+}
+
+void IorEngine::clearAllOwnedPanels() {
+    hasVoiceLayout_ = false;
+    voiceLayoutIc_.unwatch();
+    if (auto* owner = panelOwnerIc_.get(); owner != nullptr) {
+        clearPanelOn(owner);
+    }
+    panelOwnerIc_.unwatch();
+    if (instance_ == nullptr) {
+        return;
+    }
+    instance_->inputContextManager().foreach([this](fcitx::InputContext* ic) {
+        if (ic != nullptr && !ic->inputPanel().empty() &&
+            instance_->inputMethodEngine(ic) == this) {
+            clearPanelOn(ic);
+        }
+        return true;
+    });
+}
+
 void IorEngine::pollVoice() {
     if (raw_ == nullptr) {
         return;
     }
-    applyActions(lastIc_.get(), ior_host_poll_voice(raw_));
+    fcitx::InputContext* ic = nullptr;
+    if (instance_ != nullptr) {
+        if (auto* focused =
+                instance_->inputContextManager().lastFocusedInputContext();
+            focused != nullptr && focused->hasFocus() &&
+            instance_->inputMethodEngine(focused) == this) {
+            ic = focused;
+            lastIc_ = focused->watch();
+        }
+    }
+    if (ic == nullptr) {
+        if (auto* prev = lastIc_.get(); prev != nullptr && prev->hasFocus()) {
+            ic = prev;
+        }
+    }
+    applyActions(ic, ior_host_poll_voice(raw_));
 }
 
 void IorEngine::applyActions(fcitx::InputContext* ic, uint32_t actions) {
@@ -424,8 +531,13 @@ void IorEngine::applyActions(fcitx::InputContext* ic, uint32_t actions) {
             }
         }
     }
-    if ((actions & IOR_HOST_ACT_UPDATE_UI) != 0u && ic != nullptr) {
-        updateUI(*ic);
+    if ((actions & IOR_HOST_ACT_UPDATE_UI) != 0u) {
+        if (ior_host_panel_visible(raw_) == 0u) {
+            clearPanelOn(ic);
+            clearAllOwnedPanels();
+        } else if (ic != nullptr) {
+            updateUI(*ic);
+        }
     }
     if ((actions & IOR_HOST_ACT_HINT_TIMER) != 0u && ic != nullptr) {
         const uint64_t ms = ior_host_hint_duration_ms(raw_);
@@ -444,11 +556,13 @@ void IorEngine::applyActions(fcitx::InputContext* ic, uint32_t actions) {
 }
 
 void IorEngine::updateUI(fcitx::InputContext& ic) {
+    if (auto* prev = panelOwnerIc_.get(); prev != nullptr && prev != &ic) {
+        clearPanelOn(prev);
+    }
     auto& panel = ic.inputPanel();
     if (ior_host_panel_visible(raw_) == 0u) {
-        hasVoiceLayout_ = false;
-        panel.reset();
-        ic.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        clearPanelOn(&ic);
+        clearAllOwnedPanels();
         return;
     }
 
@@ -469,6 +583,7 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
         const auto layout = ior::buildOpencoderPanelLayout(in);
         if (hasVoiceLayout_ && voiceLayoutIc_.get() == &ic &&
             layout == voiceLayout_) {
+            panelOwnerIc_ = ic.watch();
             return;
         }
         panel.setPreedit(fcitx::Text());
@@ -490,6 +605,7 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
         }
         voiceLayout_ = layout;
         voiceLayoutIc_ = ic.watch();
+        panelOwnerIc_ = ic.watch();
         hasVoiceLayout_ = true;
         ic.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
         return;
@@ -512,6 +628,7 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
         const auto layout = ior::buildVoicePanelLayout(in);
         if (hasVoiceLayout_ && voiceLayoutIc_.get() == &ic &&
             layout == voiceLayout_) {
+            panelOwnerIc_ = ic.watch();
             return; // identical rendered panel: skip X11 clear+paint cycle
         }
         panel.setPreedit(fcitx::Text());
@@ -533,12 +650,14 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
         }
         voiceLayout_ = layout;
         voiceLayoutIc_ = ic.watch();
+        panelOwnerIc_ = ic.watch();
         hasVoiceLayout_ = true;
         ic.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
         return;
     }
 
     hasVoiceLayout_ = false;
+    panelOwnerIc_ = ic.watch();
 
     // Copy all FFI strings before calling any other `ior_*` symbol.
     const std::string preedit = ior_host_panel_preedit(raw_);

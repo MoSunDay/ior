@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### fix(fcitx5)：修复 X11/Wayland 跨窗口切换后 OpenCoder「执行中…」浮窗残留无法关闭的问题（2026-12-17）
+
+- **根因**：`fcitx5 classicui` 对 X11/XWayland（如微信）与 Wayland（如 `terminator-rust`）分别维护独立浮窗。此前 `IorEngine::reset()` 在 OpenCoder 活跃期间仍对失焦的旧 IC 重绘面板，且未跟踪单面板属主 IC 或清理其他 IC，导致焦点从 X11 窗口切回 Wayland 并退出 `Ctrl+K` 后，X11 侧 `"Fcitx5 Input Window"` 仍滞留 `IsViewable` 无法关闭。
+- **修复（`crates/fcitx5-addon/cpp/ioraddon.{h,cpp}`）**：
+  - 引入单面板属主跟踪 `panelOwnerIc_` 与 `clearPanelOn()` / `clearAllOwnedPanels()`；跨 IC 切换时先清理旧属主面板，面板隐藏时遍历清理全部由 `ior` 持有的非空面板。
+  - 覆写 `deactivate()` 并在 `reset()` 中对 OpenCoder 活跃态的失焦 IC 立即清窗（不再向失焦 IC 回绘）；注册 `InputContextFocusOut` / `InputContextFocusIn` 监听以在 X11↔Wayland 焦点切换瞬间隐旧绘新；`pollVoice()` 仅向当前真实获焦 IC 刷新。
+- **真机实测通过**：`xwininfo` 实测 `Wayland (terminator-rust) → X11 (微信) → Wayland → Ctrl+K 退出` 全链路，X11 `"Fcitx5 Input Window"` 在进入微信时 `IsViewable`，切回 Wayland 瞬间即变为 `IsUnMapped`，退出后无任何残留。
+
 ### fix(ior-desktop,opencoder)：新增原生 Rust DBus `StatusNotifierItem` 系统托盘唤醒，`launch`/`focus`/`state`/`tray` 毫秒级激活微信等托盘常驻应用（2026-12-17）
 
 - **根因**：微信（`/usr/bin/wechat`）等 Linux 托盘常驻应用关闭主窗后会从 Wayland `zwlr_foreign_toplevel_manager_v1` 消失并退至系统托盘（`org.kde.StatusNotifierItem`）；重复执行 `wechat` 单实例进程无法唤醒托盘窗口，导致 `ior-desktop launch wechat` / `focus wechat` 无法前置主窗。
