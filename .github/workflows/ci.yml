@@ -19,6 +19,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: install Linux desktop dev libs
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libcairo2-dev
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -41,7 +47,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev \
-            libwayland-dev cmake ninja-build pkg-config
+            libwayland-dev libxkbcommon-dev libcairo2-dev cmake ninja-build pkg-config
       - name: build Linux fcitx5 addon
         run: |
           cmake -S crates/fcitx5-addon/cpp -B crates/fcitx5-addon/cpp/build -G Ninja

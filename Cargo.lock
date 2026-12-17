@@ -35,6 +35,10 @@ name = "ior-config"
 version = "0.1.0"
 
 [[package]]
+name = "ior-desktop"
+version = "0.1.0"
+
+[[package]]
 name = "ior-ffi"
 version = "0.1.0"
 dependencies = [

@@ -16,15 +16,17 @@ pub const DEDICATED_ENV_NAME: &str = "ior-desktop-ui";
 const CLI_ENTRY_NAME: &str = "ior-desktop";
 
 const IOR_DESKTOP_CLI_DOC: &str = "\
-# `ior-desktop` — 参考 Cua (`cua-driver`) 实现的 Linux Wayland Computer Use CLI\n\
+# `ior-desktop` — 纯 Rust 原生参考 Cua (`cua-driver`) 实现的 Linux Wayland Computer Use CLI\n\
 \n\
-当前会话运行在专属桌面 UI 控制环境（Env `ior-desktop-ui`）中。所有桌面状态读取、无障碍控件直达、截屏与 Set-of-Marks 定位、鼠标点击/拖拽滑动/滚轮、快捷键/文本输入、单会话批量动作均通过已注册的 `ior-desktop` CLI 完成（全部支持 `--json` 输出）。\n\
+当前会话运行在专属桌面 UI 控制环境（Env `ior-desktop-ui`）中。所有桌面状态读取、原生 AT-SPI2 无障碍控件直达、截屏与 Set-of-Marks 定位、鼠标点击/拖拽滑动/滚轮、快捷键/文本输入、单会话批量动作与 Cua JSON 工具调用均通过纯 Rust 编译的 `ior-desktop` CLI 完成（全部支持 `--json` 输出，零 Python 依赖）。\n\
 \n\
-## 1. 环境自检、桌面状态与工具自省（对齐 Cua `doctor` / `state` / `list-tools`）\n\
+## 1. 环境自检、桌面状态、工具自省与 Cua JSON 调用\n\
 - 统一桌面状态快照（屏幕尺寸、当前前台窗口、全部窗口、可选截图与 AT-SPI 控件）：\n\
   `ior-desktop state --json [--screenshot] [--grid] [--som] [--a11y]`\n\
 - 环境诊断与工具自省：\n\
   `ior-desktop doctor --json` / `ior-desktop list-tools --json` / `ior-desktop describe <tool> --json`\n\
+- Cua 风格 JSON 工具调用（直接传入 Cua 工具名与 JSON 参数）：\n\
+  `ior-desktop call <tool> '<json>'`（如 `ior-desktop call get_screen_size '{}'`、`ior-desktop call left_click '{\"x\":960,\"y\":482}'`、`ior-desktop call hotkey '{\"keys\":[\"ctrl\",\"l\"]}'`）\n\
 - 逻辑屏幕坐标系：`ior-desktop screen --json`（例如 `1920x1280`，与截屏像素和点击坐标严格 1:1）\n\
 \n\
 ## 2. Linux AT-SPI2 无障碍树与后台直达（优先用于原生 GUI 按钮/输入框，毫秒级不抢鼠标）\n\
