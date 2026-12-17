@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### refactor(ior-desktop)：纯 Rust 原生重写 Cua 对齐 Computer Use CLI（`crates/ior-desktop`），零第三方依赖、零 Python、原生 AT-SPI2 C-ABI（2026-12-17）
+
+- **新增独立工作区 crate `crates/ior-desktop`**（27 个纯函数式 Rust 模块、0 `class`、0 外部 crate、单文件均 `<= 381` 行），完整替代原 27 个 C++/C/Python CLI 源码与测试文件：
+  - **纯 Rust 原生 Wayland 客户端与输入**（`wl_ffi.rs` / `wl_display.rs` / `wl_windows.rs` / `wl_screen.rs` / `wl_pointer*.rs` / `wl_xkb.rs` / `wl_keyboard*.rs`）：直连 `libwayland-client` 与 `libxkbcommon`，完整实现 `zwlr_foreign_toplevel_manager_v1`、`zxdg_output_manager_v1`、`zwlr_virtual_pointer_manager_v1`、`zwp_virtual_keyboard_manager_v1`，支持 IME 安全的剪贴板粘贴（`wl-copy` `Stdio::null()` 防管道阻塞）与单会话持久化 `batch`。
+  - **纯 Rust 原生 Linux AT-SPI2（零 Python 依赖）**（`a11y_ffi.rs` / `a11y_cache.rs` / `a11y.rs` / `a11y_cli.rs`）：经 `dlopen("libatspi.so.0")` 直接调用 AT-SPI2 C-ABI 与 `0600` 原子 JSON 引用缓存，查询耗时由原 Python `gi` 的 ~150 ms 降至 **13.1 ms**（>10× 提速），不再安装 `/usr/share/ior/ior_desktop_a11y*.py`。
+  - **新增 Cua 风格 JSON 工具调用入口 `ior-desktop call <tool> '<json>'`**（`cua_call_map.rs` / `cua_call.rs`），支持将 `left_click`、`right_click`、`drag_path`、`scroll`（含 `delta_x`/`delta_y`）、`hotkey`、`type_text`、`get_screen_size`、`get_desktop_state`、`get_accessibility_tree`、`act`、`batch` 等 Cua JSON 调用直接映射到本地原语（工具目录增至 34 项，`doctor --json` 新增 `"runtime": "rust-native"` 与 `"atspi_native": true`）。
+  - **Cairo 网格 / SoM 与多模态看屏**（`cairo_ffi.rs` / `cairo_grid.rs` / `vision.rs`）与 **构建迁移**：`crates/fcitx5-addon/cpp/CMakeLists.txt` 改为直接编装 `cargo build --release -p ior-desktop`（964 KB 二进制）；更新 `.github/workflows/ci.yml` 与 `oc_env.rs`（同步更新 `~/.opencoder/envs/ior-desktop-ui/cli.json`）。
+  - **全量门禁与真机验收通过**：`cargo fmt` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` / `check_line_limits.sh` / 3 个 C++ 测试 / `test_macos_cabi_parity.py` 全绿；真机实测 `doctor --json`、`call get_screen_size`、`state --json --a11y`、GTK3 原生 Rust AT-SPI2（13.1 ms、`act` + `click --ref` + `call act` 3/3 + `set-text`）、单会话 11 步 `batch`（734 ms、`你好 Rust Cua 2026` + 精确 200×150 折线拖拽 + 3 步滚轮）及 `see --json` 全部通过。
+
 ### feat(opencoder,fcitx5)：参考 Cua (`cua-driver`) 演进 `ior-desktop` Computer Use CLI（`doctor`/`state`/`a11y`/`act`/`--som`/`batch`）并注册到专属 Env `ior-desktop-ui`（2026-12-17）
 
 - **Cua 风格自检、桌面状态快照与工具自省（`ior_desktop_json.h` + `ior_desktop_meta.{h,cpp}`）**：

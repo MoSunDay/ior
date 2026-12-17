@@ -1,7 +1,8 @@
-# fcitx5 "ior" addon: thin C++ shell linked against the shared Rust ior-ffi crate.
+# fcitx5 "ior" addon: thin C++ shell linked against the shared Rust ior-ffi crate,
+# plus the pure-Rust native Wayland Computer Use CLI (`ior-desktop`).
 # Written for fcitx5 5.1.x; see README.md in this directory.
 cmake_minimum_required(VERSION 3.16)
-project(fcitx5-ior C CXX)
+project(fcitx5-ior CXX)
 
 set(IOR_WORKSPACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." CACHE PATH
     "Cargo workspace root (contains target/)")
@@ -9,14 +10,13 @@ set(IOR_FFI_DIR "${IOR_WORKSPACE_DIR}/crates/ior-ffi" CACHE PATH
     "Directory of the shared ior-ffi cargo package")
 set(IOR_RUST_STATICLIB "${IOR_WORKSPACE_DIR}/target/release/libior_engine.a")
 set(IOR_RUST_CDYLIB "${IOR_WORKSPACE_DIR}/target/release/libior_engine.so")
+set(IOR_DESKTOP_BIN "${IOR_WORKSPACE_DIR}/target/release/ior-desktop")
 
 find_package(Fcitx5Core REQUIRED)
 find_package(Fcitx5Config REQUIRED)
 find_package(Fcitx5Utils REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
-pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
-pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
 
 # Build the shared Rust engine + host controller first (produces staticlib + cdylib).
 add_custom_target(
@@ -25,6 +25,15 @@ add_custom_target(
   WORKING_DIRECTORY "${IOR_WORKSPACE_DIR}"
   BYPRODUCTS "${IOR_RUST_STATICLIB}" "${IOR_RUST_CDYLIB}"
   COMMENT "Building shared ior Rust engine (libior_engine.a + libior_engine.so)"
+  VERBATIM)
+
+# Build the pure-Rust Cua-aligned Wayland Computer Use CLI (`ior-desktop`).
+add_custom_target(
+  ior_desktop_rust ALL
+  COMMAND cargo build --release -p ior-desktop
+  WORKING_DIRECTORY "${IOR_WORKSPACE_DIR}"
+  BYPRODUCTS "${IOR_DESKTOP_BIN}"
+  COMMENT "Building native Rust Computer Use CLI (ior-desktop)"
   VERBATIM)
 
 add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp wayland_commit.cpp wayland_repeat.cpp)
@@ -36,28 +45,6 @@ target_link_libraries(
   ${IOR_RUST_STATICLIB} pthread dl m c)
 set_target_properties(ior PROPERTIES CXX_STANDARD 17
                                       CXX_STANDARD_REQUIRED ON)
-
-add_executable(ior-desktop
-  ior_desktop.cpp
-  ior_desktop_meta.cpp
-  ior_desktop_a11y.cpp
-  ior_desktop_wl.cpp
-  ior_desktop_screen.cpp
-  ior_desktop_pointer.cpp
-  ior_desktop_xkb.cpp
-  ior_desktop_keyboard.cpp
-  ior_desktop_batch_parse.cpp
-  ior_desktop_batch.cpp
-  ior_desktop_grid.cpp
-  ior_desktop_vision.cpp
-  wlr_foreign_toplevel_v1.c
-  wlr_virtual_input_v1.c)
-target_link_libraries(ior-desktop PRIVATE
-  PkgConfig::WAYLAND_CLIENT
-  PkgConfig::XKBCOMMON
-  PkgConfig::CAIRO)
-set_target_properties(ior-desktop PROPERTIES CXX_STANDARD 17
-                                              CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
 if(NOT FCITX_INSTALL_ADDONDIR)
@@ -92,11 +79,9 @@ install(FILES
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_dialogs.py"
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_io_dialogs.py"
         "${IOR_WORKSPACE_DIR}/scripts/ior_lexicon_page.py"
-        "${IOR_WORKSPACE_DIR}/scripts/ior_desktop_a11y_core.py"
-        "${IOR_WORKSPACE_DIR}/scripts/ior_desktop_a11y.py"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/ior")
-install(TARGETS ior-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(PROGRAMS
+        "${IOR_DESKTOP_BIN}"
         "${IOR_WORKSPACE_DIR}/scripts/ior-settings"
         "${IOR_WORKSPACE_DIR}/scripts/ior-lex"
         DESTINATION "${CMAKE_INSTALL_BINDIR}")
