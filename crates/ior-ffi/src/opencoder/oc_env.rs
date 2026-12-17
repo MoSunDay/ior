@@ -1,19 +1,80 @@
-//! Dedicated OpenCoder Env (`ior-desktop-ui`) and CLI registration provisioning.
-//!
-//! Creates and maintains a scenario-exclusive OpenCoder configuration Env at
-//! `~/.opencoder/envs/ior-desktop-ui/` with `ior-desktop` registered in
-//! `cli.json` (`enabled: true`, `inject_to: ["all"]`) and `chrome-headless`
-//! disabled in `skills.json`, bound exclusively to `ior`'s dedicated voice-UI
-//! workspace (`~/.local/share/fcitx5/ior/opencoder-ui/.opencoder/config.json`)
+//! Dedicated OpenCoder Env (`ior-desktop-ui`) provisioning: isolates
+//! `config.json` (Node03 `Qwen4-35B-A3B-FP8` provider + primary/`act`/`plan`
+//! model), `cli.json` (`ior-desktop` with `enabled: true`, `inject_to: ["all"]`),
+//! and `skills.json` (`chrome-headless: false`), bound exclusively to `ior`'s
+//! dedicated voice-UI workspace (`~/.local/share/fcitx5/ior/opencoder-ui/.opencoder/config.json`)
 //! so global OpenCoder config and other coding repos remain completely untouched.
 
-use std::fs;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Scenario-exclusive OpenCoder Env name (`~/.opencoder/envs/ior-desktop-ui`).
 pub const DEDICATED_ENV_NAME: &str = "ior-desktop-ui";
 
+/// Default provider key registered inside the dedicated UI Env `config.json`.
+pub const DEFAULT_ENV_PROVIDER: &str = "node03-qwen4";
+
+/// Default OpenAI-compatible base URL for Node03's ORLM Qwen4 server.
+pub const DEFAULT_ENV_BASE_URL: &str = "http://node03:9001/v1";
+
+/// Default model ID served by Node03's ORLM Qwen4 server.
+pub const DEFAULT_ENV_MODEL: &str = "Qwen4-35B-A3B-FP8";
+
+/// Default context window limit reported by Node03's ORLM Qwen4 server.
+pub const DEFAULT_ENV_CONTEXT_LIMIT: u32 = 312_000;
+
+/// Non-secret placeholder API key required by OpenCoder for unauthenticated LAN endpoints.
+const DEFAULT_LAN_API_KEY: &str = "orlm";
+
 const CLI_ENTRY_NAME: &str = "ior-desktop";
+
+/// Plain-data specification for provisioning `ior`'s dedicated OpenCoder Env.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DedicatedEnvSpec {
+    pub env_name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub api_key_env: String,
+    pub context_limit: u32,
+}
+
+impl fmt::Debug for DedicatedEnvSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key_state = if self.api_key.trim().is_empty() {
+            "<unset>"
+        } else {
+            "<set>"
+        };
+        f.debug_struct("DedicatedEnvSpec")
+            .field("env_name", &self.env_name)
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &key_state)
+            .field("api_key_env", &self.api_key_env)
+            .field("context_limit", &self.context_limit)
+            .finish()
+    }
+}
+
+/// Default Env specification targeting Node03's Qwen4 (`Qwen4-35B-A3B-FP8`).
+pub fn default_env_spec() -> DedicatedEnvSpec {
+    DedicatedEnvSpec {
+        env_name: DEDICATED_ENV_NAME.to_string(),
+        provider: DEFAULT_ENV_PROVIDER.to_string(),
+        base_url: DEFAULT_ENV_BASE_URL.to_string(),
+        model: DEFAULT_ENV_MODEL.to_string(),
+        api_key: String::new(),
+        api_key_env: String::new(),
+        context_limit: DEFAULT_ENV_CONTEXT_LIMIT,
+    }
+}
 
 const IOR_DESKTOP_CLI_DOC: &str = "\
 # `ior-desktop` — 纯 Rust 原生参考 Cua (`cua-driver`) 实现的 Linux Wayland Computer Use CLI\n\
@@ -133,67 +194,262 @@ pub fn render_skills_json() -> &'static str {
     "{\n  \"chrome-headless\": {\n    \"enabled\": false\n  }\n}\n"
 }
 
-/// Renders `.opencoder/config.json` binding the dedicated workspace exclusively
-/// to `project.env = "ior-desktop-ui"`.
-pub fn render_workspace_config_json() -> String {
-    format!("{{\n  \"project\": {{\n    \"env\": \"{DEDICATED_ENV_NAME}\"\n  }}\n}}\n")
-}
-
-/// Ensures the scenario-exclusive OpenCoder Env (`ior-desktop-ui`) and its
-/// dedicated workspace binding exist and carry the latest `ior-desktop` CLI
-/// registration.
-pub fn ensure_dedicated_env(workspace_dir: &Path) {
-    let Some(envs_root) = opencoder_envs_root() else {
-        return;
-    };
-    if let Err(err) = ensure_dedicated_env_at(&envs_root, workspace_dir) {
-        eprintln!(
-            "ior: opencoder: failed to provision dedicated Env '{DEDICATED_ENV_NAME}': {err}"
-        );
+/// Renders `AGENTS.md` for the dedicated voice-UI workspace bound to `env_name`.
+pub fn render_workspace_agents_md(env_name: &str) -> String {
+    let name = safe_env_name(env_name);
+    if name == DEDICATED_ENV_NAME {
+        WORKSPACE_AGENTS_MD.to_string()
+    } else {
+        WORKSPACE_AGENTS_MD.replace(DEDICATED_ENV_NAME, name)
     }
 }
 
-/// Pure, testable provisioning entry point accepting explicit `envs_root` and
-/// `workspace_dir` paths.
+/// Renders `~/.opencoder/envs/<env>/config.json` isolating the runtime model,
+/// `modes.act`/`modes.plan` overrides, `context_limit`, and provider endpoint.
+/// Returns `None` when `base_url` or `model` is empty (opting into manual Env
+/// `config.json` management).
+pub fn render_env_config_json(spec: &DedicatedEnvSpec) -> Option<String> {
+    let provider = spec.provider.trim();
+    let base_url = spec.base_url.trim();
+    let model = spec.model.trim();
+    if provider.is_empty() || base_url.is_empty() || model.is_empty() {
+        return None;
+    }
+    let model_ref = format!("{provider}/{model}");
+    let api_key = resolve_env_api_key(spec);
+    let p_esc = json_escape(provider);
+    let ref_esc = json_escape(&model_ref);
+    let url_esc = json_escape(base_url);
+    let model_esc = json_escape(model);
+    let key_esc = json_escape(&api_key);
+    let ctx_line = if spec.context_limit > 0 {
+        format!("  \"context_limit\": {},\n", spec.context_limit)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{{\n\
+         \x20\x20\"model\": \"{ref_esc}\",\n\
+         \x20\x20\"modes\": {{\n\
+         \x20\x20\x20\x20\"act\": {{\n\
+         \x20\x20\x20\x20\x20\x20\"model\": \"{ref_esc}\"\n\
+         \x20\x20\x20\x20}},\n\
+         \x20\x20\x20\x20\"plan\": {{\n\
+         \x20\x20\x20\x20\x20\x20\"model\": \"{ref_esc}\"\n\
+         \x20\x20\x20\x20}}\n\
+         \x20\x20}},\n\
+         {ctx_line}\
+         \x20\x20\"providers\": {{\n\
+         \x20\x20\x20\x20\"{p_esc}\": {{\n\
+         \x20\x20\x20\x20\x20\x20\"api_key\": \"{key_esc}\",\n\
+         \x20\x20\x20\x20\x20\x20\"base_url\": \"{url_esc}\",\n\
+         \x20\x20\x20\x20\x20\x20\"headers\": [],\n\
+         \x20\x20\x20\x20\x20\x20\"model\": \"{model_esc}\",\n\
+         \x20\x20\x20\x20\x20\x20\"protocol\": \"chat_completions\"\n\
+         \x20\x20\x20\x20}}\n\
+         \x20\x20}}\n\
+         }}\n"
+    ))
+}
+
+/// Renders `.opencoder/config.json` binding the dedicated workspace exclusively
+/// to `project.env = "ior-desktop-ui"`.
+pub fn render_workspace_config_json() -> String {
+    render_workspace_config_json_for(DEDICATED_ENV_NAME)
+}
+
+/// Renders `.opencoder/config.json` binding the workspace to `env_name`.
+pub fn render_workspace_config_json_for(env_name: &str) -> String {
+    let escaped = json_escape(safe_env_name(env_name));
+    format!("{{\n  \"project\": {{\n    \"env\": \"{escaped}\"\n  }}\n}}\n")
+}
+
+/// Ensures the default dedicated OpenCoder Env (`ior-desktop-ui`, Node03 Qwen4)
+/// and workspace binding exist and stay synchronized.
+pub fn ensure_dedicated_env(workspace_dir: &Path) {
+    ensure_dedicated_env_with_spec(workspace_dir, &default_env_spec());
+}
+
+/// Ensures the configured dedicated OpenCoder Env and workspace binding exist
+/// and stay synchronized (`config.json` + `cli.json` + `skills.json`).
+pub fn ensure_dedicated_env_with_spec(workspace_dir: &Path, spec: &DedicatedEnvSpec) {
+    let Some(envs_root) = opencoder_envs_root() else {
+        return;
+    };
+    if let Err(err) = ensure_dedicated_env_with_spec_at(&envs_root, workspace_dir, spec) {
+        let name = safe_env_name(&spec.env_name);
+        eprintln!("ior: opencoder: failed to provision dedicated Env '{name}': {err}");
+    }
+}
+
+/// Pure, testable provisioning entry point using the default Node03 Qwen4 spec.
 pub fn ensure_dedicated_env_at(envs_root: &Path, workspace_dir: &Path) -> Result<(), String> {
-    let env_dir = envs_root.join(DEDICATED_ENV_NAME);
+    ensure_dedicated_env_with_spec_at(envs_root, workspace_dir, &default_env_spec())
+}
+
+/// Pure, testable provisioning entry point accepting explicit `envs_root`,
+/// `workspace_dir`, and [`DedicatedEnvSpec`].
+pub fn ensure_dedicated_env_with_spec_at(
+    envs_root: &Path,
+    workspace_dir: &Path,
+    spec: &DedicatedEnvSpec,
+) -> Result<(), String> {
+    let env_name = safe_env_name(&spec.env_name);
+    let env_dir = envs_root.join(env_name);
     fs::create_dir_all(&env_dir).map_err(|e| format!("create {}: {e}", env_dir.display()))?;
 
-    // Always sync `cli.json` so `ior-desktop` CLI docs stay up to date.
-    write_if_changed(&env_dir.join("cli.json"), &render_cli_json())?;
+    // Sync `cli.json` so `ior-desktop` CLI docs stay up to date.
+    write_if_changed(&env_dir.join("cli.json"), &render_cli_json(), false)?;
 
-    // Seed `config.json` and `skills.json` only if missing so user overrides persist.
-    write_if_missing(&env_dir.join("config.json"), "{}\n")?;
-    write_if_missing(&env_dir.join("skills.json"), render_skills_json())?;
+    // Sync `config.json` (0600) when a managed model/base_url is configured;
+    // otherwise seed `{}` only if missing so manual user overrides persist.
+    let cfg_path = env_dir.join("config.json");
+    match render_env_config_json(spec) {
+        Some(rendered) => write_if_changed(&cfg_path, &rendered, true)?,
+        None => write_if_missing(&cfg_path, "{}\n", true)?,
+    }
+
+    // Seed `skills.json` only if missing so user skill toggles persist.
+    write_if_missing(&env_dir.join("skills.json"), render_skills_json(), false)?;
 
     // Bind dedicated workspace exclusively to this Env (`project.env`).
     let ws_oc_dir = workspace_dir.join(".opencoder");
     fs::create_dir_all(&ws_oc_dir).map_err(|e| format!("create {}: {e}", ws_oc_dir.display()))?;
-    write_if_missing(
+    write_if_changed(
         &ws_oc_dir.join("config.json"),
-        &render_workspace_config_json(),
+        &render_workspace_config_json_for(env_name),
+        false,
     )?;
-    write_if_changed(&workspace_dir.join("AGENTS.md"), WORKSPACE_AGENTS_MD)?;
+    write_if_changed(
+        &workspace_dir.join("AGENTS.md"),
+        &render_workspace_agents_md(env_name),
+        false,
+    )?;
     Ok(())
 }
 
-fn write_if_missing(path: &Path, content: &str) -> Result<(), String> {
+/// Extracts the host portion of an `http://` or `https://` URL.
+pub fn extract_url_host(url: &str) -> Option<String> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    let clean = host.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+/// True for loopback, single-label LAN hostnames (e.g. `node03`), `.local`/`.lan`/
+/// `.internal`, and RFC1918 private IPv4 addresses that should bypass HTTP/SOCKS proxies.
+pub fn should_bypass_proxy_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if h == "localhost"
+        || h == "::1"
+        || !h.contains('.')
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    false
+}
+
+/// Appends `host` into a comma-separated `NO_PROXY` list without duplicates.
+pub fn merge_no_proxy(existing: Option<&str>, host: &str) -> String {
+    let mut entries: Vec<String> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if entries.is_empty() {
+        entries.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
+    }
+    if !entries.iter().any(|e| e.eq_ignore_ascii_case(host)) {
+        entries.push(host.to_string());
+    }
+    entries.join(",")
+}
+
+/// Ensures `NO_PROXY`/`no_proxy` bypasses system HTTP/SOCKS proxies for LAN
+/// model endpoints (e.g. `http://node03:9001/v1`) when spawning `opencoder`.
+pub fn apply_lan_no_proxy(cmd: &mut Command, base_url: &str) {
+    let Some(host) = extract_url_host(base_url) else {
+        return;
+    };
+    if !should_bypass_proxy_host(&host) {
+        return;
+    }
+    let existing = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("no_proxy")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let merged = merge_no_proxy(existing.as_deref(), &host);
+    cmd.env("NO_PROXY", &merged);
+    cmd.env("no_proxy", &merged);
+}
+
+fn safe_env_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        trimmed
+    } else {
+        DEDICATED_ENV_NAME
+    }
+}
+
+fn resolve_env_api_key(spec: &DedicatedEnvSpec) -> String {
+    let direct = spec.api_key.trim();
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    let env_var = spec.api_key_env.trim();
+    if !env_var.is_empty() {
+        return format!("{{{env_var}}}");
+    }
+    DEFAULT_LAN_API_KEY.to_string()
+}
+
+fn write_if_missing(path: &Path, content: &str, private: bool) -> Result<(), String> {
     if path.exists() {
         return Ok(());
     }
-    write_atomic(path, content)
+    write_atomic(path, content, private)
 }
 
-fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
+fn write_if_changed(path: &Path, content: &str, private: bool) -> Result<(), String> {
     if let Ok(existing) = fs::read_to_string(path) {
         if existing == content {
             return Ok(());
         }
     }
-    write_atomic(path, content)
+    write_atomic(path, content, private)
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+fn write_atomic(path: &Path, content: &str, private: bool) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("missing parent for {}", path.display()))?;
@@ -204,7 +460,27 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
             .unwrap_or("ior-env"),
         std::process::id()
     ));
-    fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    drop(file);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename {} -> {}: {e}", tmp.display(), path.display())

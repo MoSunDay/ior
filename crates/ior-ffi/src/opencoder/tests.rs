@@ -65,6 +65,7 @@ fn settings_and_argv_enforces_hotkey_rules() {
     assert_eq!(s.hotkey.keysym, b'k' as u32);
     assert_eq!(s.hotkey.mods, MOD_CTRL);
     assert_eq!(s.hotkey_label.to_str().unwrap(), "ctrl+k");
+    assert!(!s.notify);
 
     // Plain key or colliding hotkey is rejected.
     assert_eq!(resolve_hotkey("k", voice_hk, polish_hk).keysym, 0);
@@ -314,6 +315,26 @@ fn dedicated_opencoder_env_provisions_cli_skills_and_workspace_binding() {
     assert!(cli_json.contains("ior-desktop scroll"));
     assert!(cli_json.contains("--som"));
 
+    let cfg_json = fs::read_to_string(env_dir.join("config.json")).expect("config.json");
+    assert!(cfg_json.contains("\"model\": \"node03-qwen4/Qwen4-35B-A3B-FP8\""));
+    assert!(cfg_json.contains("\"act\""));
+    assert!(cfg_json.contains("\"plan\""));
+    assert!(cfg_json.contains("\"context_limit\": 312000"));
+    assert!(cfg_json.contains("\"node03-qwen4\""));
+    assert!(cfg_json.contains("\"base_url\": \"http://node03:9001/v1\""));
+    assert!(cfg_json.contains("\"api_key\": \"orlm\""));
+    assert!(cfg_json.contains("\"protocol\": \"chat_completions\""));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(env_dir.join("config.json"))
+            .expect("stat config.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     let skills_json = fs::read_to_string(env_dir.join("skills.json")).expect("skills.json");
     assert!(skills_json.contains("\"chrome-headless\""));
     assert!(skills_json.contains("\"enabled\": false"));
@@ -324,21 +345,126 @@ fn dedicated_opencoder_env_provisions_cli_skills_and_workspace_binding() {
     let agents_md = fs::read_to_string(workspace.join("AGENTS.md")).expect("AGENTS.md");
     assert!(agents_md.contains("ior-desktop-ui"));
 
-    // Re-running preserves user edits in config.json/skills.json while syncing cli.json.
-    fs::write(env_dir.join("config.json"), "{\"model\":\"custom/m\"}\n").expect("edit cfg");
+    // Re-running with managed spec upgrades stale config.json & cli.json while preserving skills.json.
+    fs::write(
+        env_dir.join("config.json"),
+        "{\"model\":\"deepseek/deepseek-flash\"}\n",
+    )
+    .expect("edit cfg");
+    fs::write(
+        env_dir.join("skills.json"),
+        "{\"chrome-headless\":{\"enabled\":false},\"extra\":{\"enabled\":true}}\n",
+    )
+    .expect("edit skills");
     fs::write(env_dir.join("cli.json"), "{}\n").expect("stale cli");
     oc_env::ensure_dedicated_env_at(&envs_root, &workspace).expect("re-provision");
+    assert!(fs::read_to_string(env_dir.join("config.json"))
+        .unwrap()
+        .contains("\"model\": \"node03-qwen4/Qwen4-35B-A3B-FP8\""));
+    assert!(fs::read_to_string(env_dir.join("skills.json"))
+        .unwrap()
+        .contains("\"extra\""));
+    assert!(fs::read_to_string(env_dir.join("cli.json"))
+        .unwrap()
+        .contains("ior-desktop see"));
+
+    // Opting out of managed model sync (empty base_url/model) preserves hand-edited config.json.
+    fs::write(env_dir.join("config.json"), "{\"model\":\"custom/m\"}\n").expect("manual cfg");
+    let mut manual_spec = oc_env::default_env_spec();
+    manual_spec.base_url.clear();
+    manual_spec.model.clear();
+    oc_env::ensure_dedicated_env_with_spec_at(&envs_root, &workspace, &manual_spec)
+        .expect("manual re-provision");
     assert_eq!(
         fs::read_to_string(env_dir.join("config.json")).unwrap(),
         "{\"model\":\"custom/m\"}\n"
     );
-    assert!(fs::read_to_string(env_dir.join("cli.json"))
-        .unwrap()
-        .contains("ior-desktop see"));
+
+    // Custom spec with api_key_env emits `{VAR}` without hardcoding secrets and rebinds workspace Env.
+    let custom_spec = oc_env::DedicatedEnvSpec {
+        env_name: "ui-node03-custom".into(),
+        provider: "node03".into(),
+        base_url: "http://192.168.1.20:9001/v1".into(),
+        model: "Qwen4-35B-A3B-FP8".into(),
+        api_key: String::new(),
+        api_key_env: "NODE03_ORLM_KEY".into(),
+        context_limit: 0,
+    };
+    oc_env::ensure_dedicated_env_with_spec_at(&envs_root, &workspace, &custom_spec)
+        .expect("custom provision");
+    let custom_cfg =
+        fs::read_to_string(envs_root.join("ui-node03-custom").join("config.json")).expect("cfg");
+    assert!(custom_cfg.contains("\"api_key\": \"{NODE03_ORLM_KEY}\""));
+    assert!(!custom_cfg.contains("context_limit"));
+    assert!(
+        fs::read_to_string(workspace.join(".opencoder").join("config.json"))
+            .unwrap()
+            .contains("\"env\": \"ui-node03-custom\"")
+    );
+
+    // LAN proxy bypass helpers target node03 / private IPs without touching public hosts.
+    assert_eq!(
+        oc_env::extract_url_host("http://node03:9001/v1").as_deref(),
+        Some("node03")
+    );
+    assert_eq!(
+        oc_env::extract_url_host("http://192.168.1.20:9001/v1").as_deref(),
+        Some("192.168.1.20")
+    );
+    assert!(oc_env::should_bypass_proxy_host("node03"));
+    assert!(oc_env::should_bypass_proxy_host("192.168.1.20"));
+    assert!(oc_env::should_bypass_proxy_host("box.local"));
+    assert!(!oc_env::should_bypass_proxy_host("api.deepseek.com"));
+    assert_eq!(
+        oc_env::merge_no_proxy(Some("localhost,127.0.0.1"), "node03"),
+        "localhost,127.0.0.1,node03"
+    );
+    assert_eq!(
+        oc_env::merge_no_proxy(Some("localhost,node03"), "NODE03"),
+        "localhost,node03"
+    );
 
     let def_cfg = ior_config::Config::default();
     let s = settings_from_config(&def_cfg, (0, 0), (0, 0));
     assert!(s.uses_dedicated_env);
     assert!(s.workdir.ends_with("opencoder-ui"));
+    assert_eq!(s.env_spec.env_name, "ior-desktop-ui");
+    assert_eq!(s.env_spec.provider, "node03-qwen4");
+    assert_eq!(s.env_spec.base_url, "http://node03:9001/v1");
+    assert_eq!(s.env_spec.model, "Qwen4-35B-A3B-FP8");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runner_injects_lan_no_proxy_for_dedicated_env() {
+    let dir = temp_dir("oc-noproxy");
+    let script = write_exec_script(
+        &dir,
+        "fake-oc-env.sh",
+        "#!/bin/sh\nprintf 'NP=%s|np=%s\\n' \"$NO_PROXY\" \"$no_proxy\"\n",
+    );
+    let mut cfg = ior_config::Config::default();
+    cfg.opencoder.command = script.to_string_lossy().into_owned();
+    cfg.opencoder.workdir.clear();
+    let settings = settings_from_config(&cfg, (0, 0), (0, 0));
+    assert!(settings.uses_dedicated_env);
+
+    let res = run_turn(
+        &TurnRequest {
+            settings: &settings,
+            session_id: None,
+            prompt: "ping",
+            prompt_file: None,
+        },
+        |_| {},
+        |_| {},
+        || None,
+    )
+    .expect("run_turn");
+    assert!(
+        res.output.contains("node03"),
+        "expected NO_PROXY/no_proxy to include node03, got: {}",
+        res.output
+    );
     let _ = fs::remove_dir_all(&dir);
 }

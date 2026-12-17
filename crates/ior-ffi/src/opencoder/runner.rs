@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::desktop_ctx;
+use super::oc_env;
 use super::parse::{
     build_argv, extract_progress_line, extract_session_id, pick_error_detail, strip_ansi,
     take_valid_utf8,
@@ -94,7 +95,7 @@ where
     FCancel: Fn() -> Option<CancelReason>,
 {
     let argv = build_argv(req);
-    let mut child = spawn_opencoder(&argv)
+    let mut child = spawn_opencoder(&argv, req.settings)
         .map_err(|err| TurnError::SpawnFailed(format!("opencoder spawn {}: {err}", argv[0])))?;
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
@@ -260,7 +261,7 @@ fn apply_pipe_msg<FOut: FnMut(&str), FProg: FnMut(&str)>(
     }
 }
 
-fn spawn_opencoder(argv: &[String]) -> std::io::Result<Child> {
+fn spawn_opencoder(argv: &[String], settings: &OpencoderSettings) -> std::io::Result<Child> {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env("NO_COLOR", "1")
@@ -268,6 +269,9 @@ fn spawn_opencoder(argv: &[String]) -> std::io::Result<Child> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     desktop_ctx::ensure_desktop_env(&mut cmd);
+    if settings.uses_dedicated_env {
+        oc_env::apply_lan_no_proxy(&mut cmd, &settings.env_spec.base_url);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
