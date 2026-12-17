@@ -30,6 +30,17 @@ pub fn cua_call_to_argv(tool: &str, v: &JsonVal) -> Result<(String, Vec<String>)
         }
         "get_screen_size" | "screen" => Ok(("screen".into(), vec!["--json".into()])),
         "list_windows" | "windows" => Ok(("windows".into(), vec!["--json".into()])),
+        "list_tray" | "tray" => Ok(("tray".into(), vec!["list".into(), "--json".into()])),
+        "activate_tray" => {
+            let q = obj_str(v, "query")
+                .or_else(|| obj_str(v, "app"))
+                .or_else(|| obj_str(v, "id"))
+                .ok_or("activate_tray requires 'query'")?;
+            Ok((
+                "tray".into(),
+                vec!["activate".into(), q.into(), "--json".into()],
+            ))
+        }
         "focus_window" | "focus" | "minimize" | "maximize" | "unmaximize" | "fullscreen"
         | "close" => {
             let q = obj_str(v, "query")

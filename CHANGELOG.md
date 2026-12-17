@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### fix(ior-desktop,opencoder)：新增原生 Rust DBus `StatusNotifierItem` 系统托盘唤醒，`launch`/`focus`/`state`/`tray` 毫秒级激活微信等托盘常驻应用（2026-12-17）
+
+- **根因**：微信（`/usr/bin/wechat`）等 Linux 托盘常驻应用关闭主窗后会从 Wayland `zwlr_foreign_toplevel_manager_v1` 消失并退至系统托盘（`org.kde.StatusNotifierItem`）；重复执行 `wechat` 单实例进程无法唤醒托盘窗口，导致 `ior-desktop launch wechat` / `focus wechat` 无法前置主窗。
+- **原生 Rust DBus 托盘模块（`tray_dbus.rs` + `tray.rs`）**：经 `dlopen("libgio-2.0.so.0")` 零子进程查询 `org.kde.StatusNotifierWatcher` 并调用 `StatusNotifierItem.Activate(0, 0)`（匹配 `Id`/`Title`/`ToolTip` 如 `wechat` / `微信`），新增 `ior-desktop tray [list|activate <query>] [--json]` 与 `call list_tray|activate_tray`（工具目录增至 35 项）。
+- **全链路联动**：`ior-desktop state --json` 同步返回 `"tray"` 列表；`ior-desktop focus <q>` 在无可见窗口时自动回退唤醒匹配托盘应用；`ior-desktop launch <app>`（无文件/URL 参数）优先前置已开窗口或直接唤醒托盘常驻实例（不再傻等 7 秒）；同步更新 `oc_env.rs` 注册文档。
+- **真机实测通过**：`ior-desktop launch wechat` 唤醒托盘微信耗时 **274 ms**（窗口已开时前置仅 **15 ms** 且不误触隐藏），`ior-desktop focus 微信` 耗时 **273 ms**；OpenCoder 在专属 `ior-desktop-ui` Env 中实测 `打开微信。` 一次即识别托盘驻留并激活微信主窗至前台（`active: true`）。
+
 ### refactor(ior-desktop)：纯 Rust 原生重写 Cua 对齐 Computer Use CLI（`crates/ior-desktop`），零第三方依赖、零 Python、原生 AT-SPI2 C-ABI（2026-12-17）
 
 - **新增独立工作区 crate `crates/ior-desktop`**（27 个纯函数式 Rust 模块、0 `class`、0 外部 crate、单文件均 `<= 381` 行），完整替代原 27 个 C++/C/Python CLI 源码与测试文件：

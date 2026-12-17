@@ -8,6 +8,7 @@ pub use crate::cua_call_map::cua_call_to_argv;
 use crate::input_parse::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use crate::json::{json_obj, parse_json, to_json, JsonVal};
 use crate::meta::{cmd_describe, cmd_doctor, cmd_list_tools, cmd_state};
+use crate::tray::cmd_tray;
 use crate::vision::cmd_see;
 
 #[cfg(not(target_os = "linux"))]
@@ -81,6 +82,7 @@ pub fn cmd_call(args: &[String]) -> i32 {
         "state" => cmd_state(&sub_args),
         "screen" => cmd_screen(&sub_args),
         "windows" => list_windows(true),
+        "tray" => cmd_tray(&sub_args),
         "focus" | "minimize" | "maximize" | "unmaximize" | "fullscreen" | "close" => {
             apply_window_action(&sub, sub_args.first().map_or("", String::as_str))
         }

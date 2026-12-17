@@ -23,6 +23,9 @@ pub mod cua_call_map;
 pub mod input_parse;
 pub mod json;
 pub mod meta;
+pub mod tray;
+#[cfg(target_os = "linux")]
+pub mod tray_dbus;
 pub mod vision;
 #[cfg(target_os = "linux")]
 pub mod wl_display;

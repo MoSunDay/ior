@@ -302,6 +302,7 @@ fn dedicated_opencoder_env_provisions_cli_skills_and_workspace_binding() {
     assert!(cli_json.contains("ior-desktop doctor --json"));
     assert!(cli_json.contains("ior-desktop state --json"));
     assert!(cli_json.contains("ior-desktop call <tool>"));
+    assert!(cli_json.contains("ior-desktop tray"));
     assert!(cli_json.contains("ior-desktop a11y tree"));
     assert!(cli_json.contains("ior-desktop act <ref>"));
     assert!(cli_json.contains("ior-desktop batch --json"));

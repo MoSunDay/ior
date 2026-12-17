@@ -21,7 +21,7 @@ const IOR_DESKTOP_CLI_DOC: &str = "\
 当前会话运行在专属桌面 UI 控制环境（Env `ior-desktop-ui`）中。所有桌面状态读取、原生 AT-SPI2 无障碍控件直达、截屏与 Set-of-Marks 定位、鼠标点击/拖拽滑动/滚轮、快捷键/文本输入、单会话批量动作与 Cua JSON 工具调用均通过纯 Rust 编译的 `ior-desktop` CLI 完成（全部支持 `--json` 输出，零 Python 依赖）。\n\
 \n\
 ## 1. 环境自检、桌面状态、工具自省与 Cua JSON 调用\n\
-- 统一桌面状态快照（屏幕尺寸、当前前台窗口、全部窗口、可选截图与 AT-SPI 控件）：\n\
+- 统一桌面状态快照（屏幕尺寸、当前前台窗口、全部窗口、系统托盘应用 `tray`、可选截图与 AT-SPI 控件）：\n\
   `ior-desktop state --json [--screenshot] [--grid] [--som] [--a11y]`\n\
 - 环境诊断与工具自省：\n\
   `ior-desktop doctor --json` / `ior-desktop list-tools --json` / `ior-desktop describe <tool> --json`\n\
@@ -41,7 +41,7 @@ const IOR_DESKTOP_CLI_DOC: &str = "\
   `ior-desktop see [--som] [--region x,y,w,h] [--json] \"<问题或目标控件>\"`\n\
   - 自动以 1:1 逻辑分辨率截屏并叠加 100px/200px 坐标网格标尺（`--som` 同步叠加可信 AT-SPI 标号框 `[eN]`），返回当前 UI 状态及可直接用于点击的精确逻辑坐标 `(x, y)`。\n\
   - 局部放大：`--region x,y,w,h`；保留图片：`--keep-image`；指定视觉模型：`--model <provider/model>`。\n\
-- **仅保存 1:1 逻辑截图**：`ior-desktop screenshot [--grid] [--som] [--region x,y,w,h] [--out path] [--json]`\n\
+- **仅保存 1:1 逻辑截图**（注意：`see` 会自动截屏，无需在 `see` 前额外调用 `screenshot`）：`ior-desktop screenshot [--grid] [--som] [--region x,y,w,h] [--out path] [--json]`\n\
 \n\
 ## 4. 鼠标点击、拖拽滑动、滚轮、快捷键与单会话批量动作 `batch`\n\
 - 单击 / 右键 / 双击 / 中键 / 三击 / 移动：\n\
@@ -59,8 +59,9 @@ const IOR_DESKTOP_CLI_DOC: &str = "\
 \n\
 ## 5. 打开应用 / 网页与前台窗口控制（严禁裸 `setsid`/`nohup` 与无头模式）\n\
 - 打开网页并前置：`ior-desktop open-url --browser firefox <url>` / `open-url --browser chrome <url>`\n\
-- 启动 GUI 应用并前置：`ior-desktop launch <app> [args...]`（经 `systemd-run --user` 脱离监督器并开启 AT-SPI）\n\
-- 窗口管理：`ior-desktop windows [--json]`、`focus <q>`、`minimize|maximize|unmaximize|fullscreen|close <q>`\n\
+- 启动 GUI 应用并前置（若应用已打开或驻留在系统托盘，如微信/Telegram/飞书，会自动毫秒级唤醒前置，无需重复等待）：`ior-desktop launch <app> [args...]`（经 `systemd-run --user` 脱离监督器并开启 AT-SPI）\n\
+- 系统托盘应用列表与一键唤醒：`ior-desktop tray [--json]`、`ior-desktop tray activate <query> [--json]`（如 `ior-desktop tray activate 微信` / `wechat`）\n\
+- 窗口管理：`ior-desktop windows [--json]`、`focus <q>`（无可见窗口时自动唤醒匹配的系统托盘图标）、`minimize|maximize|unmaximize|fullscreen|close <q>`\n\
 \n\
 ## 6. 标准 Computer Use 执行策略\n\
 1. 先 `ior-desktop state --json`（或 `windows`/`focus`）确认前台窗口；\n\
