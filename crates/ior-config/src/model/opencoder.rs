@@ -1,8 +1,48 @@
 //! The `[opencoder]` configuration section: continuous voice-control hotkey
 //! (`ctrl+k`), OpenCoder CLI invocation settings, energy-VAD utterance
-//! segmentation thresholds, and desktop notification toggle.
+//! segmentation thresholds, full-duplex AEC / barge-in controls, and desktop
+//! notification toggle.
 
 use crate::value::{Table, Value};
+
+/// `[opencoder].aec_mode`: acoustic echo cancellation strategy for full-duplex
+/// voice conversations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AecMode {
+    /// `"auto"` (default): use PipeWire WebRTC `module-echo-cancel` on Linux
+    /// when available, layered with software NLMS double-talk suppression;
+    /// otherwise fall back seamlessly to software NLMS AEC.
+    #[default]
+    Auto,
+    /// `"pipewire"`: prefer PipeWire WebRTC echo cancellation (degrades to
+    /// software NLMS if PipeWire module is absent).
+    Pipewire,
+    /// `"software"`: pure-Rust NLMS adaptive echo cancellation only.
+    Software,
+    /// `"off"`: disable AEC processing (only recommended with headphones).
+    Off,
+}
+
+impl AecMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AecMode::Auto => "auto",
+            AecMode::Pipewire => "pipewire",
+            AecMode::Software => "software",
+            AecMode::Off => "off",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(AecMode::Auto),
+            "pipewire" => Some(AecMode::Pipewire),
+            "software" => Some(AecMode::Software),
+            "off" => Some(AecMode::Off),
+            _ => None,
+        }
+    }
+}
 
 /// The `[opencoder]` section controlling hands-free voice-to-OpenCoder CLI execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +77,21 @@ pub struct Opencoder {
     pub timeout_ms: u32,
     /// Emit desktop notifications (`notify-send`) on key state transitions.
     pub notify: bool,
+    /// Enable full-duplex voice conversation (streaming TTS + AEC + barge-in).
+    pub duplex: bool,
+    /// Acoustic echo cancellation mode (`"auto"` | `"pipewire"` | `"software"` | `"off"`).
+    pub aec_mode: AecMode,
+    /// Allow speaking during TTS playback to duck & interrupt playback immediately.
+    pub barge_in: bool,
+    /// Sustained non-echo near-end speech (ms) required to hard-stop TTS (`60..=1000`).
+    pub barge_in_ms: u32,
+    /// Percentage boost (`100..=400`, default `180`) applied to software-AEC onset
+    /// threshold while speaker audio is actively playing to prevent echo triggers.
+    pub barge_in_threshold_boost: u32,
+    /// Post-playback room reverberation guard window (ms, `0..=1500`, default `250`).
+    pub echo_tail_ms: u32,
+    /// Briefly speak tool progress milestones in addition to final replies (default `false`).
+    pub speak_progress: bool,
 }
 
 impl Default for Opencoder {
@@ -55,6 +110,13 @@ impl Default for Opencoder {
             max_utterance_ms: 30_000,
             timeout_ms: 180_000,
             notify: true,
+            duplex: true,
+            aec_mode: AecMode::Auto,
+            barge_in: true,
+            barge_in_ms: 160,
+            barge_in_threshold_boost: 180,
+            echo_tail_ms: 250,
+            speak_progress: false,
         }
     }
 }
@@ -84,5 +146,21 @@ pub(crate) fn opencoder_table(oc: &Opencoder) -> Table {
     );
     table.insert("timeout_ms".into(), Value::Int(i64::from(oc.timeout_ms)));
     table.insert("notify".into(), Value::Bool(oc.notify));
+    table.insert("duplex".into(), Value::Bool(oc.duplex));
+    table.insert(
+        "aec_mode".into(),
+        Value::Str(oc.aec_mode.as_str().to_string()),
+    );
+    table.insert("barge_in".into(), Value::Bool(oc.barge_in));
+    table.insert("barge_in_ms".into(), Value::Int(i64::from(oc.barge_in_ms)));
+    table.insert(
+        "barge_in_threshold_boost".into(),
+        Value::Int(i64::from(oc.barge_in_threshold_boost)),
+    );
+    table.insert(
+        "echo_tail_ms".into(),
+        Value::Int(i64::from(oc.echo_tail_ms)),
+    );
+    table.insert("speak_progress".into(), Value::Bool(oc.speak_progress));
     table
 }

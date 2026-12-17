@@ -1,9 +1,11 @@
 //! Schema extraction for the `[opencoder]` section.
 
-use crate::model::Opencoder;
+use crate::model::{AecMode, Opencoder};
 use crate::value::Value;
 
-use super::{expect_bool, expect_int_in, expect_nonempty_str, expect_str, expect_table};
+use super::{
+    expect_bool, expect_int_in, expect_nonempty_str, expect_str, expect_table, parse_enum,
+};
 
 pub(super) fn parse_opencoder(
     value: &Value,
@@ -68,6 +70,38 @@ pub(super) fn parse_opencoder(
                 .expect("range checked");
             }
             "notify" => oc.notify = expect_bool(value, "opencoder.notify")?,
+            "duplex" => oc.duplex = expect_bool(value, "opencoder.duplex")?,
+            "aec_mode" => {
+                oc.aec_mode = parse_enum(
+                    value,
+                    "opencoder.aec_mode",
+                    &["auto", "pipewire", "software", "off"],
+                    AecMode::parse,
+                )?;
+            }
+            "barge_in" => oc.barge_in = expect_bool(value, "opencoder.barge_in")?,
+            "barge_in_ms" => {
+                oc.barge_in_ms =
+                    u32::try_from(expect_int_in(value, "opencoder.barge_in_ms", 60, 1_000)?)
+                        .expect("range checked");
+            }
+            "barge_in_threshold_boost" => {
+                oc.barge_in_threshold_boost = u32::try_from(expect_int_in(
+                    value,
+                    "opencoder.barge_in_threshold_boost",
+                    100,
+                    400,
+                )?)
+                .expect("range checked");
+            }
+            "echo_tail_ms" => {
+                oc.echo_tail_ms =
+                    u32::try_from(expect_int_in(value, "opencoder.echo_tail_ms", 0, 1_500)?)
+                        .expect("range checked");
+            }
+            "speak_progress" => {
+                oc.speak_progress = expect_bool(value, "opencoder.speak_progress")?;
+            }
             other => warnings.push(format!("unknown key 'opencoder.{other}'")),
         }
     }
@@ -76,7 +110,7 @@ pub(super) fn parse_opencoder(
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{default_table, Config, Opencoder};
+    use crate::model::{default_table, AecMode, Config, Opencoder};
     use crate::parser::parse;
     use crate::patch::{apply, apply_with_warnings};
 
@@ -92,6 +126,13 @@ mod tests {
         assert_eq!(def.max_utterance_ms, 30_000);
         assert_eq!(def.timeout_ms, 180_000);
         assert!(def.notify);
+        assert!(def.duplex);
+        assert_eq!(def.aec_mode, AecMode::Auto);
+        assert!(def.barge_in);
+        assert_eq!(def.barge_in_ms, 160);
+        assert_eq!(def.barge_in_threshold_boost, 180);
+        assert_eq!(def.echo_tail_ms, 250);
+        assert!(!def.speak_progress);
 
         let user = parse(
             "[opencoder]\n\
@@ -107,7 +148,14 @@ mod tests {
              min_speech_ms = 250\n\
              max_utterance_ms = 45000\n\
              timeout_ms = 90000\n\
-             notify = false\n",
+             notify = false\n\
+             duplex = false\n\
+             aec_mode = \"software\"\n\
+             barge_in = false\n\
+             barge_in_ms = 240\n\
+             barge_in_threshold_boost = 220\n\
+             echo_tail_ms = 350\n\
+             speak_progress = true\n",
         )
         .expect("parse");
         let cfg = apply(&default_table(), &user).expect("apply");
@@ -124,6 +172,13 @@ mod tests {
         assert_eq!(cfg.opencoder.max_utterance_ms, 45_000);
         assert_eq!(cfg.opencoder.timeout_ms, 90_000);
         assert!(!cfg.opencoder.notify);
+        assert!(!cfg.opencoder.duplex);
+        assert_eq!(cfg.opencoder.aec_mode, AecMode::Software);
+        assert!(!cfg.opencoder.barge_in);
+        assert_eq!(cfg.opencoder.barge_in_ms, 240);
+        assert_eq!(cfg.opencoder.barge_in_threshold_boost, 220);
+        assert_eq!(cfg.opencoder.echo_tail_ms, 350);
+        assert!(cfg.opencoder.speak_progress);
     }
 
     #[test]
@@ -145,6 +200,16 @@ mod tests {
             ),
             ("[opencoder]\ntimeout_ms = 1000\n", "opencoder.timeout_ms:"),
             ("[opencoder]\nnotify = \"yes\"\n", "opencoder.notify:"),
+            ("[opencoder]\naec_mode = \"magic\"\n", "opencoder.aec_mode:"),
+            ("[opencoder]\nbarge_in_ms = 20\n", "opencoder.barge_in_ms:"),
+            (
+                "[opencoder]\nbarge_in_threshold_boost = 50\n",
+                "opencoder.barge_in_threshold_boost:",
+            ),
+            (
+                "[opencoder]\necho_tail_ms = 5000\n",
+                "opencoder.echo_tail_ms:",
+            ),
         ] {
             let parsed = parse(toml).expect("syntax");
             let err = apply(&default_table(), &parsed).unwrap_err();

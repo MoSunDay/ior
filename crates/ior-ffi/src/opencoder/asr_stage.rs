@@ -1,8 +1,9 @@
-//! Concurrent ASR intake stage (`ior-oc-asr`) for OpenCoder voice mode.
+//! Concurrent ASR intake stage (`ior-oc-asr`) for OpenCoder full-duplex mode.
 //!
-//! Runs final ASR + personal lexicon correction in parallel with any active
-//! `opencoder run` execution so a spoken supplement is confirmed as non-empty
-//! speech BEFORE interrupting the running turn with a preemptive `steer`!
+//! Runs final ASR + personal lexicon correction in parallel with both active
+//! `opencoder run` execution and `ior-oc-tts` playback. Drops leaked self-echo
+//! transcripts via [`super::echo_guard`], stops any remaining TTS on real user
+//! speech, and triggers preemptive `steer` whenever OpenCoder is still running.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use voice::engine;
 use crate::voice::lexicon_snapshot;
 use crate::voice::VoiceSettings;
 
+use super::echo_guard::{self, RecentSpokenLog};
 use super::notify;
 use super::settings::OpencoderSettings;
 use super::signals::{self, OcEvent, OcSignals, Utterance};
@@ -39,6 +41,7 @@ pub fn run(
     event_tx: &Sender<OcEvent>,
     utterance_rx: Receiver<Utterance>,
     cmd_tx: Sender<TranscribedCommand>,
+    spoken_log: Arc<RecentSpokenLog>,
 ) {
     loop {
         if signals::is_exited(signals) {
@@ -58,10 +61,8 @@ pub fn run(
             continue;
         }
 
-        // Only flip panel to Transcribing if OpenCoder is currently idle;
-        // if OpenCoder is running, keep showing Running until ASR confirms real speech.
         let was_running = signals::is_running(signals);
-        if !was_running {
+        if !was_running && !signals::is_tts_playing(signals) {
             let _ = event_tx.send(OcEvent::Transcribing { queued: remaining });
         }
 
@@ -69,6 +70,21 @@ pub fn run(
             Ok(Some(text)) => {
                 if signals::is_exited(signals) || utt.gen != signals::turn_gen(signals) {
                     continue;
+                }
+                let tts_active = signals::is_tts_playing(signals);
+                let echo_window = oc.echo_tail_ms.saturating_add(3_000);
+                if oc.duplex
+                    && echo_guard::is_likely_self_echo(&text, &spoken_log, tts_active, echo_window)
+                {
+                    eprintln!("ior: opencoder: dropped self-echo transcript -> {text}");
+                    if !signals::is_running(signals) {
+                        let _ = event_tx.send(OcEvent::IdleListening);
+                    }
+                    continue;
+                }
+                if tts_active {
+                    let count = signals::request_barge_in(signals);
+                    let _ = event_tx.send(OcEvent::BargeIn { count });
                 }
                 let running_now = signals::is_running(signals);
                 let _ = cmd_tx.send(TranscribedCommand {
@@ -92,7 +108,6 @@ pub fn run(
                 }
             }
             Ok(None) => {
-                // Blank noise/click: if OpenCoder was running, leave it untouched!
                 if !signals::is_exited(signals) && !signals::is_running(signals) {
                     let _ = event_tx.send(OcEvent::IdleListening);
                 }

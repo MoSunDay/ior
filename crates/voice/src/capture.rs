@@ -112,11 +112,31 @@ pub fn macos_auto_commands(sample_rate: u32) -> Vec<Vec<String>> {
 /// tests stub capture with `cat fixture.wav`). `None` when `auto` finds
 /// no recorder or the custom command is empty.
 pub fn resolve_capture_command(command: &str, sample_rate: u32) -> Option<Vec<String>> {
+    resolve_capture_command_with_target(command, sample_rate, None)
+}
+
+/// Like [`resolve_capture_command`], binding `pw-record --target` or
+/// `parec --device` to an optional PipeWire AEC virtual source when provided.
+pub fn resolve_capture_command_with_target(
+    command: &str,
+    sample_rate: u32,
+    target_source: Option<&str>,
+) -> Option<Vec<String>> {
     let trimmed = command.trim();
     if trimmed == "auto" {
-        return auto_commands(sample_rate)
+        let mut argv = auto_commands(sample_rate)
             .into_iter()
-            .find(|argv| find_in_path(&argv[0]).is_some());
+            .find(|argv| find_in_path(&argv[0]).is_some())?;
+        if let Some(src) = target_source.filter(|s| !s.trim().is_empty()) {
+            if argv[0] == "pw-record" {
+                argv.insert(1, "--latency=20ms".into());
+                argv.insert(2, "--target".into());
+                argv.insert(3, src.to_string());
+            } else if argv[0] == "parec" {
+                argv.insert(1, format!("--device={src}"));
+            }
+        }
+        return Some(argv);
     }
     let argv: Vec<String> = trimmed.split_whitespace().map(String::from).collect();
     (!argv.is_empty()).then_some(argv)

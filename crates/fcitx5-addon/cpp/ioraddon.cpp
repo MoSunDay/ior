@@ -572,12 +572,17 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
         in.state = ocState;
         in.sessionOpen = ior_engine_opencoder_session_open(raw_) != 0u;
         in.speaking = ior_engine_opencoder_speaking(raw_) != 0u;
+        in.duplexEnabled = ior_engine_opencoder_duplex_enabled(raw_) != 0u;
+        in.ttsPlaying = ior_engine_opencoder_tts_playing(raw_) != 0u;
         in.turnCount = ior_engine_opencoder_turn_count(raw_);
         in.queuedCount = ior_engine_opencoder_queued_count(raw_);
+        in.bargeInCount = ior_engine_opencoder_barge_in_count(raw_);
         in.hotkeyName = ior_engine_opencoder_hotkey_name(raw_);
         in.liveTranscript = ior_engine_opencoder_live_transcript(raw_);
         in.command = ior_engine_opencoder_command_text(raw_);
         in.output = ior_engine_opencoder_output_text(raw_);
+        in.ttsText = ior_engine_opencoder_tts_text(raw_);
+        in.aecMode = ior_engine_opencoder_aec_mode(raw_);
         in.error = ior_engine_opencoder_last_error(raw_);
 
         const auto layout = ior::buildOpencoderPanelLayout(in);

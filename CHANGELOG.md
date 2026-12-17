@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### feat(voice,opencoder,fcitx5,macos)：`Ctrl+K` OpenCoder 语音全双工实现（流式 TTS / 双层 AEC / 毫秒级 Barge-in 打断 / 双端对齐）（2026-12-17）
+
+- **二进制安全 HTTP 与全双工配置底座（`net::http_raw` + `ior-config`）**：
+  - 新增 `crates/net/src/http_raw.rs`：零第三方依赖、零 `unsafe` 二进制安全 `RawResponse` 与 ≤200 ms 可取消 `post_raw_until`（`http://` 原生 `TcpStream` + `https://` `curl` 原始字节流）。
+  - `ior-config` 新增顶层 `[tts]`（16 键、`TtsEngineMode` 7 档策略、`TtsAudioFormat` `wav|pcm`、`api_key` Debug 脱敏）与 `[opencoder]` 全双工参数（`duplex`, `aec_mode`, `barge_in`, `barge_in_ms`, `barge_in_threshold_boost`, `echo_tail_ms`, `speak_progress`），100% 向后兼容既有 `ior.toml`。
+- **流式分句、多引擎 TTS 降级链与可打断播放器（`voice::{sentence_split, tts_remote, tts_local, tts_engine, echo_ref, playback}`）**：
+  - 新增增量 Markdown 清洗分句器 `sentence_split`（跳代码块、剥标记/链接 URL、32 字逗号软切降首句延迟）；OpenAI 兼容 `/v1/audio/speech` 客户端 `tts_remote`（支持扩展 WAV/立体声混单/流式占位长度）与本地多后端降级链（`sherpa-onnx-offline-tts` / `piper` / `espeak-ng` 中文 `cmn` / macOS `say` / 自定义命令）。
+  - 新增 `playback::play_pcm_chunked` 与共享 `EchoRefBuffer`：20 ms 节拍分帧推入 `pw-play --media-role=Communication --latency=20ms [--target <sink>] -`（兜底 `paplay`/`aplay`），实时软件降音（-13 dB Ducking）并在打断时即时 `SIGKILL` 播放进程组。
+- **双层回声消除与双讲检测（`voice::{aec, pipewire_aec}`）**：
+  - 实现纯 Rust 零依赖自适应延迟估计（0–160 ms）+ 试探性 48-tap NLMS 回声消除 + 双讲检测（DTD：单讲收敛 ERLE ≥ 12 dB 且 0 冷启动误触发，双讲冻结权重并保真近端人声）。
+  - Linux 宿主机自动托管 PipeWire WebRTC `module-echo-cancel` 隔离虚拟源/汇（`Drop` 强制 `pactl unload-module` 零泄漏），不可用或非 Linux 无缝降级 `software-nlms`。
+- **四阶段全双工并发管线、C ABI v3 纯增补与双端对齐（`ior-ffi::opencoder` + `fcitx5-addon` + `macos-imk`）**：
+  - `ior-oc-capture`、`ior-oc-asr`（含 `echo_guard` 文本自回声二次防线与 25 个打断短词豁免）、`ior-oc-exec` 流式喂句与 `ior-oc-tts` 四线程协同：首句在 `opencoder run` 仍运行时即开播；播报中真双讲 40 ms 软降音、满 `barge_in_ms` 毫秒级硬打断并保留开句 pre-roll，无缝续接同 `session_id` 新轮或 `steer` 强制转向；`Esc` 静音/中断当前轮不退会话，`Ctrl+K` < 2 s 完整回收。
+  - C ABI v3 纯增补 `IOR_OPENCODER_STATE_SPEAKING = 5` 与 5 个只读符号；Linux fcitx5（`voice_panel.{h,cpp}` / `ioraddon.cpp`）与 macOS IMK（`VoicePanelBuilder.swift`）100% 同步渲染全双工播报与打断听写状态；`scripts/voice-doctor.sh` 增补 5b 层全双工就绪体检。
+
 ### fix(fcitx5)：修复 X11/Wayland 跨窗口切换后 OpenCoder「执行中…」浮窗残留无法关闭的问题（2026-12-17）
 
 - **根因**：`fcitx5 classicui` 对 X11/XWayland（如微信）与 Wayland（如 `terminator-rust`）分别维护独立浮窗。此前 `IorEngine::reset()` 在 OpenCoder 活跃期间仍对失焦的旧 IC 重绘面板，且未跟踪单面板属主 IC 或清理其他 IC，导致焦点从 X11 窗口切回 Wayland 并退出 `Ctrl+K` 后，X11 侧 `"Fcitx5 Input Window"` 仍滞留 `IsViewable` 无法关闭。

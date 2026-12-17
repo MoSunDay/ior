@@ -267,7 +267,33 @@ Debug 输出与 `voice-doctor.sh` 只报已设/未设、从不回显。能用环
 | 二期 V1.6 ✅ 实时预览（默认开） | 录音期间用远端 trailing-window 重转写合成实时字幕（本地引擎不参与 partials，`voice.live = false` 关闭）；结束录音仍走全量引擎链并一次性上屏 |
 | 二期 V1.7 ✅ 按住=LLM 会话（交互已被 V1.8 取代） | C ABI v2→v3：一次按住 = 一个 chat 会话（`voice_start`/`voice_finish`/`voice_transcript_text` 替换 toggle/stop/hotkey_mode）；live 转写+回答预览、松开最终 ASR+LLM 上屏、Esc/失焦取消、零持久化；新增 `net` crate，`llm` 重写为 chat 客户端；真机 E2E 20 项 + 宿主直驱 30 项通过（`docs/VOICE-E2E-V3.md`） |
 | 二期 V1.8 ✅ toggle + ctrl+1 润色开关 + 顶层 `[asr]` | `` ctrl+` `` 第一次按开始、再按结束并上屏（松开不再结束录音，50 ms 宽限只吞自动重复）；录音中 `ctrl+1` 开关润色（`voice.polish_hotkey`，`none` 关闭；未开启不调用 LLM，光标上下文不再进 prompt）；最终轮全量重转写（不自回喂 live `prompt`，避开 Qwen3-ASR 重复环）；`[llm.asr]` → 顶层 `[asr]`（旧键弃用告警、顶层优先），`llm.live` / `llm.surrounding_chars` 移除；`[asr]` / `[llm]` 新增 `protocol` / `api_key`（优先于 `api_key_env`），默认端点对齐现网 node02 ASR + node04 Qwen3.8-27B；C ABI 仍 v3 纯追加 5 个润色符号（34 → 39）；单测 525 项、`voice-doctor.sh --full`、宿主直驱（39+34 项）与真机 GUI E2E（C01–C20 + D01/D02 + T0–T2 共 27 项）2026-12-09 全部通过（见 `docs/VOICE-E2E-V3.md` 与 `features/changelog/2026-12-07/voice-toggle-polish-openai-config.md`） |
+| 二期 V1.9 ✅ `Ctrl+K` 语音全双工对话 | 持续 OpenCoder 语音控制升级为真全双工：流式 Markdown 清洗与增量分句 TTS 播报（首句边生成边朗读，支持远端 OpenAI `/v1/audio/speech` + 本地 `sherpa-onnx`/`piper`/`espeak-ng`/macOS `say`/自定义命令多引擎自动降级链）；Linux PipeWire WebRTC `module-echo-cancel` 托管会话 + 纯 Rust 零依赖自适应 NLMS 回声消除/双讲检测（DTD）+ 文本层自回声守卫三层防自触发；20 ms 分帧播放支持人声 40 ms 软降音（Ducking）与 `barge_in_ms` 毫秒级硬打断（零丢开句 pre-roll，无缝衔接新轮或 `steer` 强制转向）；新增顶层 `[tts]` 与 `[opencoder]` 全双工配置、C ABI v3 纯增补 5 符号与 `STATE_SPEAKING = 5`，Linux fcitx5 / macOS IMK 双端面板 100% 对齐 |
 | 二期 V2~V4 | 语音：V2 本地 VAD+流式 ASR → V3 批量精解码 → V4 常驻 GPU 引擎槽位与模型管理 |
+
+### 全双工语音配置（`[tts]` 与 `[opencoder]`）
+
+```toml
+[tts]
+enabled = true
+engine = "auto"               # auto | remote | sherpa | piper | espeak | say | custom
+fallback = true               # 远端不可达/失败时自动降级本地可用引擎
+endpoint = ""                 # 可选 OpenAI 兼容 /v1/audio/speech（如 http://node02:8880/v1/audio/speech）
+model = "tts-1"
+voice = "zh"
+api_key_env = "IOR_TTS_API_KEY"
+response_format = "wav"       # wav | pcm
+speed_percent = 100           # 50..=200
+playback_command = "auto"     # auto -> pw-play / paplay / aplay
+
+[opencoder]
+duplex = true                 # 开启 Ctrl+K 语音全双工（false 退回静默半双工）
+aec_mode = "auto"             # auto | pipewire | software | off
+barge_in = true               # 播报期间开口自动降音并打断
+barge_in_ms = 160             # 确认真打断的持续非回声人声时长 (60..=1000 ms)
+barge_in_threshold_boost = 180 # 软件 AEC 播报期阈值倍率百分比 (100..=400)
+echo_tail_ms = 250            # 播报结束后的声学混响尾窗 (0..=1500 ms)
+speak_progress = false        # 是否简短朗读工具进度行
+```
 
 ## 数据版权注意
 

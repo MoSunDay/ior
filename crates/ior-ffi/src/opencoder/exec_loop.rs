@@ -1,7 +1,8 @@
 //! OpenCoder session executor thread (`ior-oc-exec`): spawns the concurrent
-//! ASR intake stage (`asr_stage`), maintains the persistent `opencoder`
-//! session ID across turns until `Ctrl+K` exits, and forcibly steers an
-//! in-flight turn immediately whenever supplementary voice input arrives.
+//! ASR intake stage (`asr_stage`) and full-duplex streaming TTS stage
+//! (`tts_stage`), maintains the persistent `opencoder` session ID across turns
+//! until `Ctrl+K` exits, streams spoken sentences as output arrives, and
+//! forcibly steers an in-flight turn immediately on supplementary speech.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -11,15 +12,20 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
+use voice::echo_ref::EchoRefBuffer;
+use voice::sentence_split;
+
 use crate::voice::VoiceSettings;
 
 use super::asr_stage::{self, TranscribedCommand};
 use super::desktop_ctx;
+use super::echo_guard;
 use super::notify;
 use super::oc_env;
 use super::runner::{self, CancelReason, TurnError, TurnRequest};
-use super::settings::OpencoderSettings;
-use super::signals::{self, OcEvent, OcSignals, Utterance};
+use super::settings::{self, OpencoderSettings};
+use super::signals::{self, OcEvent, OcSignals, TtsJob, Utterance};
+use super::tts_stage;
 
 const RECV_POLL: Duration = Duration::from_millis(50);
 
@@ -43,16 +49,45 @@ pub fn run(
     signals: &Arc<OcSignals>,
     event_tx: &Sender<OcEvent>,
     utterance_rx: Receiver<Utterance>,
+    echo_ref: Arc<EchoRefBuffer>,
 ) {
+    let spoken_log = Arc::new(echo_guard::new_spoken_log());
     let (cmd_tx, cmd_rx) = mpsc::channel::<TranscribedCommand>();
     let asr_oc = oc.clone();
     let asr_voice = voice.clone();
     let asr_sig = Arc::clone(signals);
     let asr_ev = event_tx.clone();
+    let asr_spoken = Arc::clone(&spoken_log);
     let asr_handle = std::thread::Builder::new()
         .name("ior-oc-asr".to_string())
-        .spawn(move || asr_stage::run(&asr_oc, &asr_voice, &asr_sig, &asr_ev, utterance_rx, cmd_tx))
+        .spawn(move || {
+            asr_stage::run(
+                &asr_oc,
+                &asr_voice,
+                &asr_sig,
+                &asr_ev,
+                utterance_rx,
+                cmd_tx,
+                asr_spoken,
+            )
+        })
         .expect("spawn ior-oc-asr");
+
+    let (tts_tx, tts_handle) = if settings::duplex_active(oc) {
+        let (tx, rx) = mpsc::channel::<TtsJob>();
+        let tts_oc = oc.clone();
+        let tts_sig = Arc::clone(signals);
+        let tts_ev = event_tx.clone();
+        let tts_ref = Arc::clone(&echo_ref);
+        let tts_spoken = Arc::clone(&spoken_log);
+        let handle = std::thread::Builder::new()
+            .name("ior-oc-tts".to_string())
+            .spawn(move || tts_stage::run(&tts_oc, &tts_sig, &tts_ev, rx, tts_ref, tts_spoken))
+            .expect("spawn ior-oc-tts");
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
 
     if oc.uses_dedicated_env && !cfg!(test) {
         oc_env::ensure_dedicated_env(&oc.workdir);
@@ -91,6 +126,10 @@ pub fn run(
                 is_steer |= extra.steered;
             }
         }
+
+        // Flush any previous turn's lingering TTS before starting this turn.
+        let turn_tts_epoch = signals::bump_tts_epoch(signals);
+        let mut splitter = sentence_split::new_splitter();
 
         turn_count = turn_count.saturating_add(1);
         let queued_now = signals::queued(signals);
@@ -141,9 +180,34 @@ pub fn run(
             &req,
             |text| {
                 let _ = event_tx.send(OcEvent::RunOutput(text.to_string()));
+                if let Some(tx) = tts_tx.as_ref() {
+                    if signals::tts_epoch(signals) == turn_tts_epoch {
+                        for sentence in sentence_split::push_cumulative(&mut splitter, text) {
+                            let _ = tx.send(TtsJob {
+                                gen: cur_gen,
+                                epoch: turn_tts_epoch,
+                                text: sentence,
+                            });
+                        }
+                    }
+                }
             },
             |prog| {
                 let _ = event_tx.send(OcEvent::RunProgress(prog.to_string()));
+                if oc.speak_progress {
+                    if let Some(tx) = tts_tx.as_ref() {
+                        if signals::tts_epoch(signals) == turn_tts_epoch {
+                            let clean = sentence_split::sanitize_for_speech(prog);
+                            if !clean.is_empty() {
+                                let _ = tx.send(TtsJob {
+                                    gen: cur_gen,
+                                    epoch: turn_tts_epoch,
+                                    text: clean,
+                                });
+                            }
+                        }
+                    }
+                }
             },
             || {
                 if signals::is_exited(signals) {
@@ -174,6 +238,24 @@ pub fn run(
                 } else {
                     done.output
                 };
+                if let Some(tx) = tts_tx.as_ref() {
+                    if signals::tts_epoch(signals) == turn_tts_epoch {
+                        for sentence in sentence_split::push_cumulative(&mut splitter, &reply) {
+                            let _ = tx.send(TtsJob {
+                                gen: cur_gen,
+                                epoch: turn_tts_epoch,
+                                text: sentence,
+                            });
+                        }
+                        if let Some(tail) = sentence_split::flush(&mut splitter) {
+                            let _ = tx.send(TtsJob {
+                                gen: cur_gen,
+                                epoch: turn_tts_epoch,
+                                text: tail,
+                            });
+                        }
+                    }
+                }
                 eprintln!("ior: opencoder: turn #{turn_count} done (session={sid_str})");
                 notify::send(
                     oc.notify,
@@ -190,12 +272,11 @@ pub fn run(
                 });
             }
             Err(TurnError::Steered { session_id: sid }) => {
+                let _ = signals::bump_tts_epoch(signals);
                 if let Some(s) = sid {
                     session_id = Some(s);
                 }
                 if session_id.is_none() {
-                    // Interrupted before Turn 1 persisted a session ID: carry original
-                    // intent forward so nothing is dropped when the steer turn runs.
                     carry_unpersisted = Some(display_cmd);
                 }
                 eprintln!(
@@ -204,6 +285,7 @@ pub fn run(
                 );
             }
             Err(TurnError::Cancelled { session_id: sid }) => {
+                let _ = signals::bump_tts_epoch(signals);
                 if let Some(s) = sid {
                     session_id = Some(s);
                 }
@@ -218,6 +300,7 @@ pub fn run(
                 let _ = event_tx.send(OcEvent::TurnCancelled);
             }
             Err(TurnError::TimedOut) => {
+                let _ = signals::bump_tts_epoch(signals);
                 let msg = format!("执行超时 ({}s)", oc.timeout_ms / 1_000);
                 eprintln!("ior: opencoder: turn #{turn_count} {msg}");
                 notify::send(oc.notify, "OpenCoder 执行超时", &msg, 5_000, true);
@@ -228,6 +311,7 @@ pub fn run(
                 });
             }
             Err(TurnError::SpawnFailed(msg)) => {
+                let _ = signals::bump_tts_epoch(signals);
                 eprintln!("ior: opencoder: {msg}");
                 notify::send(oc.notify, "OpenCoder 启动失败", &msg, 5_000, true);
                 let _ = event_tx.send(OcEvent::TurnError {
@@ -241,6 +325,7 @@ pub fn run(
                 session_id: err_sid,
                 ..
             }) => {
+                let _ = signals::bump_tts_epoch(signals);
                 if let Some(sid) = err_sid {
                     session_id = Some(sid);
                 }
@@ -256,6 +341,10 @@ pub fn run(
     }
 
     signals::set_running(signals, false);
+    drop(tts_tx);
+    if let Some(handle) = tts_handle {
+        let _ = handle.join();
+    }
     let _ = asr_handle.join();
 }
 

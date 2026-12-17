@@ -21,16 +21,25 @@
 //! it, and `voice.polish_hotkey` toggles LLM polish while recording (see
 //! the addon's `voice` module).
 
+pub mod aec;
 pub mod asr;
 pub mod asr_hotwords;
 pub mod capture;
 pub mod context;
+pub mod echo_ref;
 pub mod engine;
 pub mod hotkey;
 pub mod pcm_stream;
+pub mod pipewire_aec;
+pub mod playback;
 pub mod sensevoice;
+pub mod sentence_split;
 pub mod sherpa_hotwords;
 mod temp_wav;
+pub mod tts_engine;
+pub mod tts_local;
+mod tts_local_proc;
+pub mod tts_remote;
 pub mod vad;
 
 /// One downloadable model in the phase-2 voice manifest.

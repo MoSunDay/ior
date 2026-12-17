@@ -4,5 +4,6 @@
 
 pub mod auth;
 pub mod http;
+pub mod http_raw;
 pub mod https;
 pub mod json;

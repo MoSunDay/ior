@@ -25,6 +25,7 @@ constexpr uint32_t kOpencoderStateListening = 1;
 constexpr uint32_t kOpencoderStateTranscribing = 2;
 constexpr uint32_t kOpencoderStateRunning = 3;
 constexpr uint32_t kOpencoderStateError = 4;
+constexpr uint32_t kOpencoderStateSpeaking = 5;
 
 // Panel column and line budgets (56 half-width columns == 28 CJK glyphs,
 // closely matching the width of the top hotkey hint bar so the popup does not
@@ -87,15 +88,20 @@ std::string wrapVoiceBlock(std::string_view text, size_t maxCols,
                            bool keepTail);
 
 struct OpencoderPanelInput {
-    uint32_t state = 0; // 1 listening, 2 transcribing, 3 running, 4 error
+    uint32_t state = 0; // 1 listening, 2 transcribing, 3 running, 4 error, 5 speaking
     bool sessionOpen = false;
     bool speaking = false;
+    bool duplexEnabled = false;
+    bool ttsPlaying = false;
     uint32_t turnCount = 0;
     uint32_t queuedCount = 0;
+    uint32_t bargeInCount = 0;
     std::string hotkeyName; // e.g. "ctrl+k"
     std::string liveTranscript;
     std::string command;
     std::string output;
+    std::string ttsText;
+    std::string aecMode;
     std::string error;
 };
 
