@@ -27,8 +27,10 @@ pub struct OpencoderSettings {
     /// Resolved working directory (`--workdir`).
     pub workdir: PathBuf,
     /// True when `opencoder.workdir` was empty and resolved to the dedicated
-    /// `ior-desktop-ui` Env workspace.
+    /// UI-control Env workspace.
     pub uses_dedicated_env: bool,
+    /// Specification for the dedicated OpenCoder Env (`config.json` + `cli.json` + `skills.json`).
+    pub env_spec: oc_env::DedicatedEnvSpec,
     /// Optional `--model` override.
     pub model: String,
     /// Optional `--agent` override.
@@ -45,7 +47,7 @@ pub struct OpencoderSettings {
     pub max_utterance_ms: u32,
     /// Per-turn `opencoder run` wall-clock timeout (ms).
     pub timeout_ms: u64,
-    /// Emit desktop notifications (`notify-send`) on key transitions.
+    /// Emit desktop notifications (`notify-send`) on key transitions (default `false`).
     pub notify: bool,
     /// Enable full-duplex voice conversation (streaming TTS + AEC + barge-in).
     pub duplex: bool,
@@ -88,6 +90,15 @@ pub fn settings_from_config(
     let command_argv = parse_command_argv(&oc.command);
     let uses_dedicated_env = oc.workdir.trim().is_empty();
     let workdir = resolve_workdir(&oc.workdir);
+    let env_spec = oc_env::DedicatedEnvSpec {
+        env_name: oc.env.trim().to_string(),
+        provider: oc.env_provider.trim().to_string(),
+        base_url: oc.env_base_url.trim().to_string(),
+        model: oc.env_model.trim().to_string(),
+        api_key: oc.env_api_key.trim().to_string(),
+        api_key_env: oc.env_api_key_env.trim().to_string(),
+        context_limit: oc.env_context_limit,
+    };
     let tts_chain = resolve_tts_from_config(tts);
     OpencoderSettings {
         enabled: oc.enabled,
@@ -96,6 +107,7 @@ pub fn settings_from_config(
         command_argv,
         workdir,
         uses_dedicated_env,
+        env_spec,
         model: oc.model.trim().to_string(),
         agent: oc.agent.trim().to_string(),
         system_prompt: oc.system_prompt.trim().to_string(),

@@ -286,6 +286,12 @@ speed_percent = 100           # 50..=200
 playback_command = "auto"     # auto -> pw-play / paplay / aplay
 
 [opencoder]
+env = "ior-desktop-ui"                       # 场景专属 OpenCoder Env（隔离 config/CLI/skills，不影响全局与其他仓库）
+env_provider = "node03-qwen4"                # Env 内注册的 provider 键名
+env_base_url = "http://node03:9001/v1"       # Node03 ORLM Qwen4 OpenAI 兼容端点（留空则保留手工编辑的 Env config.json）
+env_model = "Qwen4-35B-A3B-FP8"              # Node03 千问4 模型 ID（同时绑定 model / modes.act / modes.plan）
+env_context_limit = 312000                   # 匹配 Node03 Qwen4 max_model_len（0 表示省略）
+notify = false                # 默认不弹桌面系统通知，仅用输入法浮窗显示（true 开启 notify-send）
 duplex = true                 # 开启 Ctrl+K 语音全双工（false 退回静默半双工）
 aec_mode = "auto"             # auto | pipewire | software | off
 barge_in = true               # 播报期间开口自动降音并打断

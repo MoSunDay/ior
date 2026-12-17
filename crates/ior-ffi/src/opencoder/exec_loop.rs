@@ -90,7 +90,7 @@ pub fn run(
     };
 
     if oc.uses_dedicated_env && !cfg!(test) {
-        oc_env::ensure_dedicated_env(&oc.workdir);
+        oc_env::ensure_dedicated_env_with_spec(&oc.workdir, &oc.env_spec);
     }
     let live_env = desktop_ctx::capture_live_env();
     let startup_prompt = desktop_ctx::build_startup_system_prompt(&live_env, &oc.system_prompt);

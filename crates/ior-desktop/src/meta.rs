@@ -8,7 +8,7 @@ use crate::cairo_grid::{
     capture_logical_screenshot, draw_som_boxes_on_png, make_temp_desktop_path,
 };
 use crate::input_parse::has_flag;
-use crate::json::{json_obj, to_json, JsonVal};
+use crate::json::{json_obj, obj_get, obj_str, parse_json, to_json, JsonVal};
 use crate::tray::{query_tray, tray_item_to_json};
 
 #[cfg(not(target_os = "linux"))]
@@ -125,12 +125,34 @@ pub fn cmd_doctor(args: &[String]) -> i32 {
     let has_opencoder = find_executable_on_path("opencoder");
     let has_atspi_native = a11y::is_native_atspi_available();
     let has_atspi_bus = a11y::detect_atspi_bus();
-    let env_cli_path = std::env::var("HOME")
+    let env_dir = std::env::var("HOME")
         .ok()
         .filter(|s| !s.is_empty())
-        .map(|h| format!("{h}/.opencoder/envs/ior-desktop-ui/cli.json"))
+        .map(|h| format!("{h}/.opencoder/envs/ior-desktop-ui"))
         .unwrap_or_default();
+    let env_cli_path = if env_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{env_dir}/cli.json")
+    };
+    let env_cfg_path = if env_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{env_dir}/config.json")
+    };
+    let env_skills_path = if env_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{env_dir}/skills.json")
+    };
     let has_env_cli = !env_cli_path.is_empty() && Path::new(&env_cli_path).exists();
+    let has_env_cfg = !env_cfg_path.is_empty() && Path::new(&env_cfg_path).exists();
+    let has_env_skills = !env_skills_path.is_empty() && Path::new(&env_skills_path).exists();
+    let (env_model, env_base_url) = if has_env_cfg {
+        read_env_model_summary(&env_cfg_path)
+    } else {
+        (String::new(), String::new())
+    };
     let ok = wl.connected
         && wl.seat
         && wl.foreign_toplevel
@@ -201,6 +223,11 @@ pub fn cmd_doctor(args: &[String]) -> i32 {
                     ("name", JsonVal::Str("ior-desktop-ui".into())),
                     ("cli_registered", JsonVal::Bool(has_env_cli)),
                     ("cli_path", JsonVal::Str(env_cli_path)),
+                    ("config_present", JsonVal::Bool(has_env_cfg)),
+                    ("config_path", JsonVal::Str(env_cfg_path)),
+                    ("skills_present", JsonVal::Bool(has_env_skills)),
+                    ("model", JsonVal::Str(env_model)),
+                    ("base_url", JsonVal::Str(env_base_url)),
                 ]),
             ),
         ]);
@@ -219,8 +246,29 @@ pub fn cmd_doctor(args: &[String]) -> i32 {
     println!("screen\t{sw}x{sh}\torigin={ox},{oy}");
     println!("tools\tgrim={has_grim}\twl-copy={has_wl_copy}\twl-paste={has_wl_paste}\topencoder={has_opencoder}");
     println!("a11y\tnative={has_atspi_native}\tbus={has_atspi_bus}");
-    println!("opencoder_env\tior-desktop-ui\tcli_registered={has_env_cli}");
+    println!(
+        "opencoder_env\tior-desktop-ui\tcli_registered={has_env_cli}\tconfig_present={has_env_cfg}\tskills_present={has_env_skills}\tmodel={}\tbase_url={}",
+        if env_model.is_empty() { "-" } else { &env_model },
+        if env_base_url.is_empty() { "-" } else { &env_base_url }
+    );
     i32::from(!ok)
+}
+
+fn read_env_model_summary(config_path: &str) -> (String, String) {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return (String::new(), String::new());
+    };
+    let Ok(val) = parse_json(&raw) else {
+        return (String::new(), String::new());
+    };
+    let model = obj_str(&val, "model").unwrap_or("").to_string();
+    let base_url = model
+        .split_once('/')
+        .and_then(|(prov, _)| obj_get(&val, "providers").and_then(|p| obj_get(p, prov)))
+        .and_then(|p| obj_str(p, "base_url"))
+        .unwrap_or("")
+        .to_string();
+    (model, base_url)
 }
 
 pub fn cmd_list_tools(args: &[String]) -> i32 {

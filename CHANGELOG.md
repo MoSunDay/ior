@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+### fix(opencoder)：默认关闭 `Ctrl+K` OpenCoder 桌面系统通知（`opencoder.notify = false`）（2026-12-17）
+
+- 将 `[opencoder].notify` 默认值由 `true` 调整为 `false`，`Ctrl+K` 激活/运行/退出仅通过输入法浮窗展示状态，不再默认弹出 `notify-send` 系统消息；需要时仍可在 `config.toml` 中显式设置 `notify = true` 开启。
+
+### feat(opencoder,ior-config,ior-desktop)：专属 UI OpenCoder Env（`ior-desktop-ui`）隔离配置 Node03 千问4（`Qwen4-35B-A3B-FP8`）模型（2026-12-17）
+
+- **用足 OpenCoder Env 隔离能力（`config.json` + `cli.json` + `skills.json`）**：
+  - `ior-config` 在 `[opencoder]` 新增 `env`（默认 `"ior-desktop-ui"`）、`env_provider`（默认 `"node03-qwen4"`）、`env_base_url`（默认 `"http://node03:9001/v1"`）、`env_model`（默认 `"Qwen4-35B-A3B-FP8"`）、`env_api_key`（Debug 脱敏）、`env_api_key_env` 与 `env_context_limit`（默认 `312000`）。
+  - `ior-ffi::opencoder::oc_env` 自动按 `0600` 原子同步 `~/.opencoder/envs/<env>/config.json`，完整注册 `node03-qwen4` provider（`http://node03:9001/v1`、`chat_completions`）并同时锁定顶层 `model` 与 `modes.act.model` / `modes.plan.model`，防止全局 `~/.opencoder/config.json` 中的 `modes` 配置穿透覆盖；`cli.json`（`ior-desktop`）与 `skills.json`（禁用 `chrome-headless`）继续仅作用于专属 UI 工作区，全局与其他仓库完全不受影响。清空 `env_base_url`/`env_model` 可退回手工维护模式。
+  - `runner::spawn_opencoder` 为专属 Env 下的内网模型主机（如 `node03` / 私网 IP）自动补齐 `NO_PROXY`/`no_proxy`，避免系统 SOCKS5/HTTP 代理截断内网请求。
+  - `ior-desktop doctor` 增补专属 Env 的 `config_present`/`skills_present`/`model`/`base_url` 状态诊断。
+
 ### feat(voice,opencoder,fcitx5,macos)：`Ctrl+K` OpenCoder 语音全双工实现（流式 TTS / 双层 AEC / 毫秒级 Barge-in 打断 / 双端对齐）（2026-12-17）
 
 - **二进制安全 HTTP 与全双工配置底座（`net::http_raw` + `ior-config`）**：
