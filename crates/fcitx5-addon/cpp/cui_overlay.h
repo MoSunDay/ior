@@ -73,6 +73,10 @@ void cuiOverlayDisplayMetrics(const CuiOverlayState& state, int32_t& outW,
 void cuiOverlayX11Metrics(const CuiOverlayState& state, int32_t& outW,
                           int32_t& outH);
 
+// Computes the exact physical pixel scale for X11/XWayland surfaces so that
+// XWayland apps (e.g. WeChat) match native Wayland physical size identically.
+double computeX11PixelScale(const CuiOverlayState& state, double icScaleFactor);
+
 // Dispatches pending display/pointer events non-blockingly.
 bool dispatchCuiOverlay(CuiOverlayState& state);
 bool dispatchCuiOverlayX11(CuiOverlayState& state);

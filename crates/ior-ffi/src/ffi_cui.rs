@@ -150,6 +150,57 @@ pub unsafe extern "C" fn ior_cui_render(
     }
 }
 
+/// Renders the active CUI panel at an exact (possibly fractional, e.g. 1.5x)
+/// physical pixel scale while keeping `out_logical_w`/`out_logical_h` in DIP
+/// units (for X11/XWayland pixel-exact fractional DPI parity with Wayland).
+///
+/// # Safety
+///
+/// `engine` and non-null output pointers must be valid and writable.
+#[no_mangle]
+pub unsafe extern "C" fn ior_cui_render_exact(
+    engine: *mut IorEngine,
+    pixel_scale: f64,
+    system_dark: u32,
+    now_ms: u64,
+    out_w_px: *mut u32,
+    out_h_px: *mut u32,
+    out_logical_w: *mut u32,
+    out_logical_h: *mut u32,
+) -> *const u8 {
+    let write_dims = |w: u32, h: u32, lw: u32, lh: u32| {
+        if !out_w_px.is_null() {
+            *out_w_px = w;
+        }
+        if !out_h_px.is_null() {
+            *out_h_px = h;
+        }
+        if !out_logical_w.is_null() {
+            *out_logical_w = lw;
+        }
+        if !out_logical_h.is_null() {
+            *out_logical_h = lh;
+        }
+    };
+
+    let Some(engine) = as_mut(engine) else {
+        write_dims(0, 0, 0, 0);
+        return ptr::null();
+    };
+    let dims = cui_bridge::render_frame_exact(engine, pixel_scale as f32, system_dark != 0, now_ms);
+    write_dims(
+        dims.width_px,
+        dims.height_px,
+        dims.logical_w,
+        dims.logical_h,
+    );
+    if dims.width_px == 0 || dims.height_px == 0 || engine.cui.bytes_buf.is_empty() {
+        ptr::null()
+    } else {
+        engine.cui.bytes_buf.as_ptr()
+    }
+}
+
 /// Notifies the CUI renderer that the floating overlay was hidden, clearing
 /// hover state and static/animation caches.
 ///

@@ -5,6 +5,7 @@
 
 #include "cui_wayland.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -24,6 +25,9 @@ struct CuiX11State {
     uint8_t depth = 0;
     int32_t screenW = 1920;
     int32_t screenH = 1080;
+    // Desktop DPI scale parsed from X11 root `RESOURCE_MANAGER` `Xft.dpi / 96`
+    // (0.0 when unavailable).
+    double dpiScale = 0.0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t logicalW = 0;
@@ -34,6 +38,9 @@ struct CuiX11State {
     std::vector<uint8_t> lastFrame;
     CuiPointerCallbacks callbacks;
 };
+
+// Pure parser for `Xft.dpi` inside X11 `RESOURCE_MANAGER` (`dpi / 96.0`, or 0.0).
+double parseXftDpiScale(const char* data, size_t len);
 
 // Connects to `$DISPLAY` via `libxcb.so.1` and prepares an ARGB32 visual.
 bool initCuiX11(CuiX11State& state, CuiPointerCallbacks callbacks);

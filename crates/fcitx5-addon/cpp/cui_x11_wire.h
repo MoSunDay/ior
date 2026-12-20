@@ -90,9 +90,21 @@ struct XcbInternAtomReply {
     uint32_t length;
     uint32_t atom;
 };
+struct XcbGetPropertyReply {
+    uint8_t response_type;
+    uint8_t format;
+    uint16_t sequence;
+    uint32_t length;
+    uint32_t type;
+    uint32_t bytes_after;
+    uint32_t value_len;
+    uint8_t pad0[12];
+};
 
 constexpr uint8_t kXcbPropModeReplace = 0;
 constexpr uint32_t kXcbAtomAtom = 4;
+constexpr uint32_t kXcbAtomResourceManager = 23;
+constexpr uint32_t kXcbAtomString = 31;
 constexpr uint32_t kXcbAtomWmHints = 35;
 
 constexpr uint16_t kXcbWindowClassInputOutput = 1;

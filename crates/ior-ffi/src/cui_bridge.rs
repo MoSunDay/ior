@@ -25,7 +25,7 @@ pub struct CuiSessionState {
     pub scene: LayoutScene,
     pub last_model: CuiPanelModel,
     pub hovered: HitTarget,
-    last_static_sig: Option<(ThemeMode, u16, u16, u32, HitTarget)>,
+    last_static_sig: Option<(ThemeMode, u16, u16, u32, u32, HitTarget)>,
     last_dims: RenderedDims,
 }
 
@@ -133,10 +133,34 @@ pub fn hide_overlay(engine: &mut IorEngine) {
 }
 
 /// Renders the current engine panel into `engine.cui.bytes_buf` (premultiplied
-/// `[B, G, R, A]`) and returns its physical + logical dimensions.
+/// `[B, G, R, A]`) with integer backing scale (`w_px = logical_w * backing`,
+/// required by Wayland `wl_surface_set_buffer_scale` and macOS Retina).
 pub fn render_frame(
     engine: &mut IorEngine,
     display_scale: f32,
+    system_dark: bool,
+    now_ms: u64,
+) -> RenderedDims {
+    render_frame_inner(engine, display_scale, false, system_dark, now_ms)
+}
+
+/// Renders the current engine panel at an exact (possibly fractional, e.g. 1.5x)
+/// physical pixel scale while keeping `logical_w`/`logical_h` in user-scaled
+/// logical DIP units (used by X11/XWayland so fractional-DPI monitors match
+/// native Wayland physical size pixel-for-pixel).
+pub fn render_frame_exact(
+    engine: &mut IorEngine,
+    pixel_scale: f32,
+    system_dark: bool,
+    now_ms: u64,
+) -> RenderedDims {
+    render_frame_inner(engine, pixel_scale, true, system_dark, now_ms)
+}
+
+fn render_frame_inner(
+    engine: &mut IorEngine,
+    display_scale: f32,
+    exact_fractional: bool,
     system_dark: bool,
     now_ms: u64,
 ) -> RenderedDims {
@@ -160,13 +184,6 @@ pub fn render_frame(
     };
     let opacity = (engine.user_config.ui.opacity.clamp(50, 100) as f32) / 100.0;
     let u_scale = user_scale(engine);
-    let raw_backing = if display_scale.is_finite() && display_scale > 0.25 {
-        display_scale.clamp(1.0, 3.0)
-    } else {
-        1.0
-    };
-    let max_backing = (3.0 / u_scale).floor().clamp(1.0, 3.0) as u32;
-    let out_backing = (raw_backing.round() as u32).clamp(1, max_backing);
 
     let model_changed = model != engine.cui.last_model;
     if model_changed {
@@ -178,17 +195,38 @@ pub fn render_frame(
         }
     }
 
-    // Apply `user_scale` to logical window dimensions while keeping pixel
-    // dimensions an exact integer multiple of `out_backing` (prevents Wayland
-    // `wl_surface.commit` invalid_size errors and scales macOS/Linux window size).
     let out_logical_w = ((engine.cui.scene.logical_w as f32) * u_scale)
         .round()
         .max(1.0) as u32;
     let out_logical_h = ((engine.cui.scene.logical_h as f32) * u_scale)
         .round()
         .max(1.0) as u32;
-    let target_w_px = out_logical_w.saturating_mul(out_backing);
-    let target_h_px = out_logical_h.saturating_mul(out_backing);
+    let (target_w_px, target_h_px) = if exact_fractional {
+        let raw_px = if display_scale.is_finite() && display_scale > 0.25 {
+            display_scale.clamp(0.75, 3.0)
+        } else {
+            1.0
+        };
+        let eff = (raw_px * u_scale).clamp(0.75, 3.0);
+        (
+            ((engine.cui.scene.logical_w as f32) * eff).round().max(1.0) as u32,
+            ((engine.cui.scene.logical_h as f32) * eff).round().max(1.0) as u32,
+        )
+    } else {
+        // Keep pixel dimensions an exact integer multiple of `out_backing`
+        // (prevents Wayland `wl_surface.commit` invalid_size errors).
+        let raw_backing = if display_scale.is_finite() && display_scale > 0.25 {
+            display_scale.clamp(1.0, 3.0)
+        } else {
+            1.0
+        };
+        let max_backing = (3.0 / u_scale).floor().clamp(1.0, 3.0) as u32;
+        let out_backing = (raw_backing.round() as u32).clamp(1, max_backing);
+        (
+            out_logical_w.saturating_mul(out_backing),
+            out_logical_h.saturating_mul(out_backing),
+        )
+    };
     let render_scale =
         ((target_w_px as f32) / (engine.cui.scene.logical_w.max(1) as f32)).clamp(0.75, 3.0);
 
@@ -205,7 +243,8 @@ pub fn render_frame(
         theme,
         (opacity * 1000.0).round() as u16,
         (render_scale * 100.0).round() as u16,
-        out_backing,
+        target_w_px,
+        target_h_px,
         engine.cui.hovered,
     );
     let is_static = !anim::needs_animation(&model, &engine.cui.anim);

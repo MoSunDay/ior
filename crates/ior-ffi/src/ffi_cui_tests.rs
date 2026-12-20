@@ -278,3 +278,32 @@ fn user_scale_scales_logical_dims_preserves_wayland_integer_divisibility_and_hit
         }
     }
 }
+
+#[test]
+fn render_exact_preserves_fractional_x11_physical_size_and_cache_isolation() {
+    let eng = boxed_engine(Config::default());
+    unsafe {
+        let _ = ior_host_key_event(eng, b'n' as u32, 0, 0, 0);
+        let _ = ior_host_key_event(eng, b'i' as u32, 0, 0, 0);
+
+        let (mut w2, mut h2, mut lw2, mut lh2) = (0, 0, 0, 0);
+        let p2 = ior_cui_render(eng, 2.0, 1, 1000, &mut w2, &mut h2, &mut lw2, &mut lh2);
+        assert!(!p2.is_null());
+        assert_eq!((w2, h2), (lw2 * 2, lh2 * 2));
+
+        // Switch to XWayland 1.5x fractional pixel scale on the exact same frame.
+        let (mut w15, mut h15, mut lw15, mut lh15) = (0, 0, 0, 0);
+        let p15 = ior_cui_render_exact(eng, 1.5, 1, 1016, &mut w15, &mut h15, &mut lw15, &mut lh15);
+        assert!(!p15.is_null());
+        assert_eq!((lw15, lh15), (lw2, lh2));
+        assert_eq!(w15, ((lw15 as f32) * 1.5).round() as u32);
+        assert_eq!(h15, ((lh15 as f32) * 1.5).round() as u32);
+
+        // Switching back to 2.0x Wayland restores full 2x backing buffer.
+        let (mut w2b, mut h2b, mut lw2b, mut lh2b) = (0, 0, 0, 0);
+        let p2b = ior_cui_render(eng, 2.0, 1, 1032, &mut w2b, &mut h2b, &mut lw2b, &mut lh2b);
+        assert!(!p2b.is_null());
+        assert_eq!((w2b, h2b, lw2b, lh2b), (w2, h2, lw2, lh2));
+        drop(Box::from_raw(eng));
+    }
+}

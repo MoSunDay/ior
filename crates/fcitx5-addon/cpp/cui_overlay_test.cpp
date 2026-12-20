@@ -3,6 +3,7 @@
 #include "cui_im_popup.h"
 #include "cui_overlay.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -167,6 +168,43 @@ void testImPopupProtocolSafety() {
            "popup_v2_iface_name", "popup v2 interface name must match protocol");
 }
 
+void testX11DpiScaleParity() {
+    const char* rm144 = "Xcursor.size:\t24\nXft.dpi:\t144\n";
+    expect(std::abs(ior::parseXftDpiScale(rm144, std::strlen(rm144)) - 1.5) < 1e-4,
+           "xft_dpi_144", "144 DPI must yield exact 1.5x scale");
+    const char* rm192 = "  xft.dpi : 192  \n";
+    expect(std::abs(ior::parseXftDpiScale(rm192, std::strlen(rm192)) - 2.0) < 1e-4,
+           "xft_dpi_192", "192 DPI must yield exact 2.0x scale");
+    expect(ior::parseXftDpiScale("", 0) == 0.0, "xft_dpi_empty",
+           "empty RESOURCE_MANAGER must return 0.0");
+
+    // XWayland with `force_xwayland_scaling = true` (2880x1920, Xft.dpi = 144,
+    // Wayland output 2880x1920 @ scale=2, WeChat ic->scaleFactor() == 1.0):
+    // must render at exact 1.5x so physical size matches Wayland 1:1.
+    ior::CuiOverlayState st;
+    st.hasWayland = true;
+    st.hasX11 = true;
+    st.wayland.outputW = 2880;
+    st.wayland.outputScale = 2;
+    st.x11.screenW = 2880;
+    st.x11.dpiScale = 1.5;
+    expect(std::abs(ior::computeX11PixelScale(st, 1.0) - 1.5) < 1e-4,
+           "xwayland_native_hidpi_15",
+           "native HiDPI XWayland must match Wayland 1.5x physical size");
+
+    // XWayland without `force_xwayland_scaling` (1920x1280 upscaled 1.5x by compositor):
+    st.x11.screenW = 1920;
+    expect(std::abs(ior::computeX11PixelScale(st, 1.0) - 1.0) < 1e-4,
+           "xwayland_zoomed_10",
+           "compositor-upscaled XWayland must stay 1.0x to avoid double scaling");
+
+    // Pure X11 with 144 DPI:
+    st.hasWayland = false;
+    st.x11.screenW = 2880;
+    expect(std::abs(ior::computeX11PixelScale(st, 1.0) - 1.5) < 1e-4,
+           "pure_x11_15", "pure X11 must honor Xft.dpi 1.5x");
+}
+
 } // namespace
 
 int main() {
@@ -176,6 +214,7 @@ int main() {
     testVoiceDockAndMissingCaretFallback();
     testHeadlessOverlayLifecycleIsSafe();
     testImPopupProtocolSafety();
+    testX11DpiScaleParity();
     if (gFailures != 0) {
         std::cerr << "cui_overlay_test: " << gFailures << " failure(s)\n";
         return 1;

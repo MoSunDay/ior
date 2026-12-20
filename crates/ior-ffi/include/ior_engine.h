@@ -334,6 +334,11 @@ const uint8_t* ior_cui_render(IorEngineC* engine, double scale_factor,
                               uint32_t* out_w_px, uint32_t* out_h_px,
                               uint32_t* out_logical_w,
                               uint32_t* out_logical_h);
+const uint8_t* ior_cui_render_exact(IorEngineC* engine, double pixel_scale,
+                                    uint32_t system_dark, uint64_t now_ms,
+                                    uint32_t* out_w_px, uint32_t* out_h_px,
+                                    uint32_t* out_logical_w,
+                                    uint32_t* out_logical_h);
 void ior_cui_hide(IorEngineC* engine);
 uint32_t ior_cui_pointer_move(IorEngineC* engine, float logical_x,
                               float logical_y);

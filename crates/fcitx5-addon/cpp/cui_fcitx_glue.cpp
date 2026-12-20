@@ -129,11 +129,8 @@ bool renderAndPresent(CuiFcitxHost& host, fcitx::InputContext* ic) {
     double scale = 1.0;
     if (useX11Caret) {
         cuiOverlayX11Metrics(host.overlay, screenW, screenH);
-        if (ic != nullptr && ic->scaleFactor() > 0.5) {
-            scale = std::clamp(std::round(ic->scaleFactor()), 1.0, 2.0);
-        } else {
-            scale = (screenW >= 2400) ? 2.0 : 1.0;
-        }
+        scale = computeX11PixelScale(host.overlay,
+                                     ic != nullptr ? ic->scaleFactor() : 1.0);
     } else {
         cuiOverlayDisplayMetrics(host.overlay, screenW, screenH, scale);
         if (ic != nullptr && ic->scaleFactor() > 0.5) {
@@ -147,8 +144,12 @@ bool renderAndPresent(CuiFcitxHost& host, fcitx::InputContext* ic) {
     const uint64_t nowMs = cuiNowMs();
     const bool sysDark = detectLinuxSystemDark(host.overlay, nowMs);
     uint32_t wPx = 0, hPx = 0, lw = 0, lh = 0;
-    const uint8_t* pixels = ior_cui_render(host.engine, scale, sysDark ? 1u : 0u,
-                                           nowMs, &wPx, &hPx, &lw, &lh);
+    const uint8_t* pixels =
+        useX11Caret
+            ? ior_cui_render_exact(host.engine, scale, sysDark ? 1u : 0u, nowMs,
+                                   &wPx, &hPx, &lw, &lh)
+            : ior_cui_render(host.engine, scale, sysDark ? 1u : 0u, nowMs, &wPx,
+                             &hPx, &lw, &lh);
     if (pixels == nullptr || wPx == 0 || hPx == 0 || lw == 0 || lh == 0) {
         hideCuiFcitxHost(host);
         return true;

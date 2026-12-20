@@ -58,6 +58,11 @@ struct CuiX11Api {
     XcbInternAtomReply* (*intern_atom_reply)(void*, XcbVoidCookie, void**);
     XcbVoidCookie (*change_property)(void*, uint8_t, uint32_t, uint32_t,
                                      uint32_t, uint8_t, uint32_t, const void*);
+    XcbVoidCookie (*get_property)(void*, uint8_t, uint32_t, uint32_t, uint32_t,
+                                  uint32_t, uint32_t);
+    XcbGetPropertyReply* (*get_property_reply)(void*, XcbVoidCookie, void**);
+    void* (*get_property_value)(const XcbGetPropertyReply*);
+    int (*get_property_value_length)(const XcbGetPropertyReply*);
 };
 
 namespace {
@@ -93,6 +98,35 @@ void loadOptionalAtomApi(void* h, CuiX11Api& a) {
     loadSym(h, "xcb_intern_atom", a.intern_atom);
     loadSym(h, "xcb_intern_atom_reply", a.intern_atom_reply);
     loadSym(h, "xcb_change_property", a.change_property);
+    loadSym(h, "xcb_get_property", a.get_property);
+    loadSym(h, "xcb_get_property_reply", a.get_property_reply);
+    loadSym(h, "xcb_get_property_value", a.get_property_value);
+    loadSym(h, "xcb_get_property_value_length", a.get_property_value_length);
+}
+
+double probeRootXftDpiScale(const CuiX11Api& a, void* conn, uint32_t root) {
+    if (!a.get_property || !a.get_property_reply || !a.get_property_value ||
+        !a.get_property_value_length) {
+        return 0.0;
+    }
+    const auto cookie =
+        a.get_property(conn, 0, root, kXcbAtomResourceManager, kXcbAtomString,
+                       0, 16384u);
+    XcbGetPropertyReply* rep = a.get_property_reply(conn, cookie, nullptr);
+    if (rep == nullptr) {
+        return 0.0;
+    }
+    double scale = 0.0;
+    const int len = a.get_property_value_length(rep);
+    if (len > 0) {
+        const auto* val =
+            static_cast<const char*>(a.get_property_value(rep));
+        if (val != nullptr) {
+            scale = parseXftDpiScale(val, static_cast<size_t>(len));
+        }
+    }
+    std::free(rep);
+    return scale;
 }
 
 uint32_t internAtom(const CuiX11Api& a, void* conn, const char* name) {
@@ -150,6 +184,60 @@ bool pickVisual32(const CuiX11Api& a, const XcbScreen* screen, uint32_t& visId,
 
 } // namespace
 
+double parseXftDpiScale(const char* data, size_t len) {
+    if (data == nullptr || len == 0) {
+        return 0.0;
+    }
+    auto lowerAscii = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    constexpr const char* kKey = "xft.dpi";
+    constexpr size_t kKeyLen = 7;
+    size_t i = 0;
+    while (i < len) {
+        size_t lineEnd = i;
+        while (lineEnd < len && data[lineEnd] != '\n' && data[lineEnd] != '\0') {
+            ++lineEnd;
+        }
+        size_t p = i;
+        while (p < lineEnd && (data[p] == ' ' || data[p] == '\t')) {
+            ++p;
+        }
+        if (lineEnd - p > kKeyLen) {
+            bool match = true;
+            for (size_t k = 0; k < kKeyLen; ++k) {
+                if (lowerAscii(data[p + k]) != kKey[k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                size_t q = p + kKeyLen;
+                while (q < lineEnd && (data[q] == ' ' || data[q] == '\t')) {
+                    ++q;
+                }
+                if (q < lineEnd && data[q] == ':') {
+                    ++q;
+                    while (q < lineEnd && (data[q] == ' ' || data[q] == '\t')) {
+                        ++q;
+                    }
+                    char numBuf[32] = {};
+                    const size_t n =
+                        std::min(sizeof(numBuf) - 1, lineEnd - q);
+                    std::memcpy(numBuf, data + q, n);
+                    char* endPtr = nullptr;
+                    const double dpi = std::strtod(numBuf, &endPtr);
+                    if (endPtr != numBuf && dpi >= 48.0 && dpi <= 576.0) {
+                        return std::clamp(dpi / 96.0, 0.75, 3.0);
+                    }
+                }
+            }
+        }
+        i = lineEnd + 1;
+    }
+    return 0.0;
+}
+
 bool initCuiX11(CuiX11State& st, CuiPointerCallbacks callbacks) {
     destroyCuiX11(st);
     st.callbacks = std::move(callbacks);
@@ -183,6 +271,7 @@ bool initCuiX11(CuiX11State& st, CuiPointerCallbacks callbacks) {
     st.root = screen->root;
     st.screenW = screen->width_in_pixels;
     st.screenH = screen->height_in_pixels;
+    st.dpiScale = probeRootXftDpiScale(*st.api, st.conn, st.root);
     if (!pickVisual32(*st.api, screen, st.visualId, st.depth)) {
         destroyCuiX11(st);
         return false;

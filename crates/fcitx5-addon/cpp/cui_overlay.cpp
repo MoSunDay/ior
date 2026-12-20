@@ -208,6 +208,35 @@ void cuiOverlayX11Metrics(const CuiOverlayState& state, int32_t& outW,
     }
 }
 
+double computeX11PixelScale(const CuiOverlayState& state,
+                            double icScaleFactor) {
+    if (state.hasWayland && state.wayland.outputW > 0 && state.x11.screenW > 0) {
+        // Under XWayland: `outputW / x11.screenW` is 1.0 when native XWayland
+        // HiDPI (`force_xwayland_scaling = true`) is active, or equals the
+        // compositor upscale factor (e.g. 1.5) when XWayland runs in logical
+        // space and the compositor zooms X11 windows up.
+        const double compositorZoom =
+            std::max(1.0, static_cast<double>(state.wayland.outputW) /
+                              static_cast<double>(state.x11.screenW));
+        double target = 1.0;
+        if (state.x11.dpiScale > 0.5) {
+            target = state.x11.dpiScale;
+        } else if (icScaleFactor > 1.05) {
+            target = icScaleFactor;
+        } else {
+            target = static_cast<double>(std::max(1, state.wayland.outputScale));
+        }
+        return std::clamp(target / compositorZoom, 1.0, 3.0);
+    }
+    if (state.x11.dpiScale > 0.5) {
+        return std::clamp(state.x11.dpiScale, 0.75, 3.0);
+    }
+    if (icScaleFactor > 1.05) {
+        return std::clamp(icScaleFactor, 1.0, 3.0);
+    }
+    return (state.x11.screenW >= 2400) ? 2.0 : 1.0;
+}
+
 bool dispatchCuiOverlay(CuiOverlayState& state) {
     bool ok = false;
     if (state.hasWayland && !state.wayland.borrowedDisplay) {
