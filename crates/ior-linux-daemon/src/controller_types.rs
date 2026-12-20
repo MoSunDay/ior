@@ -136,5 +136,6 @@ pub struct DaemonController {
     pub panel_owner_ic: Option<IcId>,
     pub consumed_key_ids: HashSet<u32>,
     pub userdb_dirty: bool,
+    pub(crate) voice_poll_armed: bool,
     pub(crate) last_tray: Option<TraySnapshot>,
 }

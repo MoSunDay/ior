@@ -15,7 +15,7 @@ use ior_engine::keysym::{XK_SHIFT_L, XK_SHIFT_R};
 
 use crate::controller_actions::{
     active_focused_ic, apply_actions, clear_panel_owner, emit_commit, is_sensitive_ic,
-    maybe_emit_tray, run_host_action,
+    maybe_emit_tray, run_host_action, sync_voice_poll_timer,
 };
 
 pub use crate::controller_actions::{needs_voice_poll_timer, tray_snapshot};
@@ -31,6 +31,7 @@ pub fn new_controller(engine: IorEngine) -> DaemonController {
         panel_owner_ic: None,
         consumed_key_ids: HashSet::new(),
         userdb_dirty: false,
+        voice_poll_armed: false,
         last_tray: None,
     };
     ctrl.last_tray = Some(tray_snapshot(&ctrl));
@@ -322,16 +323,8 @@ pub fn flush_userdb(ctrl: &mut DaemonController) -> i32 {
 pub fn reload_config(ctrl: &mut DaemonController) -> Vec<ControllerEffect> {
     let _ = config_store::reload_config(&mut ctrl.engine);
     cui_bridge::invalidate_cache(&mut ctrl.engine);
-    let mut effects = vec![if needs_voice_poll_timer(ctrl) {
-        ControllerEffect::ArmTimer {
-            kind: TimerKind::VoicePoll,
-            delay_ms: VOICE_POLL_INTERVAL_MS,
-        }
-    } else {
-        ControllerEffect::DisarmTimer {
-            kind: TimerKind::VoicePoll,
-        }
-    }];
+    let mut effects = Vec::new();
+    sync_voice_poll_timer(ctrl, &mut effects);
     maybe_emit_tray(ctrl, &mut effects);
     effects
 }

@@ -10,7 +10,7 @@ use ior_engine::voice;
 
 use crate::controller_types::{
     ControllerEffect, DaemonController, IcId, InputPurpose, TimerKind, TraySnapshot,
-    USERDB_SAVE_DELAY_MS,
+    USERDB_SAVE_DELAY_MS, VOICE_POLL_INTERVAL_MS,
 };
 
 /// Computes the current tray state snapshot from engine flags.
@@ -96,6 +96,28 @@ pub(crate) fn run_host_action(
     effects
 }
 
+/// Arms `TimerKind::VoicePoll` while voice dictation is actively recording or
+/// finalizing (`STATE_RECORDING` / `STATE_FINALIZING`), and disarms it on idle
+/// or terminal error so idle daemon wakeups remain zero.
+pub(crate) fn sync_voice_poll_timer(
+    ctrl: &mut DaemonController,
+    effects: &mut Vec<ControllerEffect>,
+) {
+    let active = matches!(voice::phase(&ctrl.engine.voice), 1 | 2);
+    if active && !ctrl.voice_poll_armed {
+        ctrl.voice_poll_armed = true;
+        effects.push(ControllerEffect::ArmTimer {
+            kind: TimerKind::VoicePoll,
+            delay_ms: VOICE_POLL_INTERVAL_MS,
+        });
+    } else if !active && ctrl.voice_poll_armed {
+        ctrl.voice_poll_armed = false;
+        effects.push(ControllerEffect::DisarmTimer {
+            kind: TimerKind::VoicePoll,
+        });
+    }
+}
+
 pub(crate) fn apply_actions(
     ctrl: &mut DaemonController,
     target: Option<IcId>,
@@ -103,6 +125,7 @@ pub(crate) fn apply_actions(
     effects: &mut Vec<ControllerEffect>,
 ) {
     if actions == 0 {
+        sync_voice_poll_timer(ctrl, effects);
         maybe_emit_tray(ctrl, effects);
         return;
     }
@@ -150,6 +173,7 @@ pub(crate) fn apply_actions(
     } else {
         maybe_emit_tray(ctrl, effects);
     }
+    sync_voice_poll_timer(ctrl, effects);
 }
 
 pub(crate) fn maybe_emit_tray(ctrl: &mut DaemonController, effects: &mut Vec<ControllerEffect>) {

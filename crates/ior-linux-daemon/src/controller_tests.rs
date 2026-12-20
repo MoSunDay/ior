@@ -8,7 +8,7 @@ use ior_engine::keysym::{XK_BACKSPACE, XK_ESCAPE, XK_SHIFT_L};
 use crate::cli::{self, CliCommand};
 use crate::controller::{
     self, ControllerEffect, CursorRect, DaemonController, FrontendKind, InputPurpose, TimerKind,
-    USERDB_SAVE_DELAY_MS,
+    USERDB_SAVE_DELAY_MS, VOICE_POLL_INTERVAL_MS,
 };
 
 fn test_controller() -> DaemonController {
@@ -255,4 +255,57 @@ fn toggle_ascii_cli_and_delete_pin_modes_emit_tray_updates() {
     assert!(pin
         .iter()
         .any(|e| matches!(e, ControllerEffect::UpdateTray(s) if s.pin_mode)));
+}
+
+#[test]
+fn voice_hotkey_arms_and_disarms_voice_poll_timer_dynamically() {
+    let mut cfg = ior_config::Config::default();
+    cfg.voice.capture_command = "auto".to_string();
+    cfg.voice.live = false;
+    cfg.voice.asr.engine = ior_config::AsrEngineMode::Remote;
+    cfg.asr.endpoint = "http://127.0.0.1:1/v1/audio/transcriptions".to_string();
+    cfg.asr.model = "stub".to_string();
+    let engine = engine_state::new_engine_with_voice(
+        EngineConfig::default(),
+        Dictionary::builtin(),
+        None,
+        ior_engine::voice::settings::settings_from_config(&cfg),
+    );
+    let mut ctrl = controller::new_controller(engine);
+    ior_engine::voice::set_host_capture(&mut ctrl.engine.voice, true);
+    let ic = controller::register_ic(&mut ctrl, FrontendKind::WaylandV1, false, "m0-xconsoler");
+    controller::focus_in(&mut ctrl, ic);
+
+    // Pressing Ctrl+` starts recording and must immediately arm VoicePoll without needing reload.
+    let start = controller::handle_key(
+        &mut ctrl,
+        ic,
+        voice::hotkey::KEY_GRAVE,
+        voice::hotkey::MOD_CTRL,
+        41,
+        false,
+        false,
+    );
+    assert!(start.consumed);
+    assert!(
+        start.effects.contains(&ControllerEffect::ArmTimer {
+            kind: TimerKind::VoicePoll,
+            delay_ms: VOICE_POLL_INTERVAL_MS,
+        }),
+        "expected ArmTimer(VoicePoll), got {:?}",
+        start.effects
+    );
+    assert!(ctrl.voice_poll_armed);
+
+    // Cancelling via Escape returns voice to idle and disarms VoicePoll (zero idle wakeups).
+    let cancel = controller::handle_key(&mut ctrl, ic, XK_ESCAPE, 0, 1, false, false);
+    assert!(cancel.consumed);
+    assert!(
+        cancel.effects.contains(&ControllerEffect::DisarmTimer {
+            kind: TimerKind::VoicePoll,
+        }),
+        "expected DisarmTimer(VoicePoll), got {:?}",
+        cancel.effects
+    );
+    assert!(!ctrl.voice_poll_armed);
 }
