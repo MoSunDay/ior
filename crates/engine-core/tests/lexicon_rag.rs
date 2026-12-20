@@ -258,8 +258,13 @@ fn thousand_entry_lexicon_retrieval_completes_under_two_milliseconds() {
         assert!(hits.iter().any(|h| h.entry.term == "Opencoder"));
     }
     let avg_us = t0.elapsed().as_micros() / u128::from(runs);
+    let budget_us: u128 = if cfg!(debug_assertions) {
+        10_000
+    } else {
+        2_000
+    };
     assert!(
-        avg_us < 2_000,
-        "1000-entry Lexicon-RAG query must be < 2000 us, got {avg_us} us"
+        avg_us < budget_us,
+        "1000-entry Lexicon-RAG query must be < {budget_us} us, got {avg_us} us"
     );
 }

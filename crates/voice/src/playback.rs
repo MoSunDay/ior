@@ -351,10 +351,12 @@ mod tests {
         )
         .expect("play");
         assert_eq!(outcome, PlaybackOutcome::Interrupted);
+        let max_elapsed = Duration::from_millis(if cfg!(debug_assertions) { 1_000 } else { 350 });
         assert!(
-            t0.elapsed() < Duration::from_millis(350),
-            "elapsed {:?}",
-            t0.elapsed()
+            t0.elapsed() < max_elapsed,
+            "elapsed {:?} (budget {:?})",
+            t0.elapsed(),
+            max_elapsed
         );
         let snapped = snapshot_echo_ref(&echo_ref, 2_000);
         assert!(!snapped.is_empty(), "reference samples must be populated");

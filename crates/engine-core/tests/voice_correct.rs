@@ -324,8 +324,9 @@ fn single_sentence_correction_latency_is_sub_millisecond() {
         assert!(res.text.contains("Opencoder") && res.text.contains("仙盟问道"));
     }
     let avg_us = t0.elapsed().as_micros() / u128::from(runs);
+    let budget_us: u128 = if cfg!(debug_assertions) { 5_000 } else { 1_000 };
     assert!(
-        avg_us < 1_000,
-        "average per-sentence correction must be < 1000 us, got {avg_us} us"
+        avg_us < budget_us,
+        "average per-sentence correction must be < {budget_us} us, got {avg_us} us"
     );
 }

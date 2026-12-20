@@ -139,7 +139,12 @@ fn real_core_ior_annotates_fast_when_present() {
     let xm = annotate_term(&ann, "仙盟问道", 4);
     let elapsed = t0.elapsed();
     assert_eq!(xm.primary.as_deref(), Some("xian'meng'wen'dao"));
-    assert!(elapsed.as_millis() < 20, "took {:?}", elapsed);
+    let budget_ms: u128 = if cfg!(debug_assertions) { 200 } else { 20 };
+    assert!(
+        elapsed.as_millis() < budget_ms,
+        "took {:?} (budget {budget_ms} ms)",
+        elapsed
+    );
 
     assert_eq!(
         annotate_term(&ann, "重庆银行", 4).primary.as_deref(),
