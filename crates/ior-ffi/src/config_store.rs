@@ -14,7 +14,6 @@ use ior_config as user_config;
 
 use crate::config_patch;
 use crate::engine_state::{self, IorEngine};
-use crate::opencoder;
 use crate::paths;
 use crate::startup::{startup_dictionary_for, startup_user_config_from, to_engine_config};
 use crate::voice;
@@ -190,12 +189,6 @@ pub fn reload_config(engine: &mut IorEngine) -> i32 {
     let fresh = startup_user_config_from(&engine.paths);
     let voice_settings = voice::settings::settings_from_config(&fresh);
     voice::reload_settings(&mut engine.voice, voice_settings);
-    let oc_settings = opencoder::settings::settings_from_config(
-        &fresh,
-        voice::hotkey(&engine.voice),
-        voice::polish_hotkey(&engine.voice),
-    );
-    opencoder::reload_settings(&mut engine.opencoder, oc_settings);
 
     let eng_cfg = to_engine_config(&fresh);
     engine.page_keys = crate::keysym::resolve(&eng_cfg);

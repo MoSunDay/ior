@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::process::{Command, Stdio};
 
-use ior_engine::{engine_state, opencoder, voice};
+use ior_engine::{engine_state, voice};
 
 use crate::controller;
 use crate::controller_types::{ControllerEffect, DaemonController, FrontendKind, TimerKind};
@@ -239,7 +239,7 @@ pub fn build_status_report(rt: &DaemonRuntime) -> StatusReport {
         ascii_mode: snap.ascii_mode,
         full_width: snap.full_width,
         voice_phase: voice::phase(&rt.ctrl.engine.voice),
-        opencoder_phase: opencoder::phase(&rt.ctrl.engine.opencoder),
+        opencoder_phase: 0,
         ic_count: rt.ctrl.ics.len(),
         focused_ic: rt.ctrl.focused_ic,
     }

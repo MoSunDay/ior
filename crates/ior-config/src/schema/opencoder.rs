@@ -175,8 +175,8 @@ mod tests {
     #[test]
     fn defaults_and_valid_opencoder_patch_roundtrip() {
         let def = Opencoder::default();
-        assert!(def.enabled);
-        assert_eq!(def.hotkey, "ctrl+k");
+        assert!(!def.enabled);
+        assert_eq!(def.hotkey, "none");
         assert_eq!(def.command, "opencoder");
         assert_eq!(def.env, "ior-desktop-ui");
         assert_eq!(def.env_provider, "node03-qwen4");

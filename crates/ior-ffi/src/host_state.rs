@@ -42,7 +42,6 @@ pub const USERDB_HALF_LIFE_SECS: u32 = 30 * 24 * 3600;
 pub enum HostCaptureOwner {
     None,
     Voice,
-    Opencoder,
 }
 
 /// Host-controller runtime state embedded in [`IorEngine`].
@@ -75,12 +74,6 @@ pub struct HostState {
     pub voice_polish_down: bool,
     pub voice_hotkey_released_at: Option<Instant>,
     pub voice_polish_released_at: Option<Instant>,
-    /// OpenCoder hotkey (`ctrl+k`) physical hold + 50ms repeat guard.
-    pub opencoder_hotkey_down: bool,
-    pub opencoder_hotkey_released_at: Option<Instant>,
-    /// Last OpenCoder state painted by `refresh_panel` and stream throttle.
-    pub opencoder_state_seen: u32,
-    pub last_opencoder_paint_at: Option<Instant>,
     /// Last live answer/transcript painted by `poll_voice` (diff check).
     pub last_voice_answer: String,
     pub last_voice_transcript: String,
@@ -118,10 +111,6 @@ pub fn new_host_state() -> HostState {
         voice_polish_down: false,
         voice_hotkey_released_at: None,
         voice_polish_released_at: None,
-        opencoder_hotkey_down: false,
-        opencoder_hotkey_released_at: None,
-        opencoder_state_seen: 0,
-        last_opencoder_paint_at: None,
         last_voice_answer: String::new(),
         last_voice_transcript: String::new(),
         last_voice_paint_at: None,

@@ -25,9 +25,8 @@ use crate::host_state::{
     ACT_FILTER_ONLY, ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_QUICK_ADD, ACT_SAVE_USERDB,
     ACT_UPDATE_UI, MODE_HINT_MS,
 };
-use crate::keysym::{XK_BACKSPACE, XK_ESCAPE, XK_KP_ENTER, XK_RETURN, XK_SHIFT_L, XK_SHIFT_R};
-use crate::opencoder;
-use crate::voice::{self, STATE_FINALIZING, STATE_IDLE, STATE_RECORDING};
+use crate::keysym::{XK_BACKSPACE, XK_ESCAPE, XK_SHIFT_L, XK_SHIFT_R};
+use crate::voice::{self, STATE_FINALIZING, STATE_RECORDING};
 
 /// X11 auto-repeat window after a consumed voice-key release (50 ms).
 const REPEAT_WINDOW: Duration = Duration::from_millis(50);
@@ -49,9 +48,6 @@ pub fn handle_key_event(
         engine.host.shift_used = true;
     }
 
-    if let Some(actions) = handle_opencoder_hotkey(engine, keysym, mods, is_release, is_repeat) {
-        return actions;
-    }
     if let Some(actions) = handle_voice_hotkey(engine, keysym, mods, is_release, is_repeat) {
         return actions;
     }
@@ -59,42 +55,6 @@ pub fn handle_key_event(
         return actions;
     }
     if let Some(actions) = handle_quick_add_hotkey(engine, keysym, mods, is_release, is_repeat) {
-        return actions;
-    }
-
-    // Enter while speaking in OpenCoder mode flushes the active utterance immediately.
-    if (keysym == XK_RETURN || keysym == XK_KP_ENTER)
-        && !is_release
-        && (mods & APP_SHORTCUT_MODS) == 0
-        && opencoder::is_session_open(&engine.opencoder)
-    {
-        if is_repeat {
-            if engine.host.suppress_repeat_syms.contains(&keysym) {
-                return ACT_CONSUMED;
-            }
-        } else if opencoder::flush_utterance(&mut engine.opencoder) {
-            remember_suppressed_repeat(&mut engine.host, keysym);
-            let mut actions = ACT_CONSUMED | ACT_UPDATE_UI;
-            actions |= host_panel::poll_voice(engine);
-            actions |= host_panel::refresh_panel(engine);
-            return actions;
-        }
-    }
-
-    // Escape in OpenCoder mode cancels only the current utterance/command while
-    // preserving the Ctrl+K session context (or dismisses a fatal startup error).
-    if keysym == XK_ESCAPE
-        && !is_release
-        && opencoder::phase(&engine.opencoder) != opencoder::STATE_IDLE
-    {
-        if is_repeat {
-            return ACT_CONSUMED;
-        }
-        remember_suppressed_repeat(&mut engine.host, keysym);
-        let mut actions = ACT_CONSUMED | ACT_UPDATE_UI;
-        opencoder::cancel_turn(&mut engine.opencoder);
-        actions |= host_panel::poll_voice(engine);
-        actions |= host_panel::refresh_panel(engine);
         return actions;
     }
 
@@ -221,73 +181,6 @@ pub fn handle_key_event(
     actions | host_panel::refresh_panel(engine)
 }
 
-fn handle_opencoder_hotkey(
-    engine: &mut IorEngine,
-    sym: u32,
-    mods: u32,
-    is_release: bool,
-    is_repeat: bool,
-) -> Option<u32> {
-    if sym == 0 {
-        return None;
-    }
-    let (oc_sym, oc_mods) = opencoder::hotkey(&engine.opencoder);
-    if oc_sym == 0 || normalize_ascii_letter(sym) != oc_sym {
-        return None;
-    }
-    if is_release {
-        let was_down = engine.host.opencoder_hotkey_down;
-        engine.host.opencoder_hotkey_down = false;
-        if !was_down {
-            return None;
-        }
-        engine.host.opencoder_hotkey_released_at = Some(Instant::now());
-        return Some(ACT_CONSUMED);
-    }
-    if is_repeat
-        || engine.host.opencoder_hotkey_down
-        || take_repeat_window(&mut engine.host.opencoder_hotkey_released_at)
-    {
-        engine.host.opencoder_hotkey_down = true;
-        return Some(ACT_CONSUMED);
-    }
-    if (mods & MOD_MASK) != oc_mods {
-        return None;
-    }
-    engine.host.opencoder_hotkey_down = true;
-    let before = opencoder::phase(&engine.opencoder);
-    let mut actions = ACT_CONSUMED | ACT_UPDATE_UI;
-    if opencoder::is_session_open(&engine.opencoder) {
-        actions |= stop_opencoder_host_capture(engine);
-        opencoder::stop(&mut engine.opencoder);
-    } else {
-        // Ensure single microphone owner: abort any active dictation first.
-        if voice::phase(&engine.voice) != STATE_IDLE {
-            actions |= stop_voice_host_capture(engine);
-            voice::cancel(&mut engine.voice);
-        }
-        if !engine.session.raw.is_empty() || !engine.session.staged.is_empty() {
-            engine_state::reset(engine);
-        }
-        crate::lexicon_store::sync_engine_lexicon(engine, true);
-        let next = opencoder::start(&mut engine.opencoder, &engine.voice.settings);
-        if next == opencoder::STATE_LISTENING
-            && opencoder::uses_host_capture(
-                &engine.opencoder,
-                &engine.voice.settings.capture_command,
-            )
-        {
-            engine.host.host_capture_owner = HostCaptureOwner::Opencoder;
-            actions |= ACT_CAPTURE_START;
-        }
-    }
-    let after = opencoder::phase(&engine.opencoder);
-    eprintln!("ior: opencoder: hotkey press (state {before} -> {after})");
-    actions |= host_panel::poll_voice(engine);
-    actions |= host_panel::refresh_panel(engine);
-    Some(actions)
-}
-
 fn handle_voice_hotkey(
     engine: &mut IorEngine,
     sym: u32,
@@ -331,10 +224,6 @@ fn handle_voice_hotkey(
         actions |= stop_voice_host_capture(engine);
         voice::cancel(&mut engine.voice);
     } else {
-        if opencoder::phase(&engine.opencoder) != opencoder::STATE_IDLE {
-            actions |= stop_opencoder_host_capture(engine);
-            opencoder::stop(&mut engine.opencoder);
-        }
         crate::lexicon_store::sync_engine_lexicon(engine, true);
         let next = voice::start(&mut engine.voice, None, 0);
         if next == STATE_RECORDING && voice::uses_host_capture(&engine.voice) {
@@ -447,15 +336,6 @@ fn handle_shift_key(engine: &mut IorEngine, is_release: bool, is_repeat: bool) -
 
 pub(crate) fn stop_voice_host_capture(engine: &mut IorEngine) -> u32 {
     if engine.host.host_capture_owner == HostCaptureOwner::Voice {
-        engine.host.host_capture_owner = HostCaptureOwner::None;
-        ACT_CAPTURE_STOP
-    } else {
-        0
-    }
-}
-
-pub(crate) fn stop_opencoder_host_capture(engine: &mut IorEngine) -> u32 {
-    if engine.host.host_capture_owner == HostCaptureOwner::Opencoder {
         engine.host.host_capture_owner = HostCaptureOwner::None;
         ACT_CAPTURE_STOP
     } else {

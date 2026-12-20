@@ -121,8 +121,8 @@ pub struct Opencoder {
 impl Default for Opencoder {
     fn default() -> Self {
         Opencoder {
-            enabled: true,
-            hotkey: "ctrl+k".to_string(),
+            enabled: false,
+            hotkey: "none".to_string(),
             command: "opencoder".to_string(),
             workdir: String::new(),
             env: "ior-desktop-ui".to_string(),

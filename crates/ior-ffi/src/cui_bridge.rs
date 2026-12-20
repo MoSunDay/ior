@@ -13,7 +13,6 @@ use crate::cui_cards::build_panel_model;
 use crate::engine_state::{self, IorEngine};
 use crate::host_panel;
 use crate::host_state::ACT_UPDATE_UI;
-use crate::opencoder;
 use crate::voice;
 
 /// Per-engine CUI renderer & animation cache (owned by [`IorEngine`]).
@@ -90,10 +89,9 @@ pub fn voice_dock_code(engine: &IorEngine) -> u32 {
     }
 }
 
-/// True when a voice dictation or OpenCoder voice-control overlay is active.
+/// True when a voice dictation overlay is active.
 pub fn is_voice_overlay_active(engine: &IorEngine) -> bool {
-    opencoder::phase(&engine.opencoder) != opencoder::STATE_IDLE
-        || voice::phase(&engine.voice) != voice::STATE_IDLE
+    voice::phase(&engine.voice) != voice::STATE_IDLE
 }
 
 /// True when the host shell should keep a 60fps animation timer armed.
@@ -112,9 +110,6 @@ pub fn animation_fps(engine: &IorEngine) -> u32 {
 
 /// Latest lock-free packed audio energy (`u64`) for the active voice session.
 pub fn active_audio_level_packed(engine: &IorEngine) -> u64 {
-    if opencoder::phase(&engine.opencoder) != opencoder::STATE_IDLE {
-        return opencoder::audio_level_packed(&engine.opencoder);
-    }
     if voice::phase(&engine.voice) != voice::STATE_IDLE {
         return voice::audio_level_packed(&engine.voice);
     }

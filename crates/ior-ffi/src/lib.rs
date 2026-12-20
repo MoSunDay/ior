@@ -40,7 +40,6 @@ pub mod host_panel;
 pub mod host_state;
 pub mod keysym;
 pub mod lexicon_store;
-pub mod opencoder;
 pub mod paths;
 pub mod startup;
 pub mod voice;

@@ -10,13 +10,12 @@ use ior_engine::cui_bridge;
 use ior_engine::engine_state::{self, IorEngine};
 use ior_engine::host_keys;
 use ior_engine::host_panel;
-use ior_engine::host_state::{self, ACT_CONSUMED, ACT_FILTER_ONLY, ACT_UPDATE_UI};
+use ior_engine::host_state::{self, ACT_CONSUMED, ACT_FILTER_ONLY};
 use ior_engine::keysym::{XK_SHIFT_L, XK_SHIFT_R};
-use ior_engine::opencoder;
 
 use crate::controller_actions::{
     active_focused_ic, apply_actions, clear_panel_owner, emit_commit, is_sensitive_ic,
-    maybe_emit_tray, present_for_ic, run_host_action,
+    maybe_emit_tray, run_host_action,
 };
 
 pub use crate::controller_actions::{needs_voice_poll_timer, tray_snapshot};
@@ -82,7 +81,7 @@ pub fn destroy_ic(ctrl: &mut DaemonController, ic: IcId) -> Vec<ControllerEffect
     effects
 }
 
-/// Marks `ic` as focused, carrying active OpenCoder overlay across switches.
+/// Marks `ic` as focused.
 pub fn focus_in(ctrl: &mut DaemonController, ic: IcId) -> Vec<ControllerEffect> {
     if !ctrl.ics.contains_key(&ic) {
         return Vec::new();
@@ -97,11 +96,6 @@ pub fn focus_in(ctrl: &mut DaemonController, ic: IcId) -> Vec<ControllerEffect> 
     ctrl.focused_ic = Some(ic);
     if ctrl.panel_owner_ic.is_some_and(|o| o != ic) {
         clear_panel_owner(ctrl, &mut effects);
-    }
-    if !is_sensitive_ic(ctrl, ic)
-        && opencoder::phase(&ctrl.engine.opencoder) != opencoder::STATE_IDLE
-    {
-        present_for_ic(ctrl, ic, &mut effects);
     }
     effects
 }
@@ -163,17 +157,11 @@ pub fn set_purpose(
     }
 }
 
-/// Resets active composition for `ic` while preserving active OpenCoder state.
+/// Resets active composition for `ic`.
 pub fn reset_ic(ctrl: &mut DaemonController, ic: IcId) -> Vec<ControllerEffect> {
     ctrl.consumed_key_ids.clear();
-    let mut actions = host_panel::reset(&mut ctrl.engine);
+    let actions = host_panel::reset(&mut ctrl.engine);
     let mut effects = Vec::new();
-    if opencoder::phase(&ctrl.engine.opencoder) != opencoder::STATE_IDLE {
-        actions &= !ACT_UPDATE_UI;
-        if ctrl.panel_owner_ic == Some(ic) {
-            clear_panel_owner(ctrl, &mut effects);
-        }
-    }
     apply_actions(ctrl, Some(ic), actions, &mut effects);
     effects
 }

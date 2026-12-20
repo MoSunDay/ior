@@ -6,7 +6,6 @@ use ior_engine::host_state::{
     self, ACT_COMMIT, ACT_DELETE_CHANGED, ACT_ERROR_TIMER, ACT_HINT_TIMER, ACT_PIN_CHANGED,
     ACT_QUICK_ADD, ACT_SAVE_USERDB, ACT_UPDATE_UI, ACT_WIDTH_CHANGED, VOICE_ERROR_MS,
 };
-use ior_engine::opencoder;
 use ior_engine::voice;
 
 use crate::controller_types::{
@@ -22,13 +21,13 @@ pub fn tray_snapshot(ctrl: &DaemonController) -> TraySnapshot {
         delete_mode: ctrl.engine.host.delete_mode,
         pin_mode: ctrl.engine.host.pin_mode,
         voice_active: voice::phase(&ctrl.engine.voice) != 0,
-        opencoder_active: opencoder::phase(&ctrl.engine.opencoder) != opencoder::STATE_IDLE,
+        opencoder_active: false,
     }
 }
 
-/// True when either voice dictation or OpenCoder hotkey is enabled.
+/// True when the voice dictation hotkey is enabled.
 pub fn needs_voice_poll_timer(ctrl: &DaemonController) -> bool {
-    voice::hotkey(&ctrl.engine.voice).0 != 0 || opencoder::hotkey(&ctrl.engine.opencoder).0 != 0
+    voice::hotkey(&ctrl.engine.voice).0 != 0
 }
 
 pub(crate) fn is_sensitive_ic(ctrl: &DaemonController, ic: IcId) -> bool {
