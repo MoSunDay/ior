@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 
 namespace fcitx::wayland {
 struct ZwpInputMethodV2;

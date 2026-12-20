@@ -75,7 +75,13 @@ jobs:
       - name: build Linux fcitx5 addon
         run: |
           cmake -S crates/fcitx5-addon/cpp -B crates/fcitx5-addon/cpp/build -G Ninja
-          cmake --build crates/fcitx5-addon/cpp/build
+          if ! cmake --build crates/fcitx5-addon/cpp/build > /tmp/fcitx5-build.log 2>&1; then
+            cat /tmp/fcitx5-build.log
+            ERR="$(grep -m1 -E 'error:|ERROR|ninja: error|undefined reference|fatal error' /tmp/fcitx5-build.log || tail -n 1 /tmp/fcitx5-build.log)"
+            echo "::error::fcitx5-addon build failed: $ERR"
+            exit 1
+          fi
+          cat /tmp/fcitx5-build.log
       - name: run C++ unit tests
         run: |
           g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/voice_panel.cpp \
