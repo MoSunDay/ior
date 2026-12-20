@@ -4,8 +4,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(fcitx5-ior CXX)
 
-set(IOR_WORKSPACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." CACHE PATH
+get_filename_component(_IOR_DEFAULT_WORKSPACE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../.." REALPATH)
+set(IOR_WORKSPACE_DIR "${_IOR_DEFAULT_WORKSPACE}" CACHE PATH
     "Cargo workspace root (contains target/)")
+get_filename_component(IOR_WORKSPACE_DIR "${IOR_WORKSPACE_DIR}" REALPATH)
 set(IOR_FFI_DIR "${IOR_WORKSPACE_DIR}/crates/ior-ffi" CACHE PATH
     "Directory of the shared ior-ffi cargo package")
 set(IOR_RUST_STATICLIB "${IOR_WORKSPACE_DIR}/target/release/libior_engine.a")
@@ -35,6 +38,7 @@ add_custom_target(
   BYPRODUCTS "${IOR_DESKTOP_BIN}"
   COMMENT "Building native Rust Computer Use CLI (ior-desktop)"
   VERBATIM)
+add_dependencies(ior_desktop_rust ior_rust)
 
 add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp wayland_commit.cpp wayland_repeat.cpp cui_wayland.cpp cui_x11.cpp cui_overlay.cpp cui_fcitx_glue.cpp)
 add_dependencies(ior ior_rust)

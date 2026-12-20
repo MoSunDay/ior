@@ -5,12 +5,14 @@
 //! replaces the previous notification in place (`x-canonical-private-synchronous`),
 //! keeping the fcitx5 main loop non-blocking and zombie-free. No-op under `cfg(test)`.
 
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
 const MAX_BODY_CHARS: usize = 220;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct NotifyMsg {
     summary: String,
     body: String,

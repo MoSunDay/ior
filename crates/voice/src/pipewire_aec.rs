@@ -8,6 +8,7 @@
 //! `pactl load-module module-echo-cancel aec_method=webrtc ...` and guarantees
 //! `pactl unload-module <id>` on [`Drop`] so no virtual audio nodes ever leak.
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};

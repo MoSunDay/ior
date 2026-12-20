@@ -151,7 +151,7 @@ pub fn default_ui_workspace_dir() -> PathBuf {
                 .join("ior")
                 .join("opencoder-ui");
         }
-        return PathBuf::from(".");
+        PathBuf::from(".")
     }
     #[cfg(not(target_os = "macos"))]
     {
