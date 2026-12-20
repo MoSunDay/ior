@@ -128,10 +128,11 @@ pub fn candidates_with_lexicon(
     }
     // text -> (score, pinyin, complete); the best entry per text wins
     let mut ranked: BTreeMap<String, (f64, String, bool)> = BTreeMap::new();
+    let ln_total = (dict.total_freq() as f64).ln();
     let combos_taken = params.max_segmentations.min(combos.len());
     for combo in combos.iter().take(combos_taken) {
         let lattice = build_lattice(dict, user, lex, fuzzy, combo, params);
-        let (complete, partials) = search(combo, &lattice, lm, params);
+        let (complete, partials) = search(combo, &lattice, lm, params, ln_total);
         let key = combo.join("'");
         for (text, score) in complete {
             upsert(&mut ranked, &text, score, &key, true, params.complete_bonus);

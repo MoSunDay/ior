@@ -165,6 +165,7 @@ fn finish_v2_fast(
         key_buf,
         slots,
         values,
+        total_freq: OnceLock::new(),
         initials: OnceLock::new(),
         prefix_keys: OnceLock::new(),
     })
@@ -323,6 +324,7 @@ pub struct Dictionary {
     key_buf: Vec<u8>,
     slots: Vec<KeySlot>,
     values: Vec<(String, u32)>,
+    total_freq: OnceLock<u64>,
     initials: OnceLock<crate::prefix_index::InitialsIndex>,
     prefix_keys: OnceLock<crate::prefix_index::PrefixIndex>,
 }
@@ -476,6 +478,18 @@ impl Dictionary {
         self.slots.is_empty()
     }
 
+    /// Sum of entry frequencies across the whole dictionary (at least `1`),
+    /// cached lazily so lattice word probabilities `freq / total_freq` stay
+    /// normalized across dictionaries of any size.
+    pub fn total_freq(&self) -> u64 {
+        *self.total_freq.get_or_init(|| {
+            self.values
+                .iter()
+                .fold(0u64, |acc, (_, f)| acc.saturating_add(u64::from(*f)))
+                .max(1)
+        })
+    }
+
     /// Iterates over `(key, entries)` pairs in sorted key order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[(String, u32)])> + '_ {
         self.slots
@@ -556,6 +570,7 @@ impl Dictionary {
         self.key_buf = key_buf;
         self.slots = slots;
         self.values = values;
+        self.total_freq = OnceLock::new();
         self.initials = OnceLock::new();
         self.prefix_keys = OnceLock::new();
     }
@@ -566,6 +581,7 @@ fn empty_dict() -> Dictionary {
         key_buf: Vec::new(),
         slots: Vec::new(),
         values: Vec::new(),
+        total_freq: OnceLock::new(),
         initials: OnceLock::new(),
         prefix_keys: OnceLock::new(),
     }
@@ -612,6 +628,7 @@ fn pack_btree(map: BTreeMap<String, Vec<(String, u32)>>) -> Dictionary {
         key_buf,
         slots,
         values,
+        total_freq: OnceLock::new(),
         initials: OnceLock::new(),
         prefix_keys: OnceLock::new(),
     }

@@ -194,13 +194,15 @@ pub fn default_repo_scenario() -> Option<Vec<(String, String)>> {
         return None;
     }
     let mut layers: Vec<&Path> = vec![core];
-    let it_ai = Path::new("data/dicts/domain-it-ai.ior");
-    let office = Path::new("data/dicts/domain-office.ior");
-    if it_ai.exists() {
-        layers.push(it_ai);
-    }
-    if office.exists() {
-        layers.push(office);
+    for domain in [
+        "data/dicts/domain-it-ai.ior",
+        "data/dicts/domain-office.ior",
+        "data/dicts/domain-daily.ior",
+    ] {
+        let p = Path::new(domain);
+        if p.exists() {
+            layers.push(p);
+        }
     }
     match run_suite(&layers, gram) {
         Ok(report) => Some(report.rows),

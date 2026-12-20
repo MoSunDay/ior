@@ -95,38 +95,67 @@ impl PresetVocab {
         max_phrase_length: usize,
         min_phrase_weight: f64,
     ) -> Vec<Entry> {
-        let readings = readings_index(base);
-        let explicit: BTreeSet<&str> = base.iter().map(|entry| entry.hanzi.as_str()).collect();
-        let max_len = effective_max_len(max_phrase_length);
-        let mut out = Vec::new();
-        for (phrase, weight) in &self.weights {
-            if *weight == 0 || f64::from(*weight) < min_phrase_weight {
-                continue;
-            }
-            if explicit.contains(phrase.as_str()) {
-                continue;
-            }
-            let chars: Vec<char> = phrase.chars().collect();
-            if chars.len() > max_len {
-                continue;
-            }
-            let mut codes = BTreeSet::new();
-            let mut current = Vec::new();
-            encode_from(&chars, 0, &readings, &mut current, &mut codes);
-            if codes.is_empty() {
-                continue;
-            }
-            let freq = weight.saturating_mul(WEIGHT_SCALE);
-            for code in codes {
-                out.push(Entry {
-                    pinyin: code,
-                    hanzi: phrase.clone(),
-                    freq,
-                });
-            }
-        }
-        out
+        encode_phrase_weights(
+            base,
+            self.weights.iter().map(|(k, v)| (k.as_str(), *v)),
+            max_phrase_length,
+            min_phrase_weight,
+            WEIGHT_SCALE,
+            DFS_LIMIT,
+        )
     }
+}
+
+/// Encodes un-annotated `(phrase, weight)` pairs (such as `essay.txt` or
+/// `rime-ice`'s `tencent.dict.yaml`) using single-character readings from
+/// `base` that meet Rime's 5% per-character weight threshold.
+///
+/// Phrases already present in `base` are skipped so explicit pronunciations
+/// always win. `dfs_limit` bounds polyphonic expansion per phrase.
+pub fn encode_phrase_weights<'a, I>(
+    base: &[Entry],
+    phrases: I,
+    max_phrase_length: usize,
+    min_phrase_weight: f64,
+    weight_scale: u32,
+    dfs_limit: usize,
+) -> Vec<Entry>
+where
+    I: IntoIterator<Item = (&'a str, u32)>,
+{
+    let readings = readings_index(base);
+    let explicit: BTreeSet<&str> = base.iter().map(|entry| entry.hanzi.as_str()).collect();
+    let max_len = effective_max_len(max_phrase_length);
+    let limit = dfs_limit.clamp(1, DFS_LIMIT);
+    let scale = weight_scale.max(1);
+    let mut out = Vec::new();
+    for (phrase, weight) in phrases {
+        if weight == 0 || f64::from(weight) < min_phrase_weight {
+            continue;
+        }
+        if explicit.contains(phrase) {
+            continue;
+        }
+        let chars: Vec<char> = phrase.chars().collect();
+        if chars.is_empty() || chars.len() > max_len {
+            continue;
+        }
+        let mut codes = BTreeSet::new();
+        let mut current = Vec::new();
+        encode_from(&chars, 0, &readings, limit, &mut current, &mut codes);
+        if codes.is_empty() {
+            continue;
+        }
+        let freq = weight.saturating_mul(scale);
+        for code in codes {
+            out.push(Entry {
+                pinyin: code,
+                hanzi: phrase.to_string(),
+                freq,
+            });
+        }
+    }
+    out
 }
 
 fn parse_weight(field: &str, lineno: usize) -> Result<u32, String> {
@@ -189,10 +218,11 @@ fn encode_from(
     chars: &[char],
     start: usize,
     readings: &BTreeMap<String, Vec<(String, u32)>>,
+    limit: usize,
     current: &mut Vec<String>,
     out: &mut BTreeSet<String>,
 ) {
-    if out.len() >= DFS_LIMIT {
+    if out.len() >= limit {
         return;
     }
     if start == chars.len() {
@@ -206,9 +236,9 @@ fn encode_from(
         };
         for (code, _) in codes {
             current.push(code.clone());
-            encode_from(chars, start + len, readings, current, out);
+            encode_from(chars, start + len, readings, limit, current, out);
             current.pop();
-            if out.len() >= DFS_LIMIT {
+            if out.len() >= limit {
                 return;
             }
         }

@@ -357,7 +357,13 @@ mod tests {
                 "core.ior|domain-it-ai.ior"
             );
             let packs = read(ior_engine_available_dict_packs(engine));
-            assert!(packs.contains("domain-it-ai.ior\t0\t1\t"), "{packs}");
+            assert!(
+                packs.lines().any(|line| {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    cols.len() >= 3 && cols[0] == "domain-it-ai.ior" && cols[2] == "1"
+                }),
+                "{packs}"
+            );
             let imp_raw = CString::new("- Qwen3\n").unwrap();
             let imp_strat = CString::new("skip").unwrap();
             let imp_tag = CString::new("AI").unwrap();

@@ -9,9 +9,18 @@
 use std::fs;
 
 use crate::format::{self, canonical_pinyin, Entry};
+use crate::preset;
 use crate::simplify;
 use crate::source;
 use crate::syllables;
+
+/// Cap polyphonic combinations per auto-encoded phrase (prevents noise bloat).
+const UNANNOTATED_DFS_LIMIT: usize = 2;
+/// Cap auto-encoded un-annotated phrases (`tencent.dict.yaml`) at 4 chars so
+/// `core.ior` stays comfortably below GitHub's 50 MiB limit (~44 MiB, ~1.6M
+/// entries) while keeping all 3..=4-char idioms/phrases (explicit dicts still
+/// honor the full `--max-len`).
+const UNANNOTATED_MAX_LEN: usize = 4;
 
 /// Anchor everyday words verified against rare-word dominance regressions.
 const COMMON_ANCHORS: &[(&str, &str)] = &[
@@ -99,6 +108,7 @@ pub fn bundle_files(
         ..BundleStats::default()
     };
     let mut combined: Vec<Entry> = Vec::new();
+    let mut unannotated: Vec<(String, u32)> = Vec::new();
 
     for path in inputs {
         let bytes = fs::read(path)
@@ -112,11 +122,17 @@ pub fn bundle_files(
         }
         let text = String::from_utf8(bytes)
             .map_err(|err| BundleError::Format(format!("{path}: invalid UTF-8: {err}")))?;
-        let (entries, skipped) = parse_text_source(&text, opts.lenient)
+        let parsed = parse_text_source_with_phrases(&text, opts.lenient)
             .map_err(|err| BundleError::Format(format!("{path}: {err}")))?;
-        stats.raw_entries += entries.len();
-        stats.skipped_rows += skipped;
-        filter_into(entries, opts, scale, &mut combined, &mut stats);
+        stats.raw_entries += parsed.entries.len() + parsed.phrases.len();
+        stats.skipped_rows += parsed.skipped;
+        filter_into(parsed.entries, opts, scale, &mut combined, &mut stats);
+        unannotated.extend(parsed.phrases);
+    }
+
+    if !unannotated.is_empty() {
+        let encoded = encode_unannotated(&combined, &unannotated, opts, &mut stats);
+        filter_into(encoded, opts, scale, &mut combined, &mut stats);
     }
 
     let mut normalized = format::normalize(combined);
@@ -189,15 +205,32 @@ fn check_common_anchors(normalized: &[Entry]) -> Vec<String> {
     warnings
 }
 
+/// Parsed entries, un-annotated `(phrase, weight)` rows, and skipped line count.
+struct ParsedTextSource {
+    entries: Vec<Entry>,
+    phrases: Vec<(String, u32)>,
+    skipped: usize,
+}
+
 /// Parses either a Rime `dict.yaml` or ior TSV text source.
 pub fn parse_text_source(text: &str, lenient: bool) -> Result<(Vec<Entry>, usize), String> {
+    let parsed = parse_text_source_with_phrases(text, lenient)?;
+    Ok((parsed.entries, parsed.skipped))
+}
+
+fn parse_text_source_with_phrases(text: &str, lenient: bool) -> Result<ParsedTextSource, String> {
     if !lenient {
         let src = source::load_source(text)?;
-        return Ok((src.entries, 0));
+        return Ok(ParsedTextSource {
+            entries: src.entries,
+            phrases: Vec::new(),
+            skipped: 0,
+        });
     }
     let is_rime = source::is_rime_dict(text);
     let mut in_table = !is_rime;
     let mut entries = Vec::new();
+    let mut phrases = Vec::new();
     let mut skipped = 0usize;
 
     for raw_line in text.lines() {
@@ -213,10 +246,83 @@ pub fn parse_text_source(text: &str, lenient: bool) -> Result<(Vec<Entry>, usize
         }
         match parse_lenient_line(raw_line, is_rime) {
             Some(entry) => entries.push(entry),
-            None => skipped += 1,
+            None => {
+                if is_rime {
+                    if let Some(phrase) = parse_unannotated_rime_line(raw_line) {
+                        phrases.push(phrase);
+                        continue;
+                    }
+                }
+                skipped += 1;
+            }
         }
     }
-    Ok((entries, skipped))
+    Ok(ParsedTextSource {
+        entries,
+        phrases,
+        skipped,
+    })
+}
+
+/// Parses Rime `text<TAB>weight` rows (e.g. `tencent.dict.yaml`) that omit
+/// explicit pinyin and rely on character-table auto-encoding.
+fn parse_unannotated_rime_line(raw_line: &str) -> Option<(String, u32)> {
+    let fields: Vec<&str> = raw_line.split('\t').map(str::trim).collect();
+    if fields.len() != 2 {
+        return None;
+    }
+    let hanzi = fields[0];
+    let weight: u32 = fields[1].parse::<u64>().ok().and_then(|v| {
+        if v == 0 {
+            None
+        } else {
+            Some(u32::try_from(v).unwrap_or(u32::MAX))
+        }
+    })?;
+    if hanzi.chars().count() < 2 || !is_clean_cjk_phrase(hanzi) {
+        return None;
+    }
+    Some((hanzi.to_string(), weight))
+}
+
+/// Filters out numeral-like `〇` sequences, ASCII, and punctuation from
+/// un-annotated wordlists so only clean Hanzi phrases get auto-encoded.
+fn is_clean_cjk_phrase(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|ch| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+        })
+}
+
+fn encode_unannotated(
+    base: &[Entry],
+    phrases: &[(String, u32)],
+    opts: &BundleOptions,
+    stats: &mut BundleStats,
+) -> Vec<Entry> {
+    let max_len = if opts.max_len == 0 {
+        UNANNOTATED_MAX_LEN
+    } else {
+        opts.max_len.min(UNANNOTATED_MAX_LEN)
+    };
+    let min_freq = opts.min_freq;
+    let mut kept = Vec::new();
+    for (word, freq) in phrases {
+        let len = word.chars().count();
+        if (max_len > 0 && len > max_len) || (min_freq > 0 && *freq < min_freq) {
+            stats.filtered_entries += 1;
+            continue;
+        }
+        kept.push((word.as_str(), *freq));
+    }
+    preset::encode_phrase_weights(
+        base,
+        kept,
+        max_len,
+        f64::from(min_freq),
+        1,
+        UNANNOTATED_DFS_LIMIT,
+    )
 }
 
 fn parse_lenient_line(raw_line: &str, is_rime: bool) -> Option<Entry> {
@@ -346,5 +452,66 @@ mod tests {
         let warnings = check_common_anchors(&entries);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("wo'men"), "{warnings:?}");
+    }
+
+    #[test]
+    fn bundle_auto_encodes_unannotated_rime_phrases_and_skips_noise() {
+        let dir = std::env::temp_dir().join(format!("ior-bundle-tencent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let chars = dir.join("chars.dict.yaml");
+        let tencent = dir.join("tencent.dict.yaml");
+        let out = dir.join("out.ior");
+
+        fs::write(
+            &chars,
+            "---\nname: chars\n...\n\
+             人\tren\t1000\n\
+             工\tgong\t1000\n\
+             智\tzhi\t1000\n\
+             能\tneng\t1000\n\
+             体\tti\t1000\n\
+             人工智能\tren gong zhi neng\t5000\n",
+        )
+        .expect("write chars");
+        fs::write(
+            &tencent,
+            "---\nname: tencent\ncolumns:\n  - text\n  - weight\n...\n\
+             人工智能\t100\n\
+             智能体\t100\n\
+             〇〇八\t100\n",
+        )
+        .expect("write tencent");
+
+        let opts = BundleOptions {
+            max_len: 8,
+            min_freq: 10,
+            max_phrase_freq: 600_000,
+            scale: 1,
+            simplify: true,
+            lenient: true,
+        };
+        let stats = bundle_files(
+            &[
+                chars.to_string_lossy().into_owned(),
+                tencent.to_string_lossy().into_owned(),
+            ],
+            &out.to_string_lossy(),
+            &opts,
+        )
+        .expect("bundle ok");
+        assert!(stats.kept_entries >= 7);
+
+        let entries = format::deserialize(&fs::read(&out).expect("read")).expect("parse");
+        // Explicit "人工智能" keeps its explicit 5000 weight (not duplicated by tencent's 100).
+        let ai = entries.iter().find(|e| e.hanzi == "人工智能").unwrap();
+        assert_eq!(ai.freq, 5000);
+        // Un-annotated "智能体" auto-encoded cleanly from chars table.
+        let agent = entries.iter().find(|e| e.hanzi == "智能体").unwrap();
+        assert_eq!(agent.pinyin, "zhi'neng'ti");
+        assert_eq!(agent.freq, 100);
+        // Numeral-like "〇〇八" noise rejected cleanly.
+        assert!(!entries.iter().any(|e| e.hanzi == "〇〇八"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

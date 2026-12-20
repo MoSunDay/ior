@@ -9,11 +9,12 @@
 ```
 data/
 ├── dicts/
-│   ├── core.ior                 # 预编译主词库（入库，addon 直接加载）
-│   ├── core.gram                # 预编译字符 n-gram 模型（入库，含现代语料与领域词共现）
-│   ├── domain-it-ai.tsv/.ior    # 可插拔 IT/AI/云原生/系统开发领域词包（MIT，224 条）
-│   ├── domain-office.tsv/.ior   # 可插拔现代办公/产品/财经/消费科技领域词包（MIT，104 条）
-│   ├── modern-corpus.txt        # 现代中文句子语料（MIT，用于 core.gram 跨词共现统计）
+│   ├── core.ior                 # 预编译主词库（入库，163.8 万简体词条，44.0 MiB）
+│   ├── core.gram                # 预编译字符 n-gram 模型（入库，含现代语料与领域词共现，6.6 MiB）
+│   ├── domain-it-ai.tsv/.ior    # 可插拔 IT/AI/云原生/系统开发领域词包（MIT，481 条）
+│   ├── domain-office.tsv/.ior   # 可插拔现代办公/产品/财经/消费科技领域词包（MIT，293 条）
+│   ├── domain-daily.tsv/.ior    # 可插拔日常口语/互联网/餐饮/出行/文娱领域词包（MIT，313 条）
+│   ├── modern-corpus.txt        # 现代中文句子语料（MIT，105 句，用于 core.gram 跨词共现统计）
 │   └── sample-extra.tsv         # IT 领域示例词库（20 条，M0 冒烟测试用）
 ├── opencc/                      # OpenCC ver.1.4.2 t2s 表（Apache-2.0）
 │   ├── TSCharacters.txt
@@ -27,24 +28,23 @@ data/
 └── README.md                    # 本文件
 ```
 
-`data/dicts/core.ior`（约 18.1 MB / 608,480 keys / 689,480 简体词条，冷启动约 58 ms）与
-`data/dicts/core.gram`（约 5.9 MB）是**入库的预编译产物**，addon 直接加载，
+`data/dicts/core.ior`（约 44.0 MiB / 1,468,944 keys / 1,638,462 简体词条）与
+`data/dicts/core.gram`（约 6.6 MiB）是**入库的预编译产物**，由 `ior-daemon` / addon 直接加载，
 安装用 `scripts/install-core-dict.sh`（仅复制，不再现场编译）。
-现网 `core.ior` 由现代简体开源词源 [iDvel/rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0，锁定 commit `31ab2d1b4d0b12e94ec7346d9994998c4b02ff25`）的
-`cn_dicts/{8105,base,ext,others}.dict.yaml` 经 `scripts/build-modern-dict.sh`（调用
-`dict-tools bundle --simplify --lenient --max-len 6 --min-freq 100 --max-phrase-freq 600000`）
-编译而成（210 词现代抽检集 `scripts/dict_quality_probe.py` 命中率 208/210 = 99.0%、首候选 189/210 = 90.0%，
-较旧版 `rime-luna-pinyin + essay` 显著提升）；原始上游 `.dict.yaml` 缓存于 `/tmp` 不入库。
+现网 `core.ior` 由现代简体开源词源 [iDvel/rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0，锁定 commit `a324536f15d62f0f46315c4ee93f58d01d294342`）的
+`cn_dicts/{8105,41448,base,ext,others,tencent}.dict.yaml` 叠加 3 份自研 MIT 领域词表（`domain-it-ai.tsv`、`domain-office.tsv`、`domain-daily.tsv`）经 `scripts/build-modern-dict.sh`（调用
+`dict-tools bundle --simplify --lenient --max-len 8 --min-freq 1 --max-phrase-freq 600000`，其中无注音 `tencent.dict.yaml` 自动按 Rime 5% 字频阈值编码 3–4 字词组）
+编译而成（210 词现代抽检集 `scripts/dict_quality_probe.py` 命中率 **210/210 = 100.0%**、首候选 **198/210 = 94.3%**）；原始上游 `.dict.yaml` 缓存于 `/tmp` 不入库。
 内置的 `crates/engine-core/assets/core.tsv`（~90 条）仅作为测试/无数据时的兜底。
 
-`data/dicts/core.gram`（可选语言模型，约 6.4 MB，满足 ≤ 10 MB 预算）与 `core.ior` 一同**入库**：
+`data/dicts/core.gram`（可选语言模型，约 6.6 MiB，满足 ≤ 10 MiB 预算）与 `core.ior` 一同**入库**：
 由 `scripts/build-domains-and-gram.sh` 调用 `dict-tools train` 基于新版 `core.ior` +
-`domain-it-ai.ior` + `domain-office.ior` + `modern-corpus.txt` 混合训练，并以
-`--min-bigram 150 --min-trigram 150` 裁剪长尾噪声（8,338 unigram / 290,889 bigram /
-353,391 trigram，6,747,485 字节，冷加载约 41 ms，格式见 `engine-core/src/lm.rs`）。
-需要启用可插拔领域词包时，运行 `scripts/install-core-dict.sh --user --with-domains`
+`domain-it-ai.ior` + `domain-office.ior` + `domain-daily.ior` + `modern-corpus.txt` 混合训练，并以
+`--min-bigram 250 --min-trigram 250` 裁剪长尾噪声（37,491 unigram / 309,749 bigram /
+338,518 trigram，6,932,539 字节，格式见 `engine-core/src/lm.rs`）。
+需要独立启用可插拔领域词包时，运行 `scripts/install-core-dict.sh --user --with-domains`
 （或系统目录模式 `scripts/install-core-dict.sh --with-domains`），并在 `config.toml` 的
-`[dict]` 节配置 `layers = ["core.ior", "domain-it-ai.ior", "domain-office.ior"]`。
+`[dict]` 节配置 `layers = ["core.ior", "domain-it-ai.ior", "domain-office.ior", "domain-daily.ior"]`。
 
 ## 简体转换数据（OpenCC t2s）
 
@@ -218,11 +218,12 @@ engine-core、不内嵌 425 音节表，需人工比对）。
 
 | 文件 | 上游 | 规模 | 许可证 |
 |------|------|------|--------|
-| `dicts/core.ior` | [iDvel/rime-ice](https://github.com/iDvel/rime-ice) `@31ab2d1b4d0b` (`8105`+`base`+`ext`+`others`，由 `scripts/build-modern-dict.sh` 复现) | 689,480 简体词条 / 608,480 keys | GPL-3.0（衍生数据） |
-| `dicts/domain-it-ai.tsv/.ior` | 本项目自研标准 IT/AI/云原生术语表 | 224 词条 / 7.0 KB | MIT |
-| `dicts/domain-office.tsv/.ior` | 本项目自研标准办公/产品/财经/现代科技术语表 | 104 词条 / 3.4 KB | MIT |
-| `dicts/modern-corpus.txt` | 本项目自研现代中文句式语料 | 60 句现代文本 | MIT |
-| `dicts/core.gram` | 由 `core.ior` + 领域词包 + `modern-corpus.txt` 经 `scripts/build-domains-and-gram.sh` 重训 | 8,338 / 290,889 / 353,391 n-gram（6.44 MiB） | GPL-3.0（衍生自 `core.ior`） |
+| `dicts/core.ior` | [iDvel/rime-ice](https://github.com/iDvel/rime-ice) `@a324536f15d6` (`8105`+`41448`+`base`+`ext`+`others`+`tencent` 3–4 字自动注音) + 3 份 MIT 自研领域词表（由 `scripts/build-modern-dict.sh` 复现） | 1,638,462 简体词条 / 1,468,944 keys（43.98 MiB） | GPL-3.0（衍生数据） |
+| `dicts/domain-it-ai.tsv/.ior` | 本项目自研标准 IT/AI/云原生/系统开发术语表 | 481 词条 / 14.7 KB | MIT |
+| `dicts/domain-office.tsv/.ior` | 本项目自研标准办公/产品/财经/新能源与硬件术语表 | 293 词条 / 8.8 KB | MIT |
+| `dicts/domain-daily.tsv/.ior` | 本项目自研日常口语/互联网/餐饮/出行/文娱术语表 | 313 词条 / 7.6 KB | MIT |
+| `dicts/modern-corpus.txt` | 本项目自研现代中文句式语料 | 105 句现代文本 | MIT |
+| `dicts/core.gram` | 由 `core.ior` + 3 套领域词包 + `modern-corpus.txt` 经 `scripts/build-domains-and-gram.sh` 重训 | 37,491 / 309,749 / 338,518 n-gram（6.61 MiB） | GPL-3.0（衍生自 `core.ior`） |
 | `opencc/TSCharacters.txt` | OpenCC ver.1.4.2 | 单字表 104,516 B | Apache-2.0 |
 | `opencc/TSPhrases.txt` | OpenCC ver.1.4.2 | 短语表 8,786 B | Apache-2.0 |
 ```

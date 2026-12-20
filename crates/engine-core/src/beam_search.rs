@@ -171,6 +171,7 @@ pub(crate) fn search(
     lattice: &Lattice,
     lm: &GramModel,
     params: &BeamParams,
+    ln_total: f64,
 ) -> SearchOutcome {
     let count = syllables.len();
     let mut buckets: Vec<Vec<BeamState>> = (0..=count).map(|_| Vec::new()).collect();
@@ -211,7 +212,7 @@ pub(crate) fn search(
                     continue;
                 }
                 for word in words {
-                    buckets[end].push(expand(state, end, word, lm, params));
+                    buckets[end].push(expand(state, end, word, lm, params, ln_total));
                 }
             }
         }
@@ -240,6 +241,7 @@ fn expand(
     word: &WordCand,
     lm: &GramModel,
     params: &BeamParams,
+    ln_total: f64,
 ) -> BeamState {
     let is_lexicon = word.lex_priority > 0 || word.lex_pinned;
     let (lm_score, last2, last1) = append_logp(
@@ -257,7 +259,7 @@ fn expand(
         text,
         last2,
         last1,
-        score: state.score + lm_score + freq_term(word, params),
+        score: state.score + lm_score + freq_term(word, params, ln_total),
     }
 }
 
@@ -292,18 +294,31 @@ fn append_logp(
     (total, ctx2, ctx1)
 }
 
-/// Frequency term of one chosen word: dictionary frequency, passive user
-/// boost, and explicit personal-lexicon boost (immune to userdb decay).
+/// Frequency term of one chosen word: normalized word unigram log-probability
+/// `ln(freq / total_freq)`, plus passive user boost and explicit
+/// personal-lexicon boost (immune to userdb decay).
 ///
-/// Scaled by character length so multi-character words are compared on the
-/// same per-character basis as sequences of single characters.
-fn freq_term(word: &WordCand, params: &BeamParams) -> f64 {
-    let chars = word.hanzi.chars().count().max(1) as f64;
-    let mut score = chars * params.freq_weight * (word.dict_freq.max(1) as f64).ln();
+/// Using normalized per-word log-probability (`<= 0` for static words) avoids
+/// two systematic biases of unnormalized per-character `ln(freq)`:
+/// 1. sequences of high-frequency single characters (`8105` counts in millions)
+///    no longer outscore cohesive multi-character dictionary words;
+/// 2. extra-syllable splits (`duan` -> `du'an`) always pay additional negative
+///    log-probability instead of receiving a spurious positive frequency bonus.
+fn freq_term(word: &WordCand, params: &BeamParams, ln_total: f64) -> f64 {
+    let is_lexicon = word.lex_priority > 0 || word.lex_pinned;
+    let base_freq = if is_lexicon {
+        word.dict_freq.max(LEXICON_BOOST)
+    } else if word.user_freq > 0 {
+        word.dict_freq.max(USER_BOOST)
+    } else {
+        word.dict_freq.max(1)
+    };
+    let mut score = params.freq_weight * ((base_freq as f64).ln() - ln_total);
     if word.user_freq > 0 {
-        score += chars * params.user_weight * ((USER_BOOST + word.user_freq) as f64).ln();
+        score += params.user_weight * ((USER_BOOST + word.user_freq) as f64).ln();
     }
-    if word.lex_priority > 0 || word.lex_pinned {
+    if is_lexicon {
+        let chars = word.hanzi.chars().count().max(1) as f64;
         let per_char = params.user_weight
             * 1.4
             * (LEXICON_BOOST.saturating_add(word.lex_priority) as f64).ln();
@@ -452,7 +467,13 @@ pub(crate) mod tests {
             &syllables,
             &params,
         );
-        let (complete, partials) = search(&syllables, &lattice, &fixture_gram(), &params);
+        let (complete, partials) = search(
+            &syllables,
+            &lattice,
+            &fixture_gram(),
+            &params,
+            (dict.total_freq() as f64).ln(),
+        );
         assert!(complete.iter().any(|(text, _)| text == "今天天气不错"));
         assert!(partials.contains_key("今天"));
     }
@@ -478,5 +499,44 @@ pub(crate) mod tests {
         assert_eq!(cuo[0].user_freq, 3);
         // user entries lead the slot
         assert_eq!(words[0].hanzi, "不错");
+    }
+
+    #[test]
+    fn realistic_scale_phrase_beats_million_freq_single_chars_and_bogus_splits() {
+        // Mirrors rime-ice scale: 8105 single chars in millions over a ~1.5B
+        // total corpus vs phrases in 100..60_000.
+        let tsv = "\
+de\t的\t1500000000\n\
+du\t度\t827851\n\
+an\t按\t3826951\n\
+duan\t短\t400000\n\
+shi\t是\t31422713\n\
+shi\t时\t8207121\n\
+shi\t视\t600000\n\
+pin\t品\t566801\n\
+pin\t频\t70699\n\
+duan'shi'pin\t短视频\t100\n\
+er\t而\t5075338\n\
+wei\t为\t7309303\n\
+ma\t吗\t9028489\n\
+er'wei'ma\t二维码\t9151\n";
+        let dict = Dictionary::from_tsv(tsv).unwrap();
+        let gram = fixture_gram();
+        let fuzzy = FuzzyConfig::default();
+        let params = BeamParams::defaults();
+
+        let dsp = crate::beam::candidates(&dict, None, &gram, &fuzzy, "duanshipin", &params, 5)
+            .expect("beam candidates");
+        assert_eq!(
+            dsp[0].text, "短视频",
+            "3-syllable phrase must beat 4-syllable split 度按时品: {dsp:?}"
+        );
+
+        let ewm = crate::beam::candidates(&dict, None, &gram, &fuzzy, "erweima", &params, 5)
+            .expect("beam candidates");
+        assert_eq!(
+            ewm[0].text, "二维码",
+            "whole phrase must beat high-freq single chars 而为吗: {ewm:?}"
+        );
     }
 }

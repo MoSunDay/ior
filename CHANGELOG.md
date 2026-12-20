@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### feat(dict-tools,dicts)：新一轮现代简体主词库大扩容（163.8 万词条 / 100% 抽检命中）与 `tencent` 无注音词表自动编码（2026-12-20）
+
+- **`dict-tools bundle` 支持无注音 Rime 词表自动注音**：扩展 `preset::encode_phrase_weights` 与 `bundle.rs`，按 Rime 5% 单字读音权重阈值自动编码 `text<TAB>weight` 词表（如 `tencent.dict.yaml`），自动过滤 `〇` 等数字噪声且保持显式词条优先。
+- **主词库与语言模型大扩容**：升级至最新 `iDvel/rime-ice`（`@a324536f15d6`，2026-12-14），纳入 `8105` + `41448`（4.6 万生僻字）+ `base`（含此前被 `min-freq=100` 丢弃的 18 万词）+ `ext` + `others` + `tencent`（3–4 字现代短语与成语），并将扩充后的 3 份 MIT 领域词表（`domain-it-ai` 481 条、`domain-office` 293 条、新增 `domain-daily` 313 条，共 1,087 条）直接合入 `data/dicts/core.ior`：`core.ior` 增至 **1,638,462 词条 / 1,468,944 keys**（43.98 MiB，较旧版 68.9 万词条扩容 2.38×、较实机旧版 42.7 万词条扩容 3.83×），210 词现代抽检集命中率提升至 **210/210 (100.0%)**、首候选 **198/210 (94.3%)**；同步扩充 `modern-corpus.txt` 至 105 句并重训 `data/dicts/core.gram`（6.61 MiB，37,491 / 309,749 / 338,518 n-gram）。
+- **整句与多字短语解码评分修复（`engine-core` `dict`/`beam`/`beam_search`）**：新增 `Dictionary::total_freq()` 并将 lattice 词频项改为归一化对数词概率 `ln(freq / total_freq)`（全负值），彻底消除 `8105` 单字百万级词频压制多字词（`erweima -> 而为吗`、`weifuwu -> 位服务`、`shengyenatie -> 生也拿铁`）及多余切分获正分奖励（`duanshipin -> 度按时品`、`xinnengyuan -> 新能与按`、`pengyouquan -> 朋友去暗`、`shuangshiyi -> 数昂是一`）的系统偏差；现代长句准确率由 12/16 (75.0%) 提升至 **13/16 (81.2%)**（字准确率 98.5%），210 词全引擎连续拼音实测 **top-1 195/210 (92.9%)、top-5 210/210 (100.0%)**。
+- **CI 跨平台与历史元数据修复**：修复 macOS Clippy 告警（`voice/pipewire_aec.rs`、`ior-ffi/opencoder/{notify,oc_env}.rs`），规范化 `fcitx5-addon/cpp/CMakeLists.txt` 路径与头文件包含；全仓库提交作者/提交者/标签元数据统一为仓库 Owner `MoSunDay`。
+
 ### feat(ior-linux-daemon)：新增纯 Rust 独立 Linux 输入法守护进程 `ior-daemon`，彻底脱离 `fcitx5` / `ibus-daemon`（与 `macos-imk` 架构对称）（2026-12-20）
 
 - **纯 Rust 零外部 crate 独立守护进程（`crates/ior-linux-daemon`，单文件 Release 3.8 MB，`ldd` 断言零 `libFcitx5*`/`libibus*` 依赖）**：

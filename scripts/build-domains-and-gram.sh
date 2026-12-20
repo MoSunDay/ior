@@ -8,15 +8,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "building domain packs..."
-cargo run --release -p dict-tools -- bundle \
-  data/dicts/domain-it-ai.tsv \
-  -o data/dicts/domain-it-ai.ior \
-  --lenient
-
-cargo run --release -p dict-tools -- bundle \
-  data/dicts/domain-office.tsv \
-  -o data/dicts/domain-office.ior \
-  --lenient
+for name in domain-it-ai domain-office domain-daily; do
+  cargo run --release -p dict-tools -- bundle \
+    "data/dicts/${name}.tsv" \
+    -o "data/dicts/${name}.ior" \
+    --lenient
+done
 
 echo "training data/dicts/core.gram (<= 10 MiB budget)..."
 cargo run --release -p dict-tools -- train \
@@ -24,9 +21,10 @@ cargo run --release -p dict-tools -- train \
   data/dicts/core.gram \
   --extra data/dicts/domain-it-ai.ior \
   --extra data/dicts/domain-office.ior \
+  --extra data/dicts/domain-daily.ior \
   --corpus data/dicts/modern-corpus.txt \
-  --corpus-weight 20000 \
-  --min-bigram 150 \
-  --min-trigram 150
+  --corpus-weight 25000 \
+  --min-bigram 250 \
+  --min-trigram 250
 
 cargo run --release -p dict-tools -- lminspect data/dicts/core.gram

@@ -79,7 +79,7 @@ install_file "data/dicts/core.ior" "core.ior"
 install_file "data/dicts/core.gram" "core.gram"
 
 if [ "$WITH_DOMAINS" -eq 1 ]; then
-  for pack in domain-it-ai.ior domain-office.ior; do
+  for pack in domain-it-ai.ior domain-office.ior domain-daily.ior; do
     if [ ! -f "data/dicts/$pack" ]; then
       echo "error: missing data/dicts/$pack (run scripts/build-domains-and-gram.sh first)" >&2
       exit 1
@@ -87,5 +87,5 @@ if [ "$WITH_DOMAINS" -eq 1 ]; then
     install_file "data/dicts/$pack" "$pack"
   done
   echo 'tip: enable domain packs in config.toml under [dict]:'
-  echo '     layers = ["core.ior", "domain-it-ai.ior", "domain-office.ior"]'
+  echo '     layers = ["core.ior", "domain-it-ai.ior", "domain-office.ior", "domain-daily.ior"]'
 fi
