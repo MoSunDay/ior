@@ -47,7 +47,7 @@ target_link_libraries(
   ior PRIVATE Fcitx5::Core Fcitx5::Config Fcitx5::Utils
   PkgConfig::WAYLAND_CLIENT
   ${IOR_RUST_STATICLIB} pthread dl m c)
-set_target_properties(ior PROPERTIES CXX_STANDARD 17
+set_target_properties(ior PROPERTIES CXX_STANDARD 20
                                       CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)

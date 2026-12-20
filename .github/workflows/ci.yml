@@ -75,28 +75,22 @@ jobs:
       - name: build Linux fcitx5 addon
         run: |
           cmake -S crates/fcitx5-addon/cpp -B crates/fcitx5-addon/cpp/build -G Ninja
-          if ! cmake --build crates/fcitx5-addon/cpp/build > /tmp/fcitx5-build.log 2>&1; then
-            cat /tmp/fcitx5-build.log
-            ERR="$(grep -m1 -E 'error:|ERROR|ninja: error|undefined reference|fatal error' /tmp/fcitx5-build.log || tail -n 1 /tmp/fcitx5-build.log)"
-            echo "::error::fcitx5-addon build failed: $ERR"
-            exit 1
-          fi
-          cat /tmp/fcitx5-build.log
+          cmake --build crates/fcitx5-addon/cpp/build
       - name: run C++ unit tests
         run: |
-          g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/voice_panel.cpp \
+          g++ -std=c++20 -O2 crates/fcitx5-addon/cpp/voice_panel.cpp \
             crates/fcitx5-addon/cpp/voice_panel_test.cpp -o /tmp/voice_panel_test
           /tmp/voice_panel_test
-          g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/wayland_commit.cpp \
+          g++ -std=c++20 -O2 crates/fcitx5-addon/cpp/wayland_commit.cpp \
             crates/fcitx5-addon/cpp/wayland_commit_test.cpp \
             $(pkg-config --cflags --libs Fcitx5Core wayland-client) \
             -o /tmp/wayland_commit_test
           /tmp/wayland_commit_test
-          g++ -std=c++17 -O2 crates/fcitx5-addon/cpp/wayland_repeat.cpp \
+          g++ -std=c++20 -O2 crates/fcitx5-addon/cpp/wayland_repeat.cpp \
             crates/fcitx5-addon/cpp/wayland_repeat_test.cpp \
             -o /tmp/wayland_repeat_test
           /tmp/wayland_repeat_test
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I crates/fcitx5-addon/cpp \
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I crates/fcitx5-addon/cpp \
             crates/fcitx5-addon/cpp/cui_wayland.cpp \
             crates/fcitx5-addon/cpp/cui_x11.cpp \
             crates/fcitx5-addon/cpp/cui_overlay.cpp \
