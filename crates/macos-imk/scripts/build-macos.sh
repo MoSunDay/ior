@@ -50,8 +50,8 @@ SWIFT_SOURCES=(
     "$MACOS_DIR/Sources/KeyTranslator.swift"
     "$MACOS_DIR/Sources/AudioCapture.swift"
     "$MACOS_DIR/Sources/CaretLocator.swift"
+    "$MACOS_DIR/Sources/CuiSurfaceRenderer.swift"
     "$MACOS_DIR/Sources/CandidatePanel.swift"
-    "$MACOS_DIR/Sources/VoicePanelBuilder.swift"
     "$MACOS_DIR/Sources/LexiconBridge.swift"
     "$MACOS_DIR/Sources/LexiconSheets.swift"
     "$MACOS_DIR/Sources/LexiconPreferencesView.swift"
@@ -66,6 +66,9 @@ COMMON_SWIFTC_FLAGS=(
     -import-objc-header "$MACOS_DIR/Sources/BridgingHeader.h"
     -I "$ROOT/crates/ior-ffi/include"
     -framework Cocoa
+    -framework CoreGraphics
+    -framework CoreText
+    -framework QuartzCore
     -framework InputMethodKit
     -framework Carbon
     -framework AVFoundation

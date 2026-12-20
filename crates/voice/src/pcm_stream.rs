@@ -101,10 +101,36 @@ pub fn read_live<F>(
     interval_bytes: usize,
     deadline: Instant,
     should_stop: Option<&dyn Fn() -> bool>,
-    mut on_interval: F,
+    on_interval: F,
 ) -> Result<Vec<u8>, String>
 where
     F: FnMut(&[u8]),
+{
+    read_live_with_chunks(
+        reader,
+        max_bytes,
+        interval_bytes,
+        deadline,
+        should_stop,
+        on_interval,
+        |_| {},
+    )
+}
+
+/// Like [`read_live`], additionally invoking `on_chunk` on every received PCM
+/// chunk for lock-free real-time level metering.
+pub fn read_live_with_chunks<F, C>(
+    reader: &mut PcmReader,
+    max_bytes: usize,
+    interval_bytes: usize,
+    deadline: Instant,
+    should_stop: Option<&dyn Fn() -> bool>,
+    mut on_interval: F,
+    mut on_chunk: C,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&[u8]),
+    C: FnMut(&[u8]),
 {
     let interval = interval_bytes.max(1);
     let mut next_snapshot = interval;
@@ -132,6 +158,7 @@ where
         }
         if let Some(chunk) = queue.chunks.pop_front() {
             drop(queue);
+            on_chunk(&chunk);
             pcm.extend_from_slice(&chunk);
             while interval_bytes != usize::MAX && pcm.len() >= next_snapshot {
                 on_interval(&pcm);

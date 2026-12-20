@@ -112,6 +112,14 @@ pub fn phase(runtime: &VoiceRuntime) -> u32 {
     runtime.phase
 }
 
+/// Latest lock-free packed microphone energy telemetry (`0` when not recording).
+pub fn audio_level_packed(runtime: &VoiceRuntime) -> u64 {
+    if runtime.phase != STATE_RECORDING {
+        return 0;
+    }
+    runtime.signals.as_ref().map_or(0, |s| s.audio_level())
+}
+
 /// First hotkey press: starts capture and one recording session.
 pub fn start(runtime: &mut VoiceRuntime, surrounding: Option<&str>, cursor: u32) -> u32 {
     let _ = (surrounding, cursor);

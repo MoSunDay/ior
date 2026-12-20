@@ -27,6 +27,7 @@ pub struct WorkerSignals {
     pub stop: std::sync::atomic::AtomicBool,
     pub cancelled: std::sync::atomic::AtomicBool,
     pub polish: std::sync::atomic::AtomicBool,
+    pub audio_level: std::sync::atomic::AtomicU64,
 }
 
 impl WorkerSignals {
@@ -35,7 +36,17 @@ impl WorkerSignals {
             stop: std::sync::atomic::AtomicBool::new(false),
             cancelled: std::sync::atomic::AtomicBool::new(false),
             polish: std::sync::atomic::AtomicBool::new(false),
+            audio_level: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn set_audio_level(&self, packed: u64) {
+        self.audio_level
+            .store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn audio_level(&self) -> u64 {
+        self.audio_level.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn stop_recording(&self) {
@@ -124,12 +135,15 @@ fn batch_with_reader(
     reader: Option<PcmReader>,
 ) -> Result<String, String> {
     let mut source = open_audio_source(settings, signals, reader)?;
-    let stream = read_all_source(
+    let stream = read_all_source_metered(
         &mut source,
         max_capture_bytes(settings),
+        settings.sample_rate,
+        signals,
         Some(&|| signals.stopped()),
     )?;
     drop(source);
+    signals.set_audio_level(0);
     signals.stop_recording();
     transcribe_stream(settings, &stream, signals, "", system, Some(tx))
 }
@@ -168,48 +182,63 @@ fn start_recorder(
         .map_err(|err| format!("capture spawn {}: {err}", argv[0]))
 }
 
-pub(crate) fn read_all_source(
+pub(crate) fn read_all_source_metered(
     source: &mut AudioSource,
     max_bytes: usize,
+    sample_rate: u32,
+    signals: &WorkerSignals,
     should_stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<u8>, String> {
-    match source {
-        AudioSource::Subprocess(recorder) => capture::read_all(recorder, max_bytes, should_stop)
-            .map_err(|err| format!("capture read: {err}")),
-        AudioSource::HostStream(reader, deadline) => {
-            pcm_stream::read_all(reader, max_bytes, *deadline, should_stop)
-        }
-    }
+    read_live_source_metered(
+        source,
+        max_bytes,
+        usize::MAX,
+        sample_rate,
+        signals,
+        should_stop,
+        |_| {},
+    )
 }
 
-pub(crate) fn read_live_source<F>(
+pub(crate) fn read_live_source_metered<F>(
     source: &mut AudioSource,
     max_bytes: usize,
     interval_bytes: usize,
+    sample_rate: u32,
+    signals: &WorkerSignals,
     should_stop: Option<&dyn Fn() -> bool>,
     on_interval: F,
 ) -> Result<Vec<u8>, String>
 where
     F: FnMut(&[u8]),
 {
-    match source {
-        AudioSource::Subprocess(recorder) => capture::read_live(
+    let mut meter = voice::level::new_meter(sample_rate, false);
+    let mut on_chunk = |slice: &[u8]| {
+        let frame = voice::level::ingest_pcm_bytes(&mut meter, slice);
+        signals.set_audio_level(voice::level::pack_level_u64(frame));
+    };
+    let res = match source {
+        AudioSource::Subprocess(recorder) => capture::read_live_with_chunks(
             recorder,
             max_bytes,
             interval_bytes,
             should_stop,
             on_interval,
+            &mut on_chunk,
         )
         .map_err(|err| format!("capture read: {err}")),
-        AudioSource::HostStream(reader, deadline) => pcm_stream::read_live(
+        AudioSource::HostStream(reader, deadline) => pcm_stream::read_live_with_chunks(
             reader,
             max_bytes,
             interval_bytes,
             *deadline,
             should_stop,
             on_interval,
+            &mut on_chunk,
         ),
-    }
+    };
+    signals.set_audio_level(0);
+    res
 }
 
 /// Turns a captured stream into the final committed text: ASR chain, t2s, LLM.

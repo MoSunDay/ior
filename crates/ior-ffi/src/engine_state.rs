@@ -19,6 +19,7 @@ use engine_core::user_dict::{self, UserDict};
 use ior_config as user_config;
 
 use crate::config_store::{self, ModelConfigBufs};
+use crate::cui_bridge::{self, CuiSessionState};
 use crate::host_state::{self, HostState};
 use crate::lexicon_store::{self, LexiconTracker};
 use crate::opencoder;
@@ -40,6 +41,7 @@ pub struct IorEngine {
     pub opencoder: opencoder::OpencoderRuntime,
     pub paths: RuntimePaths,
     pub host: HostState,
+    pub cui: CuiSessionState,
     pub user_config: user_config::Config,
     pub model_config_bufs: ModelConfigBufs,
     pub lexicon_tracker: LexiconTracker,
@@ -162,6 +164,7 @@ pub fn new_engine_with_voice(
             lexicon_path: None,
         },
         host: host_state::new_host_state(),
+        cui: cui_bridge::new_cui_state(),
         model_config_bufs: config_store::model_config_bufs(&default_user),
         user_config: default_user,
         lexicon_tracker: LexiconTracker::default(),

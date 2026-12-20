@@ -29,6 +29,7 @@ pub mod context;
 pub mod echo_ref;
 pub mod engine;
 pub mod hotkey;
+pub mod level;
 pub mod pcm_stream;
 pub mod pipewire_aec;
 pub mod playback;

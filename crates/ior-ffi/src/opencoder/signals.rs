@@ -83,6 +83,7 @@ pub struct OcSignals {
     tts_playing: AtomicBool,
     tts_ducked: AtomicBool,
     barge_in_count: AtomicU32,
+    audio_level: AtomicU64,
     playback_target: Mutex<Option<String>>,
 }
 
@@ -99,6 +100,7 @@ pub fn new_signals() -> OcSignals {
         tts_playing: AtomicBool::new(false),
         tts_ducked: AtomicBool::new(false),
         barge_in_count: AtomicU32::new(0),
+        audio_level: AtomicU64::new(0),
         playback_target: Mutex::new(None),
     }
 }
@@ -108,6 +110,7 @@ pub fn request_exit(s: &OcSignals) {
     s.exited.store(true, Ordering::Release);
     s.tts_ducked.store(false, Ordering::Release);
     s.tts_playing.store(false, Ordering::Release);
+    s.audio_level.store(0, Ordering::Relaxed);
     s.tts_epoch.fetch_add(1, Ordering::AcqRel);
     s.turn_gen.fetch_add(1, Ordering::AcqRel);
 }
@@ -234,4 +237,17 @@ pub fn playback_target(s: &OcSignals) -> Option<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+/// Stores the latest packed microphone level for lock-free UI animation.
+pub fn set_audio_level(s: &OcSignals, packed: u64) {
+    s.audio_level.store(packed, Ordering::Relaxed);
+}
+
+/// Reads the latest packed microphone level (`0` when silent or exited).
+pub fn audio_level(s: &OcSignals) -> u64 {
+    if s.exited.load(Ordering::Acquire) {
+        return 0;
+    }
+    s.audio_level.load(Ordering::Relaxed)
 }

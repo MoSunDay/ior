@@ -1,0 +1,8 @@
+[package]
+name = "ior-cui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency pure-Rust CUI canvas renderer, liquid-glass theme, and Siri-style fluid voice animation engine for ior"
+
+[dependencies]

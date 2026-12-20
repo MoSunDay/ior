@@ -39,6 +39,10 @@ typedef struct IorEngineC IorEngineC;
 #define IOR_OPENCODER_STATE_ERROR 4u
 #define IOR_OPENCODER_STATE_SPEAKING 5u
 
+// Voice dock modes returned by `ior_cui_voice_dock_mode`.
+#define IOR_VOICE_DOCK_CARET 0u
+#define IOR_VOICE_DOCK_BOTTOM_CENTER 1u
+
 // Canonical modifier bitmask shared by Linux fcitx5 and macOS KeyTranslator.
 #define IOR_MOD_SHIFT 0x0001u
 #define IOR_MOD_CTRL  0x0004u
@@ -311,6 +315,31 @@ const char* ior_engine_lexicon_import_text(IorEngineC* engine,
                                            const char* default_tag,
                                            uint32_t default_priority,
                                            uint32_t dry_run);
+
+// ---------------------------------------------------------------------------
+// Cross-platform self-drawn CUI renderer & audio telemetry (ABI v3, additive)
+// ---------------------------------------------------------------------------
+uint32_t ior_cui_is_enabled(const IorEngineC* engine);
+uint32_t ior_cui_needs_animation(const IorEngineC* engine);
+uint32_t ior_cui_animation_fps(const IorEngineC* engine);
+uint32_t ior_cui_voice_dock_mode(const IorEngineC* engine);
+uint32_t ior_cui_is_voice_mode(const IorEngineC* engine);
+float ior_cui_shadow_pad_x(void);
+float ior_cui_shadow_pad_top(void);
+float ior_cui_shadow_pad_bottom(void);
+float ior_cui_user_scale(const IorEngineC* engine);
+uint64_t ior_engine_audio_level_packed(const IorEngineC* engine);
+const uint8_t* ior_cui_render(IorEngineC* engine, double scale_factor,
+                              uint32_t system_dark, uint64_t now_ms,
+                              uint32_t* out_w_px, uint32_t* out_h_px,
+                              uint32_t* out_logical_w,
+                              uint32_t* out_logical_h);
+void ior_cui_hide(IorEngineC* engine);
+uint32_t ior_cui_pointer_move(IorEngineC* engine, float logical_x,
+                              float logical_y);
+uint32_t ior_cui_pointer_leave(IorEngineC* engine);
+uint32_t ior_cui_pointer_click(IorEngineC* engine, float logical_x,
+                               float logical_y);
 
 #ifdef __cplusplus
 } // extern "C"

@@ -23,7 +23,12 @@ HEADER = ROOT / "crates" / "ior-ffi" / "include" / "ior_engine.h"
 MACOS_DIR = ROOT / "crates" / "macos-imk"
 SOURCES_DIR = MACOS_DIR / "Sources"
 BUILD_SCRIPT = MACOS_DIR / "scripts" / "build-macos.sh"
-NEW_SWIFT_FILES = ("LexiconBridge.swift", "LexiconSheets.swift", "LexiconPreferencesView.swift")
+NEW_SWIFT_FILES = (
+    "CuiSurfaceRenderer.swift",
+    "LexiconBridge.swift",
+    "LexiconSheets.swift",
+    "LexiconPreferencesView.swift",
+)
 
 
 def parse_header_symbols(text: str) -> tuple[dict[str, int], set[str]]:
@@ -129,6 +134,11 @@ def main() -> int:
             assert not re.search(r"\bclass\s+[A-Za-z_]", cleaned), (
                 f"{path.name}: new file must not declare a class"
             )
+        if path.name == "CandidatePanel.swift":
+            for forbidden in ("NSBezierPath", "NSAttributedString", "windowBackgroundColor"):
+                assert forbidden not in cleaned, (
+                    f"CandidatePanel.swift must use CUI framebuffer, not AppKit {forbidden}"
+                )
 
         for m in re.finditer(r"\b(IOR_[A-Z0-9_]+)\b", cleaned):
             macro = m.group(1)

@@ -8,11 +8,13 @@ mod dict;
 mod llm;
 mod opencoder;
 mod tts;
+mod ui;
 
 pub use dict::Dict;
 pub use llm::{ApiProtocol, Asr, HotwordsMode, Llm};
 pub use opencoder::{AecMode, Opencoder};
 pub use tts::{Tts, TtsAudioFormat, TtsEngineMode};
+pub use ui::{UiConfig, UiRenderer, UiTheme, VoiceDock};
 
 /// `engine.enter_action`: what Enter does to the un-committed preedit.
 /// Mirrors engine-core's `EnterAction`.
@@ -312,6 +314,8 @@ pub struct Config {
     pub tts: Tts,
     /// `[opencoder]`: hands-free voice-to-OpenCoder CLI execution controls.
     pub opencoder: Opencoder,
+    /// `[ui]`: cross-platform CUI rendering, glass style, and Siri motion.
+    pub ui: UiConfig,
 }
 
 impl Default for Config {
@@ -328,6 +332,7 @@ impl Default for Config {
             llm: Llm::default(),
             tts: Tts::default(),
             opencoder: Opencoder::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -497,6 +502,7 @@ pub fn to_table(config: &Config) -> Table {
         "opencoder".into(),
         Value::Table(opencoder::opencoder_table(&config.opencoder)),
     );
+    root.insert("ui".into(), Value::Table(ui::ui_table(&config.ui)));
     root
 }
 
@@ -528,6 +534,7 @@ mod tests {
         assert_eq!(c.llm, Llm::default());
         assert_eq!(c.tts, Tts::default());
         assert_eq!(c.opencoder, Opencoder::default());
+        assert_eq!(c.ui, UiConfig::default());
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod dict;
 mod llm;
 mod opencoder;
 mod tts;
+mod ui;
 mod voice;
 
 /// A successfully extracted config plus non-fatal warnings.
@@ -45,6 +46,7 @@ pub fn from_table(table: &Table) -> Result<Loaded, String> {
     let mut llm = None;
     let mut tts = None;
     let mut oc = None;
+    let mut ui = None;
     for (key, value) in table.iter() {
         match key {
             "engine" => engine = parse_engine(value, &mut warnings)?,
@@ -56,8 +58,9 @@ pub fn from_table(table: &Table) -> Result<Loaded, String> {
             "llm" => llm = Some(llm::parse_llm(value, &mut warnings)?),
             "tts" => tts = Some(tts::parse_tts(value, &mut warnings)?),
             "opencoder" => oc = Some(opencoder::parse_opencoder(value, &mut warnings)?),
+            "ui" => ui = Some(ui::parse_ui(value, &mut warnings)?),
             other => warnings.push(format!(
-                "unknown key '{other}' (known sections: engine, dict, switches, punct, voice, asr, llm, tts, opencoder)"
+                "unknown key '{other}' (known sections: engine, dict, switches, punct, voice, asr, llm, tts, opencoder, ui)"
             )),
         }
     }
@@ -72,6 +75,7 @@ pub fn from_table(table: &Table) -> Result<Loaded, String> {
             llm: llm.unwrap_or_default(),
             tts: tts.unwrap_or_default(),
             opencoder: oc.unwrap_or_default(),
+            ui: ui.unwrap_or_default(),
         },
         warnings,
     })
@@ -492,7 +496,7 @@ mod tests {
             vec![
                 "unknown key 'engine.fuzzy.typo'".to_string(),
                 "unknown key 'engine.whats_this'".to_string(),
-                "unknown key 'mystery' (known sections: engine, dict, switches, punct, voice, asr, llm, tts, opencoder)"
+                "unknown key 'mystery' (known sections: engine, dict, switches, punct, voice, asr, llm, tts, opencoder, ui)"
                     .to_string(),
             ]
         );
@@ -624,7 +628,7 @@ mod tests {
         let loaded = from_table(&t).expect("typo is a warning");
         assert_eq!(
             loaded.warnings,
-            vec!["unknown key 'voise' (known sections: engine, dict, switches, punct, voice, asr, llm, tts, opencoder)"]
+            vec!["unknown key 'voise' (known sections: engine, dict, switches, punct, voice, asr, llm, tts, opencoder, ui)"]
         );
     }
 }

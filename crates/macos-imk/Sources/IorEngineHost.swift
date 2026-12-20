@@ -16,12 +16,23 @@ final class IorEngineHost {
     private lazy var prefsWindow = PreferencesWindowController()
 
     private var voicePollTimer: Timer?
+    private var cuiAnimTimer: Timer?
     private var hintTimer: Timer?
     private var errorTimer: Timer?
+    private var cachedPanelOrigin: NSPoint?
+    private var cachedPanelSize: NSSize = .zero
+    private var cachedVoiceMode: Bool = false
+    private var cachedBackingScale: CGFloat = 2.0
 
     private init() {
-        panel.onSelectCandidate = { [weak self] idx in
-            self?.selectCandidate(idx)
+        panel.onPointerMove = { [weak self] pt in
+            self?.handlePointerMove(pt)
+        }
+        panel.onPointerLeave = { [weak self] in
+            self?.handlePointerLeave()
+        }
+        panel.onPointerClick = { [weak self] pt in
+            self?.handlePointerClick(pt)
         }
         initializeEngine()
     }
@@ -115,6 +126,8 @@ final class IorEngineHost {
     func reloadConfig() {
         guard let raw = raw else { return }
         _ = ior_engine_reload_config(raw)
+        stopCuiAnimTimer()
+        cachedPanelOrigin = nil
         refreshVoicePollTimer()
         updateUI(client: currentClient())
     }
@@ -188,6 +201,7 @@ final class IorEngineHost {
     func shutdown() {
         voicePollTimer?.invalidate()
         voicePollTimer = nil
+        stopCuiAnimTimer()
         hintTimer?.invalidate()
         hintTimer = nil
         errorTimer?.invalidate()
@@ -195,6 +209,7 @@ final class IorEngineHost {
         audio.stop()
         panel.hide()
         if let raw = raw {
+            CuiSurfaceRenderer.hide(raw: raw)
             _ = ior_host_save_default_userdb(raw)
             ior_engine_free(raw)
             self.raw = nil
@@ -299,6 +314,92 @@ final class IorEngineHost {
         }
     }
 
+    private func handlePointerMove(_ point: NSPoint) {
+        guard let raw = raw else { return }
+        if CuiSurfaceRenderer.handlePointerMove(raw: raw, point: point) {
+            paintCuiFrame(raw: raw, client: currentClient(), refreshAnchor: false)
+        }
+    }
+
+    private func handlePointerLeave() {
+        guard let raw = raw else { return }
+        if CuiSurfaceRenderer.handlePointerLeave(raw: raw) {
+            paintCuiFrame(raw: raw, client: currentClient(), refreshAnchor: false)
+        }
+    }
+
+    private func handlePointerClick(_ point: NSPoint) {
+        guard let raw = raw else { return }
+        let actions = CuiSurfaceRenderer.handlePointerClick(raw: raw, point: point)
+        applyActions(actions, client: currentClient())
+    }
+
+    private func syncCuiAnimTimer(raw: OpaquePointer) {
+        guard ior_host_panel_visible(raw) != 0,
+              CuiSurfaceRenderer.needsAnimation(raw: raw) else {
+            stopCuiAnimTimer()
+            return
+        }
+        if cuiAnimTimer == nil {
+            let interval = CuiSurfaceRenderer.animationInterval(raw: raw)
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                guard let self = self, let eng = self.raw else { return }
+                if ior_host_panel_visible(eng) == 0 || !CuiSurfaceRenderer.needsAnimation(raw: eng) {
+                    self.stopCuiAnimTimer()
+                    return
+                }
+                // Reuse cached panel origin during 60fps animation when size &
+                // mode stay unchanged so we never issue 60Hz IMK XPC queries.
+                self.paintCuiFrame(raw: eng, client: self.currentClient(), refreshAnchor: false)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            cuiAnimTimer = timer
+        }
+    }
+
+    private func stopCuiAnimTimer() {
+        cuiAnimTimer?.invalidate()
+        cuiAnimTimer = nil
+    }
+
+    private func paintCuiFrame(
+        raw: OpaquePointer,
+        client: IMKTextInput?,
+        refreshAnchor: Bool
+    ) {
+        let scale: CGFloat
+        if refreshAnchor || cachedPanelOrigin == nil {
+            scale = CuiSurfaceRenderer.backingScale(
+                for: client,
+                fallback: panel.backingScaleFactor()
+            )
+            cachedBackingScale = scale
+        } else {
+            scale = cachedBackingScale
+        }
+        guard let frame = CuiSurfaceRenderer.renderFrame(raw: raw, backingScale: scale) else {
+            stopCuiAnimTimer()
+            cachedPanelOrigin = nil
+            CuiSurfaceRenderer.hide(raw: raw)
+            panel.hide()
+            return
+        }
+        let origin: NSPoint
+        if !refreshAnchor,
+           let saved = cachedPanelOrigin,
+           cachedPanelSize == frame.logicalSize,
+           cachedVoiceMode == frame.voiceMode {
+            origin = saved
+        } else {
+            origin = CuiSurfaceRenderer.panelOrigin(for: client, frame: frame, raw: raw)
+            cachedPanelOrigin = origin
+            cachedPanelSize = frame.logicalSize
+            cachedVoiceMode = frame.voiceMode
+        }
+        panel.updateFrame(frame, origin: origin)
+        syncCuiAnimTimer(raw: raw)
+    }
+
     private func updateUI(client: IMKTextInput?) {
         guard let raw = raw else { return }
         let ocState = ior_engine_opencoder_state(raw)
@@ -307,70 +408,28 @@ final class IorEngineHost {
 
         if !visible {
             clearMarkedText(client: client)
+            stopCuiAnimTimer()
+            cachedPanelOrigin = nil
+            CuiSurfaceRenderer.hide(raw: raw)
             panel.hide()
             return
         }
 
-        if ocState != UInt32(IOR_OPENCODER_STATE_IDLE) {
-            clearMarkedText(client: client)
-            let snapshot = VoicePanelBuilder.buildOpencoder(raw: raw, ocState: ocState)
-            panel.update(snapshot) { size in
-                CaretLocator.panelOrigin(for: client, panelSize: size)
+        // Sync inline marked text for pinyin composition only (never voice or
+        // OpenCoder mode, so user text selections are never cleared).
+        if ocState == UInt32(IOR_OPENCODER_STATE_IDLE)
+            && voiceState == UInt32(IOR_VOICE_STATE_IDLE) {
+            let preedit = copyCString(ior_host_panel_preedit(raw))
+            if !preedit.isEmpty {
+                setMarkedText(preedit, client: client)
+            } else {
+                clearMarkedText(client: client)
             }
-            return
-        }
-
-        // Copy all FFI strings before calling any other `ior_*` symbol.
-        let preedit = copyCString(ior_host_panel_preedit(raw))
-        let aux = copyCString(ior_host_panel_aux(raw))
-        let showCands = ior_host_panel_candidates_visible(raw) != 0
-        let deleteOn = ior_host_delete_mode(raw) != 0
-        let pageInfo = ior_engine_page_info(raw)
-
-        var candidates: [String] = []
-        if showCands {
-            let count = ior_engine_candidate_count(raw)
-            candidates.reserveCapacity(Int(count))
-            for idx in 0..<count {
-                if let ptr = ior_engine_candidate(raw, idx) {
-                    candidates.append(String(cString: ptr))
-                }
-            }
-        }
-
-        // Sync inline marked text for pinyin composition only (never voice mode
-        // or idle mode hints, so user text selections are never cleared).
-        if voiceState == UInt32(IOR_VOICE_STATE_IDLE) && !preedit.isEmpty {
-            setMarkedText(preedit, client: client)
         } else {
             clearMarkedText(client: client)
         }
 
-        if voiceState != UInt32(IOR_VOICE_STATE_IDLE) {
-            clearMarkedText(client: client)
-            let snapshot = VoicePanelBuilder.build(raw: raw, voiceState: voiceState)
-            panel.update(snapshot) { size in
-                CaretLocator.panelOrigin(for: client, panelSize: size)
-            }
-            return
-        }
-
-        let snapshot = PanelSnapshot(
-            preedit: preedit,
-            aux: aux,
-            voiceHeaderBadge: "",
-            voiceHeaderHint: "",
-            voiceRows: [],
-            candidates: candidates,
-            candidatesVisible: showCands,
-            pageCurrent: pageInfo >> 16,
-            pageTotal: pageInfo & 0xFFFF,
-            isError: false,
-            deleteMode: deleteOn
-        )
-        panel.update(snapshot) { size in
-            CaretLocator.panelOrigin(for: client, panelSize: size)
-        }
+        paintCuiFrame(raw: raw, client: client, refreshAnchor: true)
     }
 
     private func setMarkedText(_ text: String, client: IMKTextInput?) {

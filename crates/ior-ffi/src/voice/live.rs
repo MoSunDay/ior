@@ -107,9 +107,11 @@ pub(crate) fn run_with_reader(
             "ior: voice live unavailable (need a remote ASR engine); \
              final transcription unchanged"
         );
-        let stream = worker::read_all_source(
+        let stream = worker::read_all_source_metered(
             &mut source,
             worker::max_capture_bytes(settings),
+            settings.sample_rate,
+            signals,
             Some(&|| signals.stopped()),
         )?;
         drop(source);
@@ -127,10 +129,12 @@ pub(crate) fn run_with_reader(
         system: system.to_string(),
         tx: tx.clone(),
     };
-    let stream = worker::read_live_source(
+    let stream = worker::read_live_source_metered(
         &mut source,
         worker::max_capture_bytes(settings),
         interval_bytes(settings),
+        settings.sample_rate,
+        signals,
         Some(&|| signals.stopped()),
         |stream| {
             let shared = &rounds.shared;

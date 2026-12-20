@@ -28,10 +28,11 @@ macOS:  应用 (Cocoa / 终端 / Electron) ──► IMK ──► Swift 薄壳 
 |--------------|------|
 | `engine-core` | 纯 Rust 引擎：拼音切分、多层 `.ior` 词库、统一个人词库（`lexicon` / 自动注音 / 语义合并 / 语音确定性纠偏 `voice_correct` / `lexicon_rag`）、整句 beam 解码与自动造词 |
 | `dict-tools` | 独立词库工具链：TSV / rime `dict.yaml` ↔ `.ior` v2；`build/inspect/export/merge/compile/validate/train/bundle/import` 及个人词库 CLI `lex`（含 `alias`/`recommend`/`merge`/`backup`/`restore`） |
-| `ior-config` | 零依赖极简 TOML 子集 + 配置 schema/default/patch/校验 |
-| `ior-ffi` (`ior_engine`) | **跨平台共享运行时 + 统一宿主控制器 + C ABI v3**（staticlib/cdylib + `include/ior_engine.h`），被 Linux 与 macOS 双端共同链接 |
-| `fcitx5-ior` (`fcitx5-addon`) | Linux fcitx5 薄 C++ 壳（`ioraddon.cpp` + `voice_panel.cpp` + `config_ui.cpp`）+ 兼容 re-export |
-| `crates/macos-imk` | macOS 原生 InputMethodKit Swift 薄壳（`ior.app`：`IMKInputController` + 自绘 `NSPanel` + `AVAudioEngine` + 原生设置窗） |
+| `ior-config` | 零依赖极简 TOML 子集 + 配置 schema/default/patch/校验（含 `[ui]`、`[tts]`、`[opencoder]`） |
+| `ior-cui` | **零外部依赖纯 Rust CUI 自绘引擎**：SDF 抗锯齿液态玻璃卡片/双层阴影、类 Siri 多色流体光球与三层丝带声波、静态底图缓存、纯 Rust 命中测试及双端薄字体光栅化（Linux `dlopen` PangoCairo / macOS CoreText / 兜底字体） |
+| `ior-ffi` (`ior_engine`) | **跨平台共享运行时 + 统一宿主控制器 + CUI 渲染桥接 + C ABI v3**（staticlib/cdylib + `include/ior_engine.h`），被 Linux 与 macOS 双端共同链接 |
+| `fcitx5-ior` (`fcitx5-addon`) | Linux fcitx5 薄 C++ 壳（`ioraddon.cpp` + 原生 Wayland `zwlr_layer_shell_v1` / X11 ARGB32 自绘透明浮窗 `cui_*.cpp`，默认脱离 `classicui`） |
+| `crates/macos-imk` | macOS 原生 InputMethodKit Swift 薄壳（`ior.app`：`IMKInputController` + 裸透明 `NSPanel`/`CALayer` CUI 呈现 + `AVAudioEngine` + 原生设置窗） |
 | `voice` | 语音输入：热键解析、双模采集（Linux `pw-record/parec/arecord`、macOS 原生 `pcm_stream` / `rec/ffmpeg`）、WAV 封装、本地 SenseVoice、远端 OpenAI 兼容 ASR、多引擎降级链 |
 | `llm` | 润色：chat 消息模型（一条 system prompt + 当前转写，无历史、无光标上下文）、内置润色提示词、OpenAI 兼容 chat-completions 客户端（超时/max_tokens、api_key 鉴权）；失败降级为原文转写 |
 | `net` | 零依赖网络底座：http 客户端（`https://` 经系统 `curl` 支持，密钥仅走 stdin 管道不进命令行）、multipart、极简 JSON 抽取、bearer 认证（`api_key` 优先于 `api_key_env`） |
@@ -299,6 +300,15 @@ barge_in_ms = 160             # 确认真打断的持续非回声人声时长 (6
 barge_in_threshold_boost = 180 # 软件 AEC 播报期阈值倍率百分比 (100..=400)
 echo_tail_ms = 250            # 播报结束后的声学混响尾窗 (0..=1500 ms)
 speak_progress = false        # 是否简短朗读工具进度行
+
+[ui]
+renderer = "cui"              # cui（默认，脱离 classicui/AppKit 自绘）| native（兼容回退）
+theme = "auto"                # auto（跟随系统深浅）| dark | light
+opacity = 90                  # 液态玻璃卡片不透明度百分比 (50..=100)
+siri_orb = true               # 语音与 OpenCoder 态启用类 Siri 流体光球与实时声纹丝带
+animation_fps = 60            # 语音动效帧率 (15..=120；静态拼音与隐藏态自动停表 0% CPU)
+scale_percent = 100           # 叠加在显示器 HiDPI 之上的缩放百分比 (75..=250)
+voice_dock = "bottom_center"  # bottom_center（底部居中 Siri 悬浮条）| caret（跟随光标）
 ```
 
 ## 数据版权注意

@@ -414,10 +414,34 @@ pub fn read_live<F>(
     max_bytes: usize,
     interval_bytes: usize,
     should_stop: Option<&dyn Fn() -> bool>,
-    mut on_interval: F,
+    on_interval: F,
 ) -> io::Result<Vec<u8>>
 where
     F: FnMut(&[u8]),
+{
+    read_live_with_chunks(
+        recorder,
+        max_bytes,
+        interval_bytes,
+        should_stop,
+        on_interval,
+        |_| {},
+    )
+}
+
+/// Like [`read_live`], additionally invoking `on_chunk` on every raw read slice
+/// so real-time audio meters can track microphone energy without blocking.
+pub fn read_live_with_chunks<F, C>(
+    recorder: &mut Recorder,
+    max_bytes: usize,
+    interval_bytes: usize,
+    should_stop: Option<&dyn Fn() -> bool>,
+    mut on_interval: F,
+    mut on_chunk: C,
+) -> io::Result<Vec<u8>>
+where
+    F: FnMut(&[u8]),
+    C: FnMut(&[u8]),
 {
     let interval = interval_bytes.max(1);
     let mut next_snapshot = interval;
@@ -431,8 +455,10 @@ where
         match recorder.stdout.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                pcm.extend_from_slice(&chunk[..n]);
-                while pcm.len() >= next_snapshot {
+                let slice = &chunk[..n];
+                on_chunk(slice);
+                pcm.extend_from_slice(slice);
+                while interval_bytes != usize::MAX && pcm.len() >= next_snapshot {
                     on_interval(&pcm);
                     next_snapshot = next_snapshot.saturating_add(interval);
                 }

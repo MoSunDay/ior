@@ -201,11 +201,17 @@ IorEngine::IorEngine(fcitx::Instance* instance, fcitx::EventLoop* eventLoop)
     }
 
     ior::initWaylandCommit(waylandCommit_, instance_);
+    ior::initCuiFcitxHost(
+        cuiHost_, raw_, eventLoop_,
+        [this](fcitx::InputContext* ic, uint32_t actions) {
+            applyActions(ic, actions);
+        });
     syncConfigFromEngine();
     refreshVoicePollTimer();
 }
 
 IorEngine::~IorEngine() {
+    ior::destroyCuiFcitxHost(cuiHost_);
     ior::destroyWaylandCommit(waylandCommit_);
     if (raw_ != nullptr) {
         ior_host_save_default_userdb(raw_);
@@ -443,6 +449,9 @@ void IorEngine::clearPanelOn(fcitx::InputContext* ic) {
     if (ic == nullptr) {
         return;
     }
+    if (cuiHost_.activeIc.get() == ic) {
+        ior::hideCuiFcitxHost(cuiHost_);
+    }
     if (panelOwnerIc_.get() == ic) {
         panelOwnerIc_.unwatch();
     }
@@ -455,6 +464,7 @@ void IorEngine::clearPanelOn(fcitx::InputContext* ic) {
 }
 
 void IorEngine::clearAllOwnedPanels() {
+    ior::hideCuiFcitxHost(cuiHost_);
     hasVoiceLayout_ = false;
     voiceLayoutIc_.unwatch();
     if (auto* owner = panelOwnerIc_.get(); owner != nullptr) {
@@ -564,6 +574,13 @@ void IorEngine::updateUI(fcitx::InputContext& ic) {
         clearPanelOn(&ic);
         clearAllOwnedPanels();
         return;
+    }
+    if (ior::cuiFcitxActive(cuiHost_) && ior::presentCuiForIc(cuiHost_, ic)) {
+        panelOwnerIc_ = ic.watch();
+        return;
+    }
+    if (cuiHost_.overlay.visible) {
+        ior::hideCuiFcitxHost(cuiHost_);
     }
 
     const uint32_t ocState = ior_engine_opencoder_state(raw_);

@@ -132,6 +132,9 @@ void IorEngine::reloadConfig() {
         return;
     }
     ior_engine_reload_config(raw_);
+    if (!ior::cuiFcitxActive(cuiHost_) && cuiHost_.overlay.visible) {
+        ior::hideCuiFcitxHost(cuiHost_);
+    }
     syncConfigFromEngine();
     refreshVoicePollTimer();
     hasVoiceLayout_ = false;

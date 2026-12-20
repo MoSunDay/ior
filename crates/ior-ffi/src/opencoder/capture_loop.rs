@@ -155,6 +155,7 @@ pub fn run(
     let mut gate = new_duplex_gate(oc, voice.sample_rate, aec_session.hardware_aec);
     let mut live = live_preview::new_live_preview(voice);
     let mut stripper = new_header_stripper();
+    let mut meter = voice::level::new_meter(voice.sample_rate, false);
     let mut saw_any_audio = false;
     let mut restarted_once = false;
     let mut was_speaking = false;
@@ -195,6 +196,8 @@ pub fn run(
                 if pcm.is_empty() {
                     continue;
                 }
+                let level_frame = voice::level::ingest_pcm_bytes(&mut meter, &pcm);
+                signals::set_audio_level(signals, voice::level::pack_level_u64(level_frame));
                 ingest_pcm_through_duplex(
                     &pcm,
                     &mut gate,
@@ -254,6 +257,7 @@ pub fn run(
         }
     }
 
+    signals::set_audio_level(signals, 0);
     signals::set_tts_ducked(signals, false);
     signals::set_playback_target(signals, None);
     live_preview::finish(&mut live);

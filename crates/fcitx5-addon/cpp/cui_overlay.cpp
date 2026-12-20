@@ -1,0 +1,224 @@
+// Unified Linux CUI transparent overlay coordinator & pure anchor calculator.
+// Pure `struct` + free functions (0 `class`).
+#include "cui_overlay.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <string>
+
+namespace ior {
+namespace {
+
+constexpr int32_t kCaretGap = 6;
+constexpr int32_t kScreenMargin = 8;
+constexpr int32_t kVoiceBottomMargin = 42;
+constexpr uint64_t kDarkProbeTtlMs = 10'000;
+
+bool stringContainsCaseInsensitive(const std::string& hay,
+                                   const char* needle) {
+    if (needle == nullptr || needle[0] == '\0') {
+        return false;
+    }
+    std::string lowerHay;
+    lowerHay.reserve(hay.size());
+    for (unsigned char c : hay) {
+        lowerHay.push_back(
+            (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A'))
+                                   : static_cast<char>(c));
+    }
+    return lowerHay.find(needle) != std::string::npos;
+}
+
+bool probeSystemDarkNow() {
+    if (const char* gtkTheme = std::getenv("GTK_THEME");
+        gtkTheme != nullptr && gtkTheme[0] != '\0') {
+        const std::string t(gtkTheme);
+        if (stringContainsCaseInsensitive(t, "dark")) {
+            return true;
+        }
+        if (stringContainsCaseInsensitive(t, "light")) {
+            return false;
+        }
+    }
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0]) {
+        const std::string iniPath =
+            std::string(home) + "/.config/gtk-3.0/settings.ini";
+        std::ifstream in(iniPath);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.find("gtk-application-prefer-dark-theme") !=
+                std::string::npos) {
+                if (line.find("1") != std::string::npos ||
+                    stringContainsCaseInsensitive(line, "true")) {
+                    return true;
+                }
+                if (line.find("0") != std::string::npos ||
+                    stringContainsCaseInsensitive(line, "false")) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Default to dark liquid glass on modern Wayland/Wayfire desktops.
+    return true;
+}
+
+} // namespace
+
+CuiPlacement computeCuiOverlayAnchor(const CuiAnchorInput& in) {
+    CuiPlacement out;
+    const int32_t pw = static_cast<int32_t>(std::max(1u, in.panelW));
+    const int32_t ph = static_cast<int32_t>(std::max(1u, in.panelH));
+    const int32_t padX = static_cast<int32_t>(std::lround(in.shadowPadX));
+    const int32_t padTop = static_cast<int32_t>(std::lround(in.shadowPadTop));
+    const int32_t padBot = static_cast<int32_t>(std::lround(in.shadowPadBottom));
+
+    out.clickThrough = in.voiceMode;
+    if (!out.clickThrough) {
+        out.inputX = std::max(0, padX);
+        out.inputY = std::max(0, padTop);
+        out.inputW = std::max(1, pw - padX * 2);
+        out.inputH = std::max(1, ph - padTop - padBot);
+    }
+
+    if ((in.voiceMode && in.voiceDockBottomCenter) || !in.hasCaret) {
+        out.bottomCenter = true;
+        out.bottomMargin = kVoiceBottomMargin;
+        return out;
+    }
+
+    const int32_t sw = std::max(320, in.screenW);
+    const int32_t sh = std::max(240, in.screenH);
+
+    // Align the visual card left edge (caretX - shadowPadX) directly with caret.
+    int32_t x = in.caretX - padX;
+    const int32_t maxX = std::max(0, sw - pw - kScreenMargin);
+    x = std::clamp(x, 0, maxX);
+
+    // Place below the caret line by default; flip above when visible card clips bottom.
+    const int32_t caretBottom = in.caretY + std::max(1, in.caretH);
+    int32_t y = caretBottom + kCaretGap - padTop;
+    if (y + ph - padBot > sh - kScreenMargin) {
+        // Card bottom sits at `y + ph - padBot == caretY - kCaretGap`.
+        const int32_t above = in.caretY - kCaretGap - ph + padBot;
+        if (above >= 0) {
+            y = above;
+        }
+    }
+    const int32_t maxY = std::max(0, sh - ph - kScreenMargin);
+    y = std::clamp(y, 0, maxY);
+
+    out.bottomCenter = false;
+    out.x = x;
+    out.y = y;
+    out.bottomMargin = 0;
+    return out;
+}
+
+bool initCuiOverlay(CuiOverlayState& state, CuiPointerCallbacks callbacks) {
+    destroyCuiOverlay(state);
+    if (initCuiWayland(state.wayland, callbacks)) {
+        state.backend = CuiBackendKind::Wayland;
+        return true;
+    }
+    if (initCuiX11(state.x11, std::move(callbacks))) {
+        state.backend = CuiBackendKind::X11;
+        return true;
+    }
+    state.backend = CuiBackendKind::None;
+    return false;
+}
+
+int cuiOverlayFd(const CuiOverlayState& state) {
+    switch (state.backend) {
+    case CuiBackendKind::Wayland:
+        return cuiWaylandFd(state.wayland);
+    case CuiBackendKind::X11:
+        return cuiX11Fd(state.x11);
+    case CuiBackendKind::None:
+        return -1;
+    }
+    return -1;
+}
+
+void cuiOverlayDisplayMetrics(const CuiOverlayState& state, int32_t& outW,
+                              int32_t& outH, double& outScale) {
+    if (state.backend == CuiBackendKind::Wayland) {
+        const int32_t sc = std::max(1, state.wayland.outputScale);
+        outScale = static_cast<double>(sc);
+        outW = std::max(320, state.wayland.outputW / sc);
+        outH = std::max(240, state.wayland.outputH / sc);
+        return;
+    }
+    if (state.backend == CuiBackendKind::X11) {
+        outScale = 1.0;
+        outW = std::max(320, state.x11.screenW);
+        outH = std::max(240, state.x11.screenH);
+        return;
+    }
+    outScale = 1.0;
+    outW = 1920;
+    outH = 1080;
+}
+
+bool dispatchCuiOverlay(CuiOverlayState& state) {
+    if (state.backend == CuiBackendKind::Wayland) {
+        return dispatchCuiWayland(state.wayland);
+    }
+    if (state.backend == CuiBackendKind::X11) {
+        return dispatchCuiX11(state.x11);
+    }
+    return false;
+}
+
+bool presentCuiOverlay(CuiOverlayState& state, const uint8_t* pixels,
+                       uint32_t widthPx, uint32_t heightPx, uint32_t logicalW,
+                       uint32_t logicalH, const CuiPlacement& placement) {
+    bool ok = false;
+    if (state.backend == CuiBackendKind::Wayland) {
+        ok = presentCuiWayland(state.wayland, pixels, widthPx, heightPx,
+                               logicalW, logicalH, placement);
+    } else if (state.backend == CuiBackendKind::X11) {
+        ok = presentCuiX11(state.x11, pixels, widthPx, heightPx, logicalW,
+                           logicalH, placement);
+    }
+    state.visible = ok;
+    return ok;
+}
+
+void hideCuiOverlay(CuiOverlayState& state) {
+    if (state.backend == CuiBackendKind::Wayland) {
+        hideCuiWayland(state.wayland);
+    } else if (state.backend == CuiBackendKind::X11) {
+        hideCuiX11(state.x11);
+    }
+    state.visible = false;
+}
+
+void destroyCuiOverlay(CuiOverlayState& state) {
+    destroyCuiWayland(state.wayland);
+    destroyCuiX11(state.x11);
+    state.backend = CuiBackendKind::None;
+    state.visible = false;
+}
+
+uint64_t cuiNowMs() {
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000u +
+           static_cast<uint64_t>(ts.tv_nsec / 1'000'000);
+}
+
+bool detectLinuxSystemDark(CuiOverlayState& state, uint64_t nowMs) {
+    if (state.darkProbeAtMs == 0 ||
+        nowMs >= state.darkProbeAtMs + kDarkProbeTtlMs) {
+        state.cachedDark = probeSystemDarkNow();
+        state.darkProbeAtMs = nowMs == 0 ? 1 : nowMs;
+    }
+    return state.cachedDark;
+}
+
+} // namespace ior

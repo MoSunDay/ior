@@ -117,6 +117,27 @@ pub fn is_tts_playing(runtime: &OpencoderRuntime) -> bool {
     runtime.view.tts_playing
 }
 
+/// Lock-free packed audio energy telemetry for the active OpenCoder session:
+/// returns live TTS playback envelope while speaking aloud without barge-in,
+/// otherwise live microphone energy (`0` when idle).
+pub fn audio_level_packed(runtime: &OpencoderRuntime) -> u64 {
+    if runtime.view.phase == STATE_IDLE {
+        return 0;
+    }
+    if runtime.view.tts_playing && !runtime.view.speaking {
+        if let Some(ref echo) = runtime.echo_ref {
+            let tts = echo_ref::echo_ref_level_packed(echo);
+            if tts != 0 {
+                return tts;
+            }
+        }
+    }
+    runtime
+        .signals
+        .as_ref()
+        .map_or(0, |s| signals::audio_level(s))
+}
+
 pub fn turn_count(runtime: &OpencoderRuntime) -> u32 {
     runtime.view.turn_count
 }

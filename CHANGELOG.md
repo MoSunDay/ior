@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### feat(ior-cui,voice,ior-ffi,fcitx5,macos)：跨平台 CUI 零系统组件自绘引擎、液态玻璃样式重塑与类 Siri 流体录音动效（2026-12-20）
+
+- **纯 Rust 零外部依赖 CUI 渲染底座与液态玻璃光学材质（`crates/ior-cui`）**：
+  - 统一预乘 `BGRA8888/ARGB8888`（`0xAARRGGBB`）软件帧缓冲，零转码同时兼容 Linux Wayland `WL_SHM_FORMAT_ARGB8888`、Cairo `ARGB32`、X11 32-bit TrueColor 与 macOS `CGBitmapInfo(byteOrder32Little | premultipliedFirst)`。
+  - 实现纯 Rust SDF 抗锯齿圆角、双层柔和阴影、双层折光玻璃边缘（外层 1px 渐变棱 + 内侧顶部焦散高光弧 + 底部环境回光）、确定性微磨砂颗粒纹理（Micro-Frost Grain）、悬浮微投影主选中胶囊、独立玻璃悬停态、模式联动渐隐拼音光条、像素精确防溢出截断与微立体按键帽（Keycap）提示芯片。
+  - 实现双端薄字体光栅化层：Linux 经 `dlopen` 动态调用 `libpangocairo-1.0` 原地渲染抗锯齿中英混排（零 GTK、零额外构建链接标志，复用 thread-local 测量上下文），macOS 直接链接系统 `CoreGraphics`/`CoreText` 原地渲染 PingFang SC / Menlo，并内置零依赖兜底字体。
+- **实时四频段音频能量遥测与旗舰类 Siri 流体动效（`voice::level` + `ior-cui::{glass, siri_orb, siri_wave, anim, render_cache}`）**：
+  - 新增 4 路 2 阶 Cytomic TPT SVF 带通滤波器（180/650/1850/4600 Hz）+ 对数感知压缩与单 `AtomicU64` 零锁跨线程遥测，同时接入 `voice` 录音与 `opencoder` 采集/TTS 播报链路。
+  - 实现类 Apple Siri 3D 晶体流体光球（5 条三维球面漩涡折射极光丝带 + 内部焦散环 + 左上月牙/星点双晶体高光 + 外扩声纹脉冲涟漪环 + 浅色模式宝石外晕）、4 层全息丝带声波（Dark 流光 / Light 宝石水彩双模适配）与 60fps 卡片顶缘极光扫光，支持 280 ms 相位平滑变色与真整帧淡入；配合静态底图缓存，60fps 语音帧耗时仅 `1.31 ms`（1x）/ `3.88 ms`（2x HiDPI），静态拼音与空闲态自动停表（0% CPU）。
+- **Linux / macOS 双端裸透明窗口呈现与 `[ui]` 配置（`ior-config` + `ior-ffi` + `fcitx5-addon` + `macos-imk`）**：
+  - 新增 `[ui]` 配置节（`renderer` / `theme` / `opacity` / `siri_orb` / `animation_fps` / `scale_percent` / `voice_dock`）与 15 个纯增补 C ABI v3 `ior_cui_*` 符号；严格分离 `scale_percent` 逻辑尺寸与整数 `backing_scale` 物理像素，支持热重载立即生效。
+  - Linux 新增原生 Wayland（`wl_shm` + 内置 `zwlr_layer_shell_v1` 协议，OVERLAY 层零抢焦点，`wl_region` 精确输入区与语音浮层点击穿透，断线保护）与 X11/XCB ARGB32（`dlopen`，支持指针缩放与 `Expose` 重绘恢复）双透明覆盖后端，默认抑制 `fcitx5 classicui` 弹窗，并保留 `ui.renderer = "native"` 热切换回退。
+  - macOS 新增纯函数式 `CuiSurfaceRenderer.swift`（0 `class`），将 `CandidatePanel.swift` 精简为裸透明 `NSPanel` + `CALayer.contents = CGImage` 呈现壳（彻底移除 AppKit `NSBezierPath`/`NSAttributedString` 与 `VoicePanelBuilder.swift`，支持语音点击穿透、目标屏 Retina 缩放比检测与 60fps 锚点缓存去 XPC 抖动）。
+
 ### fix(opencoder)：默认关闭 `Ctrl+K` OpenCoder 桌面系统通知（`opencoder.notify = false`）（2026-12-17）
 
 - 将 `[opencoder].notify` 默认值由 `true` 调整为 `false`，`Ctrl+K` 激活/运行/退出仅通过输入法浮窗展示状态，不再默认弹出 `notify-send` 系统消息；需要时仍可在 `config.toml` 中显式设置 `notify = true` 开启。

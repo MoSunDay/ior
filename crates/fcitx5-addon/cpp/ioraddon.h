@@ -6,6 +6,7 @@
 
 #include "ior_engine.h"
 #include "config_ui.h"
+#include "cui_fcitx_glue.h"
 #include "voice_panel.h"
 #include "wayland_commit.h"
 #include "wayland_repeat.h"
@@ -84,6 +85,7 @@ private:
     bool hasVoiceLayout_ = false;
     ior::WaylandCommitState waylandCommit_;
     ior::WaylandRepeatGuard repeatGuard_;
+    ior::CuiFcitxHost cuiHost_;
     bool userdbDirty_ = false;
     std::unordered_set<uint32_t> consumedKeycodes_;
     fcitx::EventLoop* eventLoop_ = nullptr;

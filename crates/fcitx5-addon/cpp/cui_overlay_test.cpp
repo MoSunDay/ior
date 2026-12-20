@@ -1,0 +1,154 @@
+// Standalone unit tests for Linux CUI overlay anchor placement, clamping,
+// headless safety, and backend fallback routing (pure functions, 0 `class`).
+#include "cui_overlay.h"
+
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+namespace {
+
+int gFailures = 0;
+
+void expect(bool cond, const char* name, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "FAIL [" << name << "]: " << msg << "\n";
+        ++gFailures;
+    }
+}
+
+void testCaretAnchorBelowAndShadowOffset() {
+    ior::CuiAnchorInput in;
+    in.screenW = 1920;
+    in.screenH = 1080;
+    in.panelW = 360;
+    in.panelH = 110;
+    in.caretX = 400;
+    in.caretY = 300;
+    in.caretW = 2;
+    in.caretH = 20;
+    in.hasCaret = true;
+    in.voiceMode = false;
+    in.shadowPadX = 22.0f;
+    in.shadowPadTop = 16.0f;
+
+    const auto p = ior::computeCuiOverlayAnchor(in);
+    expect(!p.bottomCenter, "caret_below", "should use top-left anchor");
+    expect(p.x == 400 - 22, "caret_below_x",
+           "card visual edge should align to caretX");
+    expect(p.y == 300 + 20 + 6 - 16, "caret_below_y",
+           "card top edge should sit 6px below caret bottom");
+    expect(!p.clickThrough, "cand_interactive", "candidate bar must accept clicks");
+    expect(p.inputX == 22 && p.inputY == 16 && p.inputW == 360 - 44 &&
+               p.inputH == 110 - 16 - 28,
+           "cand_input_region",
+           "interactive input region should exclude transparent shadow margins");
+}
+
+void testBottomEdgeFlipsAboveCaret() {
+    ior::CuiAnchorInput in;
+    in.screenW = 1920;
+    in.screenH = 1080;
+    in.panelW = 360;
+    in.panelH = 120;
+    in.caretX = 500;
+    in.caretY = 1020;
+    in.caretH = 20;
+    in.hasCaret = true;
+    in.shadowPadTop = 16.0f;
+    in.shadowPadBottom = 28.0f;
+
+    const auto p = ior::computeCuiOverlayAnchor(in);
+    expect(!p.bottomCenter, "flip_above", "should stay caret-anchored");
+    expect(p.y == 1020 - 6 - 120 + 28, "flip_above_exact_bottom_pad",
+           "flipped card bottom edge must sit exactly 6px above caretY using shadowPadBottom");
+    expect(p.y >= 0 && p.y + 120 <= 1080, "flip_above_bounds",
+           "must remain inside screen vertically");
+}
+
+void testRightAndLeftEdgeClamp() {
+    ior::CuiAnchorInput in;
+    in.screenW = 1280;
+    in.screenH = 720;
+    in.panelW = 400;
+    in.panelH = 100;
+    in.caretX = 1220;
+    in.caretY = 200;
+    in.caretH = 18;
+    in.hasCaret = true;
+
+    const auto right = ior::computeCuiOverlayAnchor(in);
+    expect(right.x + 400 <= 1280, "right_clamp",
+           "right edge must clamp inside screen");
+
+    in.caretX = 4;
+    const auto left = ior::computeCuiOverlayAnchor(in);
+    expect(left.x >= 0, "left_clamp", "left edge must stay >= 0");
+}
+
+void testVoiceDockAndMissingCaretFallback() {
+    ior::CuiAnchorInput in;
+    in.hasCaret = true;
+    in.caretX = 300;
+    in.caretY = 300;
+    in.voiceMode = true;
+    in.voiceDockBottomCenter = true;
+    const auto dock = ior::computeCuiOverlayAnchor(in);
+    expect(dock.bottomCenter && dock.bottomMargin >= 32, "voice_bottom_dock",
+           "voice mode with bottom_center must dock at bottom center");
+    expect(dock.clickThrough, "voice_click_through",
+           "voice overlay must enable click-through so it never blocks apps");
+
+    in.voiceDockBottomCenter = false;
+    const auto voiceCaret = ior::computeCuiOverlayAnchor(in);
+    expect(!voiceCaret.bottomCenter, "voice_caret_dock",
+           "voice mode with caret dock should follow caret");
+
+    in.voiceMode = false;
+    in.hasCaret = false;
+    const auto noCaret = ior::computeCuiOverlayAnchor(in);
+    expect(noCaret.bottomCenter, "missing_caret_fallback",
+           "missing caret rect should avoid (0,0) and dock bottom-center");
+}
+
+void testHeadlessOverlayLifecycleIsSafe() {
+    ::unsetenv("WAYLAND_DISPLAY");
+    ::unsetenv("DISPLAY");
+    ior::CuiOverlayState st;
+    const bool ok = ior::initCuiOverlay(st, {});
+    expect(!ok, "headless_init", "headless init should return false cleanly");
+    expect(st.backend == ior::CuiBackendKind::None, "headless_backend",
+           "backend should be None");
+    expect(ior::cuiOverlayFd(st) == -1, "headless_fd", "fd must be -1");
+
+    int32_t w = 0;
+    int32_t h = 0;
+    double scale = 0.0;
+    ior::cuiOverlayDisplayMetrics(st, w, h, scale);
+    expect(w >= 320 && h >= 240 && scale >= 1.0, "headless_metrics",
+           "metrics must return safe defaults");
+
+    expect(!ior::dispatchCuiOverlay(st), "headless_dispatch",
+           "dispatch on headless overlay should return false");
+    const uint8_t dummy[16] = {};
+    expect(!ior::presentCuiOverlay(st, dummy, 2, 2, 2, 2, {}),
+           "headless_present", "present should return false without backend");
+    ior::hideCuiOverlay(st);
+    ior::destroyCuiOverlay(st);
+}
+
+} // namespace
+
+int main() {
+    testCaretAnchorBelowAndShadowOffset();
+    testBottomEdgeFlipsAboveCaret();
+    testRightAndLeftEdgeClamp();
+    testVoiceDockAndMissingCaretFallback();
+    testHeadlessOverlayLifecycleIsSafe();
+    if (gFailures != 0) {
+        std::cerr << "cui_overlay_test: " << gFailures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "cui_overlay_test: all checks passed\n";
+    return 0;
+}

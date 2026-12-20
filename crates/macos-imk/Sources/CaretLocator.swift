@@ -1,5 +1,6 @@
-// Resolves the floating panel origin near the focused text caret across
-// multi-monitor setups, full-screen Spaces, and apps with broken caret rects.
+// Resolves the floating CUI panel origin near the focused text caret or as a
+// Siri-style bottom-center dock across multi-monitor setups, full-screen
+// Spaces, and apps with broken caret rects.
 
 import Cocoa
 import InputMethodKit
@@ -12,27 +13,76 @@ enum CaretLocator {
         for client: IMKTextInput?,
         panelSize: NSSize
     ) -> NSPoint {
+        caretAlignedOrigin(
+            for: client,
+            panelSize: panelSize,
+            shadowPadX: 0,
+            shadowPadTop: 0,
+            shadowPadBottom: 0
+        )
+    }
+
+    static func targetBackingScale(for client: IMKTextInput?) -> CGFloat {
+        let caretRect = queryCaretRect(client)
+        let screen = screenContaining(caretRect.origin) ?? NSScreen.main
+        let scale = screen?.backingScaleFactor ?? 2.0
+        return max(1.0, min(3.0, scale))
+    }
+
+    static func caretAlignedOrigin(
+        for client: IMKTextInput?,
+        panelSize: NSSize,
+        shadowPadX: CGFloat,
+        shadowPadTop: CGFloat,
+        shadowPadBottom: CGFloat = 28
+    ) -> NSPoint {
         let caretRect = queryCaretRect(client)
         let screen = screenContaining(caretRect.origin) ?? NSScreen.main
         let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
 
-        var x = caretRect.minX
-        if x + panelSize.width > bounds.maxX - screenMargin {
-            x = bounds.maxX - screenMargin - panelSize.width
+        var x = caretRect.minX - shadowPadX
+        let maxX = bounds.maxX - screenMargin - panelSize.width + shadowPadX
+        let minX = bounds.minX + screenMargin - shadowPadX
+        if x > maxX {
+            x = maxX
         }
-        if x < bounds.minX + screenMargin {
-            x = bounds.minX + screenMargin
+        if x < minX {
+            x = minX
         }
 
-        // Prefer placing below the caret line; flip above if near bottom edge.
-        var y = caretRect.minY - verticalGap - panelSize.height
-        if y < bounds.minY + screenMargin {
-            y = caretRect.maxY + verticalGap
+        // macOS coordinates are bottom-up:
+        // - Below caret: visible card top (`y + panelSize.height - shadowPadTop`)
+        //   sits at `caretRect.minY - verticalGap`.
+        // - Above caret: visible card bottom (`y + shadowPadBottom`) sits at
+        //   `caretRect.maxY + verticalGap`.
+        var y = caretRect.minY - verticalGap + shadowPadTop - panelSize.height
+        if y + shadowPadBottom < bounds.minY + screenMargin {
+            y = caretRect.maxY + verticalGap - shadowPadBottom
         }
-        if y + panelSize.height > bounds.maxY - screenMargin {
-            y = bounds.maxY - screenMargin - panelSize.height
+        let maxY = bounds.maxY - screenMargin - panelSize.height + shadowPadTop
+        let minY = bounds.minY + screenMargin - shadowPadBottom
+        if y > maxY {
+            y = maxY
+        }
+        if y < minY {
+            y = minY
         }
         return NSPoint(x: floor(x), y: floor(y))
+    }
+
+    static func bottomCenterOrigin(
+        for client: IMKTextInput?,
+        panelSize: NSSize,
+        bottomMargin: CGFloat = 42
+    ) -> NSPoint {
+        let caretRect = queryCaretRect(client)
+        let screen = screenContaining(caretRect.origin) ?? NSScreen.main
+        let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let x = bounds.minX + (bounds.width - panelSize.width) * 0.5
+        let y = bounds.minY + bottomMargin
+        let clampedX = max(bounds.minX + screenMargin, min(x, bounds.maxX - screenMargin - panelSize.width))
+        let clampedY = max(bounds.minY + screenMargin, min(y, bounds.maxY - screenMargin - panelSize.height))
+        return NSPoint(x: floor(clampedX), y: floor(clampedY))
     }
 
     private static func queryCaretRect(_ client: IMKTextInput?) -> NSRect {

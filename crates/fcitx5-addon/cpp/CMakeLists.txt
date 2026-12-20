@@ -36,7 +36,7 @@ add_custom_target(
   COMMENT "Building native Rust Computer Use CLI (ior-desktop)"
   VERBATIM)
 
-add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp wayland_commit.cpp wayland_repeat.cpp)
+add_library(ior MODULE ioraddon.cpp config_ui.cpp voice_panel.cpp wayland_commit.cpp wayland_repeat.cpp cui_wayland.cpp cui_x11.cpp cui_overlay.cpp cui_fcitx_glue.cpp)
 add_dependencies(ior ior_rust)
 target_include_directories(ior PRIVATE "${IOR_FFI_DIR}/include")
 target_link_libraries(

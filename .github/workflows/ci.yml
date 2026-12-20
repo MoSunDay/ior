@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libxkbcommon-dev libcairo2-dev
+            libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -47,7 +47,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev \
-            libwayland-dev libxkbcommon-dev libcairo2-dev cmake ninja-build pkg-config
+            libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev cmake ninja-build pkg-config
       - name: build Linux fcitx5 addon
         run: |
           cmake -S crates/fcitx5-addon/cpp -B crates/fcitx5-addon/cpp/build -G Ninja
@@ -66,6 +66,15 @@ jobs:
             crates/fcitx5-addon/cpp/wayland_repeat_test.cpp \
             -o /tmp/wayland_repeat_test
           /tmp/wayland_repeat_test
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I crates/fcitx5-addon/cpp \
+            crates/fcitx5-addon/cpp/cui_wayland.cpp \
+            crates/fcitx5-addon/cpp/cui_x11.cpp \
+            crates/fcitx5-addon/cpp/cui_overlay.cpp \
+            crates/fcitx5-addon/cpp/cui_overlay_test.cpp \
+            $(pkg-config --cflags --libs wayland-client) -ldl \
+            -o /tmp/cui_overlay_test
+          /tmp/cui_overlay_test
+          python3 scripts/tests/test_macos_cabi_parity.py
 
   macos-imk:
     runs-on: macos-latest

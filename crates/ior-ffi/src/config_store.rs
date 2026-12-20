@@ -216,6 +216,7 @@ pub fn reload_config(engine: &mut IorEngine) -> i32 {
         voice::polish_hotkey(&engine.voice),
     );
     engine.user_config = fresh;
+    crate::cui_bridge::invalidate_cache(engine);
     let _ = crate::lexicon_store::reload_engine_lexicon(engine);
     engine_state::refresh(engine);
     0

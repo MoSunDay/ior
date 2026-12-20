@@ -1,0 +1,147 @@
+//! Zero-dependency built-in fallback glyph rasterizer.
+//!
+//! Used automatically if a headless test environment lacks `libpangocairo`
+//! on Linux (or on non-Linux/non-macOS platforms), guaranteeing `ior-cui`
+//! never panics or produces invisible zero-sized layouts.
+
+use crate::canvas::{rect, Canvas};
+use crate::color::with_alpha;
+use crate::sdf::{fill_rounded_rect, stroke_rounded_rect_vgrad};
+use crate::text::{char_display_cols, FontWeight, TextSize, TextStyle};
+
+/// Estimates single-line logical width and height for fallback rendering.
+pub fn measure_line(text: &str, style: TextStyle) -> TextSize {
+    let mut width = 0.0_f32;
+    for ch in text.chars() {
+        let cols = char_display_cols(ch);
+        let adv = match cols {
+            0 => 0.0,
+            2 => style.size_px * 1.0,
+            _ => style.size_px * 0.56,
+        };
+        width += adv;
+    }
+    TextSize {
+        width: width.ceil(),
+        height: (style.size_px * 1.38).ceil(),
+    }
+}
+
+/// Renders compact geometric fallback glyphs directly into `canvas`.
+pub fn draw_line(canvas: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle) -> TextSize {
+    let size = measure_line(text, style);
+    let mut pen_x = x;
+    let stroke = match style.weight {
+        FontWeight::Bold | FontWeight::SemiBold => (style.size_px * 0.11).max(1.2),
+        FontWeight::Medium | FontWeight::Regular => (style.size_px * 0.085).max(1.0),
+    };
+    let top_y = y + style.size_px * 0.22;
+    let glyph_h = style.size_px * 0.86;
+
+    for ch in text.chars() {
+        let cols = char_display_cols(ch);
+        if cols == 0 {
+            continue;
+        }
+        let adv = if cols == 2 {
+            style.size_px * 1.0
+        } else {
+            style.size_px * 0.56
+        };
+        if !ch.is_whitespace() {
+            let gw = (adv * 0.78).max(2.0);
+            let gx = pen_x + (adv - gw) * 0.5;
+            if let Some(bits) = ascii_5x7(ch) {
+                draw_bitmap_5x7(canvas, gx, top_y, gw, glyph_h, bits, style.color);
+            } else {
+                // Clean rounded glyph placeholder for CJK when font backend is absent.
+                let box_r = rect(gx, top_y, gw, glyph_h);
+                stroke_rounded_rect_vgrad(
+                    canvas,
+                    box_r,
+                    2.0,
+                    stroke,
+                    with_alpha(style.color, 0.85),
+                    with_alpha(style.color, 0.65),
+                );
+            }
+        }
+        pen_x += adv;
+    }
+    size
+}
+
+fn draw_bitmap_5x7(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rows: [u8; 7],
+    color: crate::color::Color,
+) {
+    let cw = w / 5.0;
+    let ch = h / 7.0;
+    for (ry, &mask) in rows.iter().enumerate() {
+        for rx in 0..5 {
+            if ((mask >> (4 - rx)) & 1) != 0 {
+                fill_rounded_rect(
+                    canvas,
+                    rect(x + rx as f32 * cw, y + ry as f32 * ch, cw * 0.95, ch * 0.95),
+                    0.3,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Minimal 5x7 bitmap table for digits, common punctuation, and ASCII letters.
+fn ascii_5x7(ch: char) -> Option<[u8; 7]> {
+    let c = ch.to_ascii_uppercase();
+    Some(match c {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x11, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '·' => [0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00, 0x00],
+        _ => return None,
+    })
+}

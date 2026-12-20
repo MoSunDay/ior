@@ -5,6 +5,7 @@ members = [
     "crates/dict-tools",
     "crates/t2s",
     "crates/ior-config",
+    "crates/ior-cui",
     "crates/ior-ffi",
     "crates/ior-desktop",
     "crates/fcitx5-addon",
