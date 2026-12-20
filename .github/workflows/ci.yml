@@ -37,6 +37,30 @@ jobs:
           BASE="${{ github.event.pull_request.base.sha }}"
           ./scripts/check_line_limits.sh "${BASE:-HEAD~1}"
 
+  linux-daemon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: install standalone daemon runtime deps (zero fcitx5 / ibus)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon0 libdbus-1-3 dbus \
+            libxcb1 libxcb-shape0 libxcb-imdkit1 libxcb-keysyms1
+      - name: test standalone ior-linux-daemon
+        run: cargo test -p ior-linux-daemon
+      - name: build release ior-daemon and assert zero fcitx5/ibus linkage
+        run: |
+          cargo build --release -p ior-linux-daemon --bin ior-daemon
+          ldd target/release/ior-daemon
+          if ldd target/release/ior-daemon | grep -iE 'fcitx|ibus'; then
+            echo "ERROR: ior-daemon must not link against fcitx5 or ibus libraries" >&2
+            exit 1
+          fi
+      - name: validate daemon shell scripts
+        run: bash -n scripts/ior-daemon-launch scripts/switch-to-ior-daemon.sh
+
   linux-addon:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,20 @@
+[package]
+name = "ior-linux-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone pure-Rust Linux input method daemon for ior (zero fcitx5/ibus dependency)"
+
+[lib]
+name = "ior_linux_daemon"
+
+[[bin]]
+name = "ior-daemon"
+path = "src/main.rs"
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+ior-config = { path = "../ior-config" }
+ior-cui = { path = "../ior-cui" }
+ior-ffi = { path = "../ior-ffi" }
+voice = { path = "../voice" }

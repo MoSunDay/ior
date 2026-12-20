@@ -1,0 +1,205 @@
+//! Wayland C callback tables for `wl_session` (`wl_registry`, bootstrap
+//! `wl_display_sync` negotiation, and `wl_output` geometry/scale tracking).
+
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr;
+
+use crate::wl_im_proto::{ZWLR_LAYER_SHELL_V1_INTERFACE, ZWP_INPUT_PANEL_V1_INTERFACE};
+use crate::wl_im_v1;
+use crate::wl_im_v2;
+use crate::wl_proto::{
+    self, wl_compositor_interface, wl_output_interface, wl_proxy_add_listener, wl_proxy_destroy,
+    wl_seat_interface, wl_shm_interface, WlCallbackListener, WlOutputListener, WlProxy,
+    WlRegistryListener, WL_OUTPUT_MODE_CURRENT,
+};
+use crate::wl_session::{
+    fallback_v2_to_v1, flush_display, negotiate_im_mode, WlImMode, WlOutputInfo, WlSession,
+};
+use crate::wl_vkey;
+
+pub(crate) static REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
+    global: on_registry_global,
+    global_remove: on_registry_remove,
+};
+
+pub(crate) static BOOTSTRAP_SYNC_LISTENER: WlCallbackListener = WlCallbackListener {
+    done: on_bootstrap_sync_done,
+};
+
+static OUTPUT_LISTENER: WlOutputListener = WlOutputListener {
+    geometry: on_output_geometry,
+    mode: on_output_mode,
+    done: on_output_done,
+    scale: on_output_scale,
+};
+
+extern "C" fn on_registry_global(
+    data: *mut c_void,
+    registry: *mut WlProxy,
+    name: u32,
+    iface_ptr: *const c_char,
+    version: u32,
+) {
+    let sess = unsafe { &mut *data.cast::<WlSession>() };
+    let Ok(iface) = unsafe { CStr::from_ptr(iface_ptr) }.to_str() else {
+        return;
+    };
+    unsafe {
+        match iface {
+            "wl_compositor" if sess.globals.compositor.is_null() => {
+                sess.globals.compositor = wl_proto::registry_bind(
+                    registry,
+                    name,
+                    &wl_compositor_interface,
+                    version.min(4),
+                );
+            }
+            "wl_shm" if sess.globals.shm.is_null() => {
+                sess.globals.shm =
+                    wl_proto::registry_bind(registry, name, &wl_shm_interface, version.min(1));
+            }
+            "wl_seat" if sess.globals.seat.is_null() => {
+                sess.globals.seat =
+                    wl_proto::registry_bind(registry, name, &wl_seat_interface, version.min(5));
+            }
+            "wl_output" => {
+                let p =
+                    wl_proto::registry_bind(registry, name, &wl_output_interface, version.min(3));
+                if !p.is_null() {
+                    let ol = (&OUTPUT_LISTENER as *const WlOutputListener).cast::<*const c_void>();
+                    wl_proxy_add_listener(p, ol, data);
+                    sess.outputs.push(WlOutputInfo {
+                        proxy: p,
+                        global_name: name,
+                        width: 0,
+                        height: 0,
+                        scale: 1,
+                    });
+                }
+            }
+            "zwp_input_panel_v1" => {
+                sess.globals.panel_v1_name = Some(name);
+                if !sess.probe_only && sess.globals.input_panel_v1.is_null() {
+                    sess.globals.input_panel_v1 =
+                        wl_proto::registry_bind(registry, name, &ZWP_INPUT_PANEL_V1_INTERFACE, 1);
+                }
+            }
+            "zwlr_layer_shell_v1" if sess.globals.layer_shell_v1.is_null() => {
+                sess.globals.layer_shell_v1 = wl_proto::registry_bind(
+                    registry,
+                    name,
+                    &ZWLR_LAYER_SHELL_V1_INTERFACE,
+                    version.min(4),
+                );
+            }
+            "zwp_input_method_v1" => sess.globals.im_v1_name = Some(name),
+            "zwp_input_method_manager_v2" => sess.globals.im_v2_mgr_name = Some(name),
+            "zwp_virtual_keyboard_manager_v1" => sess.globals.vkey_mgr_name = Some(name),
+            _ => {}
+        }
+    }
+}
+
+extern "C" fn on_registry_remove(data: *mut c_void, _: *mut WlProxy, name: u32) {
+    let sess = unsafe { &mut *data.cast::<WlSession>() };
+    sess.outputs.retain(|o| {
+        if o.global_name == name && !o.proxy.is_null() {
+            unsafe { wl_proxy_destroy(o.proxy) };
+            false
+        } else {
+            true
+        }
+    });
+}
+
+extern "C" fn on_bootstrap_sync_done(data: *mut c_void, cb: *mut WlProxy, _: u32) {
+    unsafe { wl_proxy_destroy(cb) };
+    let sess = unsafe { &mut *data.cast::<WlSession>() };
+    if sess.sync_cb == cb {
+        sess.sync_cb = ptr::null_mut();
+    }
+    if sess.negotiated {
+        return;
+    }
+    sess.negotiated = true;
+    let mode = negotiate_im_mode(
+        sess.globals.im_v2_mgr_name.is_some(),
+        sess.globals.im_v1_name.is_some(),
+        !sess.globals.seat.is_null(),
+    );
+    if sess.probe_only {
+        sess.mode = mode;
+        flush_display(sess);
+        return;
+    }
+    unsafe {
+        match mode {
+            WlImMode::V2 => {
+                let mgr_name = sess.globals.im_v2_mgr_name.unwrap_or(0);
+                let bound =
+                    wl_im_v2::bind_manager(&mut sess.im_v2, sess.display, sess.registry, mgr_name)
+                        && wl_im_v2::attach_seat(&mut sess.im_v2, sess.globals.seat);
+                if bound {
+                    if let Some(vk_name) = sess.globals.vkey_mgr_name {
+                        if wl_vkey::bind_manager(&mut sess.vkey, sess.registry, vk_name) {
+                            let _ = wl_vkey::ensure_created(&mut sess.vkey, sess.globals.seat);
+                        }
+                    }
+                    sess.mode = WlImMode::V2;
+                } else {
+                    let _ = fallback_v2_to_v1(sess);
+                }
+            }
+            WlImMode::V1 => {
+                if let Some(name) = sess.globals.im_v1_name {
+                    if wl_im_v1::bind_im_v1(&mut sess.im_v1, sess.registry, name) {
+                        sess.mode = WlImMode::V1;
+                    }
+                }
+            }
+            WlImMode::None => sess.mode = WlImMode::None,
+        }
+    }
+    flush_display(sess);
+}
+
+extern "C" fn on_output_geometry(
+    _: *mut c_void,
+    _: *mut WlProxy,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: *const c_char,
+    _: *const c_char,
+    _: i32,
+) {
+}
+
+extern "C" fn on_output_mode(
+    data: *mut c_void,
+    proxy: *mut WlProxy,
+    flags: u32,
+    w: i32,
+    h: i32,
+    _: i32,
+) {
+    if (flags & WL_OUTPUT_MODE_CURRENT) == 0 {
+        return;
+    }
+    let sess = unsafe { &mut *data.cast::<WlSession>() };
+    if let Some(out) = sess.outputs.iter_mut().find(|o| o.proxy == proxy) {
+        out.width = w;
+        out.height = h;
+    }
+}
+
+extern "C" fn on_output_done(_: *mut c_void, _: *mut WlProxy) {}
+
+extern "C" fn on_output_scale(data: *mut c_void, proxy: *mut WlProxy, factor: i32) {
+    let sess = unsafe { &mut *data.cast::<WlSession>() };
+    if let Some(out) = sess.outputs.iter_mut().find(|o| o.proxy == proxy) {
+        out.scale = factor.max(1);
+    }
+}

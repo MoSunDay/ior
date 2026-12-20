@@ -1,20 +1,23 @@
-最后验证：2026-12-12 ·（个人词库、现代词库扩容、语音热词/确定性纠偏、LLM Lexicon-RAG 语义理解、纠错反哺、Linux/macOS 双端 UI 与跨设备三向合并/无凭证备份 24/24 全链路验收通过：cargo test --workspace 638 项全绿、fmt/clippy/行数门禁 OK、ior-bench 100k 编译 95.1 ms / 查询 P99 0.425 µs、CMake libior.so 构建通过、`voice-doctor.sh --full` 42/42 PASS 0 failing、node04 Lexicon-RAG 专词召回 38/38=100% 负样本 0 幻觉 Δp95 +115.6 ms、macOS 12 Swift / 65 C ABI 符号对齐校验通过）
+最后验证：2026-12-20 ·（纯 Rust 独立 Linux 输入法守护进程 `crates/ior-linux-daemon` / `ior-daemon` 上线，彻底脱离 `fcitx5`/`ibus-daemon`，本机 `m0-wayfire` 实机切换与 6 项全前端 E2E 验收通过；3.8 MB Release 二进制 `ldd` 零 `libFcitx5*`/`libibus*` 依赖；全工作区 `fmt`/`clippy -D warnings`/`test`/`check_line_limits`/C ABI parity/C++ 单测全绿）
 
 # ior 仓库记忆
 
 ## 定位 / 边界
-- Rust 拼音输入法：引擎纯 Rust、fcitx5 薄 C++ 壳（README.md 首段架构图）。
+- 跨平台纯 Rust 输入法：**共享 Rust 核心（`ior-ffi` / `ior-cui` / `engine-core` / `voice` / `llm` / `net`）+ Linux 独立纯 Rust 守护进程（`crates/ior-linux-daemon` -> `ior-daemon`，零 `fcitx5`/`ibus-daemon` 依赖）+ macOS InputMethodKit Swift 薄壳（`crates/macos-imk`）双端对称宿主**；原 `crates/fcitx5-addon` 保留作为历史回退方案。
 - 一期：词库、整句解码、自学习、双拼、模糊音；二期 V1 远端先行（node02 Qwen3-ASR），V1.5 本地可选（SenseVoice-Small 经 shell out `sherpa-onnx-offline`，auto 本地优先/远端兜底），V1.7 语音 = LLM chat 会话（零持久化），V1.8 起热键为**点按开关**（按一次开始、再按结束上屏）且润色由 `ctrl+1` 按次武装（不按则 LLM 永不调用）。
 - 非目标（当前）：进程内 onnx/GGUF 推理（本地模型一律 shell out 外部 CLI；常驻 GPU 引擎留 V2+）；搜狗 `.scel`/`.ssf` 词库分发（版权禁用，data/README.md）。
 
-## 组件地图（crates/，9 个 workspace 成员，见 Cargo.toml）
+## 组件地图（crates/，见 Cargo.toml）
 | crate | 职责 | 关键源 |
 |-------|------|--------|
 | engine-core | 纯 Rust 引擎：拼音切分 / 多层 `.ior` 词库 / 个人词库（`lexicon`/`lexicon_store`/`annotator`/`lexicon_import`/`voice_correct`/`lexicon_rag`）/ 整句 beam 解码与自动造词 | src/{segmenter,decoder,beam_search,session,user_dict,lexicon,voice_correct,lexicon_rag,annotator}.rs |
 | dict-tools | 词库工具链 CLI：TSV / rime dict.yaml ↔ `.ior` v2；`build/inspect/export/merge/compile/validate/train/bundle/import` 及个人词库 `lex` 子命令族（含 `alias`/`recommend`/`merge`/`backup`/`restore`） | src/{cli,format,gram,simplify,preset,bundle,import_cmd,lex_cmd}.rs |
-| ior-config | 零依赖 TOML 子集解析 + schema/default/patch（含 `[dict]`、`[asr].hotwords_*`、`[voice].lexicon_correction`、`[llm].lexicon_max_*`） | src/{parser,schema,model,patch}.rs |
-| ior-ffi | **跨平台共享运行时 + 统一宿主控制器 + C ABI v3**（staticlib+cdylib + `include/ior_engine.h`），Linux fcitx5 与 macOS IMK 双端共用；含 `lexicon_store`（0600 + 250ms 热同步）与 `voice/lexicon_snapshot`（无锁 `Arc` 热替换） | src/ffi*.rs、src/{engine_state,host_keys,host_panel,config_store,lexicon_store}.rs、src/voice/{mod,worker,live,settings,lexicon_snapshot}.rs |
-| fcitx5-addon | Linux fcitx5 C++ 薄壳（`cpp/{ioraddon,voice_panel,config_ui}.cpp`）+ 独立 GTK3 设置/词库管理 UI（`scripts/ior-settings`、`ior_lexicon_*.py`、`ior_quick_add.py`） | cpp/{ioraddon,voice_panel,config_ui}.cpp、cpp/CMakeLists.txt |
+| ior-config | 零依赖 TOML 子集解析 + schema/default/patch（含 `[dict]`、`[ui]`、`[tts]`、`[opencoder]`、`[asr].hotwords_*`、`[voice].lexicon_correction`、`[llm].lexicon_max_*`） | src/{parser,schema,model,patch}.rs |
+| ior-cui | 零依赖纯 Rust 液态玻璃 + 类 Siri 光球软件自绘引擎（统一预乘 BGRA8888/ARGB8888 帧缓冲） | src/{layout,glass,siri_orb,siri_wave,anim,render_cache,font_*}.rs |
+| ior-ffi | **跨平台共享运行时 + 统一宿主控制器 + CUI 渲染桥接 + C ABI v3**（rlib+staticlib+cdylib + `include/ior_engine.h`），Linux `ior-daemon` 直接嵌入，macOS IMK 与旧 fcitx5 壳经 C ABI 链接 | src/ffi*.rs、src/{engine_state,host_keys,host_panel,cui_bridge,config_store,lexicon_store,keysym}.rs、src/voice/*、src/opencoder/* |
+| ior-linux-daemon | **Linux 独立纯 Rust 输入法守护进程（`ior-daemon`，零外部 crate、零 `fcitx5`/`ibus` 依赖）**：`epoll`/`timerfd`/`signalfd` 主循环 + Wayland IM v1/v2 + Wayland SHM / X11 ARGB32 CUI + D-Bus Fcitx/IBus Portal + XIM + SNI 托盘 + `$XDG_RUNTIME_DIR/ior-daemon.sock`（`0600`）控制 IPC | src/{main,daemon_run,daemon_effects,controller,sys_loop,wl_session,wl_im_v1,wl_im_v2,cui_presenter,dbus_fcitx,dbus_ibus,xim_server,tray_sni,ctl_ipc}.rs |
+| ior-desktop | 纯 Rust 原生 Linux Wayland Computer Use CLI（含原生 AT-SPI2 / SNI 托盘唤醒 / Cua `call` 工具桥接） | src/{main,wl_*,a11y*,tray*,cua_call*}.rs |
+| fcitx5-addon | 历史回退 Linux fcitx5 C++ 薄壳（`cpp/{ioraddon,voice_panel,config_ui,cui_*}.cpp`）+ 独立 GTK3 设置/词库管理 UI（`scripts/ior-settings`、`ior_lexicon_*.py`，热重载已优先走 `ior-daemon.sock`） | cpp/{ioraddon,voice_panel,config_ui,cui_*}.cpp、cpp/CMakeLists.txt |
 | macos-imk | macOS 原生 InputMethodKit Swift 薄壳（`ior.app`：`NSTabView` 双标签设置窗对齐模型配置与个人词库/词包） | Sources/{IorEngineHost,PreferencesWindow,LexiconBridge,LexiconSheets,LexiconPreferencesView}.swift |
 | voice | 语音：热键 / pw-record 采集 / WAV / 本地 SenseVoice（shell-out）/ 多引擎降级链 / 远端 OpenAI 兼容 ASR / `context::tail_chars` | src/{asr,capture,engine,sensevoice,temp_wav,hotkey,context}.rs |
 | net | 零依赖网络底座：http 客户端、multipart、极简 JSON 抽取、bearer 认证（`auth::Secret` 不打印密钥；`bearer_headers_for`：api_key 优先于 api_key_env） | src/{http,json,auth}.rs |
@@ -28,7 +31,8 @@
 ## 架构与关键不变量（含证据）
 - **FFI ABI**：`ior_engine_abi_version()` 版本门禁；共 39 个 `ior_` extern "C" 符号（ffi.rs / ffi_userdict.rs / ffi_voice.rs / ffi_voice_polish.rs / ffi_width.rs；voice 17 个），改动须 Rust 与 `cpp/ioraddon.h` + `cpp/voice_keys.cpp` 双端同步；惯例为**纯增补**（不删不改签名）。`ior_engine_select` 语义：选中 span 候选时返回**空串**且状态 Editing（组句暂存，commit 推迟到整段组合上屏）——C++ 端须守卫空串勿清 preedit。
 - **依赖纪律**：除 fcitx5-addon 与 bench 外全部零第三方依赖（各 Cargo.toml `[dependencies]` 为空，已逐个核对）；fcitx5-addon 的 5 个 path 依赖为 engine-core、ior-config、llm、voice、t2s（均 path 依赖）。
-- **`unsafe` 边界**：只允许在 fcitx5-addon FFI 层；engine-core / dict-tools / ior-config / voice 源码无 unsafe（grep 已核）。
+- **`unsafe` 边界**：只允许在 OS/C FFI 边界层（`ior-ffi` / `ior-cui` / `ior-linux-daemon` / `ior-desktop` / `fcitx5-addon`）；`engine-core` / `dict-tools` / `ior-config` / `voice` 源码无 `unsafe`。
+- **独立守护进程运维不变量**：本机 `m0-wayfire` 由 `systemd --user ior-daemon.service`（`~/.local/bin/ior-daemon-launch` -> `--replace --xim-name=fcitx`）托管；切换/回滚统一走 `scripts/switch-to-ior-daemon.sh [--rollback]`；控制与诊断走 `$XDG_RUNTIME_DIR/ior-daemon.sock`（`--doctor`/`--status`/`--reload`/`--toggle`），所有测试探测必须保持非侵入（`connect_wayland_probe`、私有 `dbus-daemon`、临时 `@im=ior_probe_<pid>`）。
 - **纯函数式**：无 class / trait 对象 / 继承（README「仓库规范」）；状态经参数与返回值传递。
 - **行数门禁**：`scripts/check_line_limits.sh`——迭代文件 ≤800 行、新增文件 ≤400 行；CI（.github/workflows/ci.yml）强制 fmt + clippy `-D warnings` + test + 行数。C++ 侧上限已逼近过：语音按键处理已拆到 `cpp/voice_keys.cpp`（`ioraddon.cpp` 659 行），`ffi.rs` 800 行满（新符号放 `ffi_voice_polish.rs`），新增功能优先放 Rust 侧。
 - **用户词典**：`$XDG_DATA_HOME/fcitx5/ior/userdb.tsv`，append-log+快照、30 天半衰；`session::delete_flat` 删除键与 `commit_candidate` 学习键严格镜像（crates/engine-core/src/session.rs、user_dict.rs）。

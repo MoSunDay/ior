@@ -12,7 +12,7 @@ import ctypes
 from pathlib import Path
 from typing import Any, Optional
 
-from ior_settings_backend import find_engine_lib, reload_fcitx5_addon
+from ior_settings_backend import find_engine_lib, reload_fcitx5_addon, reload_ior_daemon
 
 
 def _bind_lexicon_lib(path: Path) -> ctypes.CDLL:
@@ -357,4 +357,8 @@ def format_size_human(size_bytes: int) -> str:
 
 
 def notify_live_reload() -> tuple[bool, str]:
+    """Notifies standalone `ior-daemon` first, falling back to legacy fcitx5 D-Bus."""
+    ok, _ = reload_ior_daemon()
+    if ok:
+        return True, ""
     return reload_fcitx5_addon("ior")

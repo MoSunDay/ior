@@ -38,7 +38,7 @@ pub mod ffi_width;
 pub mod host_keys;
 pub mod host_panel;
 pub mod host_state;
-mod keysym;
+pub mod keysym;
 pub mod lexicon_store;
 pub mod opencoder;
 pub mod paths;

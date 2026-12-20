@@ -3,8 +3,9 @@
 Bridges directly to Rust's `ior_config_store_*` C ABI inside `libior_engine.so`
 so schema validation, comment-preserving TOML patching, 0600 atomic writes, and
 the built-in polish system prompt stay single-sourced with the engine, then
-notifies the running `fcitx5` daemon over D-Bus (`ReloadAddonConfig("ior")`)
-for instant hot-reload without restarting fcitx5.
+notifies the running `ior-daemon` over `$XDG_RUNTIME_DIR/ior-daemon.sock`
+(with fallback to legacy `fcitx5` D-Bus `ReloadAddonConfig("ior")`)
+for instant hot-reload without restarting the input method daemon.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 import glob
 import os
 from pathlib import Path
+import socket
 import subprocess
 from typing import Optional, Tuple
 
@@ -214,8 +216,37 @@ class ConfigStoreBackend:
         return packs
 
 
+def ior_daemon_socket_path() -> Path:
+    """Resolves `$XDG_RUNTIME_DIR/ior-daemon.sock` (fallback `/tmp/ior-daemon-<uid>.sock`)."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        return Path(runtime_dir) / "ior-daemon.sock"
+    return Path(f"/tmp/ior-daemon-{os.getuid()}.sock")
+
+
+def reload_ior_daemon(sock_path: Optional[Path] = None) -> Tuple[bool, str]:
+    """Asks the running standalone `ior-daemon` to hot-reload config/lexicon via Unix IPC."""
+    path = sock_path or ior_daemon_socket_path()
+    if not path.exists():
+        return False, f"ior-daemon socket not found: {path}"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(path))
+            sock.sendall(b"reload\n")
+            reply = sock.recv(4096).decode("utf-8", errors="replace").strip()
+            if '"ok":true' in reply:
+                return True, ""
+            return False, reply or "empty reply from ior-daemon"
+    except OSError as exc:
+        return False, str(exc)
+
+
 def reload_fcitx5_addon(addon: str = "ior") -> Tuple[bool, str]:
-    """Asks the running fcitx5 daemon to hot-reload `addon`'s config.toml."""
+    """Hot-reloads `ior-daemon` first, falling back to legacy fcitx5 D-Bus if absent."""
+    ok, daemon_err = reload_ior_daemon()
+    if ok:
+        return True, ""
     try:
         from gi.repository import Gio, GLib  # type: ignore
 
@@ -254,6 +285,6 @@ def reload_fcitx5_addon(addon: str = "ior") -> Tuple[bool, str]:
             )
             if proc.returncode == 0:
                 return True, ""
-            return False, (proc.stderr or str(exc)).strip()
+            return False, f"{daemon_err}; {(proc.stderr or str(exc)).strip()}"
         except Exception as cli_exc:  # noqa: BLE001
-            return False, str(cli_exc)
+            return False, f"{daemon_err}; {cli_exc}"

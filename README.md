@@ -2,23 +2,25 @@
 
 # ior
 
-对标搜狗输入法本地能力的跨平台 Rust 输入法：**共享纯 Rust 核心 + Linux fcitx5 / macOS InputMethodKit 双原生薄壳**。
+对标搜狗输入法本地能力的跨平台 Rust 输入法：**共享纯 Rust 核心 + Linux 独立纯 Rust 守护进程 (`ior-daemon`) / macOS InputMethodKit 双原生对称宿主**（彻底脱离 `fcitx5` / `ibus-daemon` 运行时依赖，同时保留 `fcitx5-addon` 作为历史回退）。
 目标是 Linux 与 macOS 双端能力完全对齐：开箱即用的拼音输入（词库、整句、自学习、双拼/模糊音），
 叠加本地/远端语音输入与可配 LLM 润色。
 
 ## 架构
 
 ```
-Linux:  应用 (GTK / Qt / XIM) ──► fcitx5 ──► C++ 薄壳 (crates/fcitx5-addon/cpp)
-                                                     │
-                                                     ▼  统一 C ABI v3 (crates/ior-ffi/include/ior_engine.h)
-                                            ior-ffi / ior_engine (Rust staticlib + cdylib)
+Linux:  应用 (Wayland IM v1/v2 · Fcitx/IBus D-Bus Portal · XIM)
+            ──► ior-daemon (crates/ior-linux-daemon，纯 Rust 零外部 crate，内置 Wayland/X11 CUI + SNI 托盘)
+                                                     │  直接嵌入 Rust 模块（零 FFI 边界）
+                                                     ▼
+                                            ior-ffi / ior_engine (Rust lib + staticlib + cdylib)
                                             ├─ 共享宿主控制器 (Shift/语音热键/删词/面板/配置热重载/30天衰减)
+                                            ├─ ior-cui      零依赖纯 Rust 液态玻璃与类 Siri 光球自绘引擎
                                             ├─ engine-core  纯函数引擎：切分 / 词库 / 解码 / 自学习
                                             ├─ voice        双模采集 (子进程 / 宿主原生 PCM) + 本地/远端 ASR
                                             ├─ llm          润色 (录音中 ctrl+1 开关，未开启不调用)
                                             └─ net          零依赖 http/https(curl)/multipart/json + bearer 认证
-                                                     ▲
+                                                     ▲  统一 C ABI v3 (crates/ior-ffi/include/ior_engine.h)
 macOS:  应用 (Cocoa / 终端 / Electron) ──► IMK ──► Swift 薄壳 (crates/macos-imk: NSPanel + AVAudioEngine + 设置窗)
 ```
 
@@ -31,7 +33,8 @@ macOS:  应用 (Cocoa / 终端 / Electron) ──► IMK ──► Swift 薄壳 
 | `ior-config` | 零依赖极简 TOML 子集 + 配置 schema/default/patch/校验（含 `[ui]`、`[tts]`、`[opencoder]`） |
 | `ior-cui` | **零外部依赖纯 Rust CUI 自绘引擎**：SDF 抗锯齿液态玻璃卡片/双层阴影、类 Siri 多色流体光球与三层丝带声波、静态底图缓存、纯 Rust 命中测试及双端薄字体光栅化（Linux `dlopen` PangoCairo / macOS CoreText / 兜底字体） |
 | `ior-ffi` (`ior_engine`) | **跨平台共享运行时 + 统一宿主控制器 + CUI 渲染桥接 + C ABI v3**（staticlib/cdylib + `include/ior_engine.h`），被 Linux 与 macOS 双端共同链接 |
-| `fcitx5-ior` (`fcitx5-addon`) | Linux fcitx5 薄 C++ 壳（`ioraddon.cpp` + 原生 Wayland `zwlr_layer_shell_v1` / X11 ARGB32 自绘透明浮窗 `cui_*.cpp`，默认脱离 `classicui`） |
+| `ior-linux-daemon` (`ior-daemon`) | **Linux 独立纯 Rust 输入法守护进程**（推荐，零第三方 crate、零 `fcitx5`/`ibus-daemon` 依赖，与 `macos-imk` 架构对称）：直连 Wayland IM v1/v2、D-Bus Fcitx/IBus Portal、XIM、原生 Wayland SHM / X11 ARGB32 CUI、SNI 托盘与 `$XDG_RUNTIME_DIR/ior-daemon.sock` 控制 IPC |
+| `fcitx5-ior` (`fcitx5-addon`) | 历史兼容 Linux fcitx5 薄 C++ 壳（`ioraddon.cpp` + 原生 Wayland/X11 自绘透明浮窗 `cui_*.cpp`，保留用于回退） |
 | `crates/macos-imk` | macOS 原生 InputMethodKit Swift 薄壳（`ior.app`：`IMKInputController` + 裸透明 `NSPanel`/`CALayer` CUI 呈现 + `AVAudioEngine` + 原生设置窗） |
 | `voice` | 语音输入：热键解析、双模采集（Linux `pw-record/parec/arecord`、macOS 原生 `pcm_stream` / `rec/ffmpeg`）、WAV 封装、本地 SenseVoice、远端 OpenAI 兼容 ASR、多引擎降级链 |
 | `llm` | 润色：chat 消息模型（一条 system prompt + 当前转写，无历史、无光标上下文）、内置润色提示词、OpenAI 兼容 chat-completions 客户端（超时/max_tokens、api_key 鉴权）；失败降级为原文转写 |
@@ -86,7 +89,26 @@ scripts/deploy-asr-node04.sh root@node04
 `dict-tools` 退出码：`0` 成功，`1` 用法错误，`2` IO 错误，`3` 格式错误。
 词库与二进制格式说明见 `data/README.md`。
 
-## fcitx5 addon 构建说明
+## Linux 独立守护进程（`ior-daemon`，推荐，零 fcitx5 / ibus 依赖）
+
+- 仅需 Rust stable 与标准桌面运行时库（`libwayland-client`，其余 `libxkbcommon`/`libxcb`/`libdbus-1`/`libxcb-imdkit` 按需 `dlopen` 优雅降级），**零 `fcitx5` / `ibus-daemon` 依赖**，单文件 Release 产物约 3.8 MB。
+- 一键构建、安装并从 `fcitx5.service` 平滑切换至 `systemd --user ior-daemon.service`（免 `sudo`，支持 `--xim-name=fcitx` 无需重登，随时支持 1 条命令无损回滚）：
+
+  ```sh
+  # 构建、安装并切换至独立 ior-daemon.service（同时自动运行 --doctor / --status 验活）
+  scripts/switch-to-ior-daemon.sh
+
+  # 日常诊断与热控（$XDG_RUNTIME_DIR/ior-daemon.sock，权限 0600）
+  ~/.local/bin/ior-daemon --doctor   # 非侵入式全栈探测（Wayland/X11/D-Bus/XIM/冲突进程）
+  ~/.local/bin/ior-daemon --status   # 运行时 JSON 状态
+  ~/.local/bin/ior-daemon --reload   # 热重载 config.toml 与个人词库
+  ~/.local/bin/ior-daemon --toggle   # 中/英输入状态切换
+
+  # 一键无损回滚至旧 fcitx5.service
+  scripts/switch-to-ior-daemon.sh --rollback
+  ```
+
+## fcitx5 addon 构建说明（历史兼容回退）
 
 - 系统依赖（Ubuntu noble 实测）：`libfcitx5core-dev libfcitx5utils-dev
   libfcitx5config-dev cmake ninja-build pkg-config`。

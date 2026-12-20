@@ -8,6 +8,7 @@ members = [
     "crates/ior-cui",
     "crates/ior-ffi",
     "crates/ior-desktop",
+    "crates/ior-linux-daemon",
     "crates/fcitx5-addon",
     "crates/voice",
     "crates/net",

@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### feat(ior-linux-daemon)：新增纯 Rust 独立 Linux 输入法守护进程 `ior-daemon`，彻底脱离 `fcitx5` / `ibus-daemon`（与 `macos-imk` 架构对称）（2026-12-20）
+
+- **纯 Rust 零外部 crate 独立守护进程（`crates/ior-linux-daemon`，单文件 Release 3.8 MB，`ldd` 断言零 `libFcitx5*`/`libibus*` 依赖）**：
+  - **共享控制器与原生 Linux 事件循环**：`controller*.rs` 直接嵌入 `ior_engine::IorEngine`（零 FFI 边界），`sys_loop.rs` 基于原生 `epoll` + `timerfd` + `signalfd` + 唤醒管道，`instance_lock.rs` 提供 `flock` 单实例锁与 `--replace` 平滑接管。
+  - **纯 Rust Wayland IM v1 / v2 全栈后端**：手写最小 Wayland 协议表（`wl_proto.rs` / `wl_im_proto.rs`）、动态 `dlopen("libxkbcommon.so.0")` 按键解码（`xkb.rs`）、长按重复防粘连（`repeat_guard.rs`）、`zwp_input_method_v1`（`wl_im_v1*.rs`）、`zwp_input_method_manager_v2` + `zwp_virtual_keyboard_v1` 孤儿 release 过滤与非阻塞 `wl_display_sync` 序列号防竞态提交（`wl_vkey.rs` / `wl_im_v2*.rs`）及异步无 `roundtrip` 协商路由（`wl_session*.rs`）。
+  - **纯 Rust 原生 CUI 渲染呈现层**：零额外像素拷贝直连 `ior_ffi::cui_bridge`，统一驱动 Wayland `wl_shm` 双缓冲（`popup_v2` / `panel_v1` / `zwlr_layer_shell_v1`）与 X11/XWayland 32-bit ARGB32（`dlopen("libxcb.so.1")` + `Xft.dpi` 1.5x/2x HiDPI 缩放），支持 60fps 类 Siri 光球一发式动画定时器、指针悬停/点击反馈与零子进程系统深色主题检测。
+  - **三大应用兼容前端**：共享单连接 `dlopen("libdbus-1.so.3")` 异步 epoll 总线（`dbus_ffi.rs` / `dbus_msg.rs`），同进程原生提供 Fcitx Portal（`org.freedesktop.portal.Fcitx` + `org.fcitx.Fcitx5`，覆盖 WeChat / Qt / Electron）、IBus Portal（`org.freedesktop.portal.IBus`，完整 `IBusText` variant 编码）以及 X11/XWayland XIM 服务（`dlopen("libxcb-imdkit.so.1")` + `@im=fcitx` 零重登兼容）。
+  - **SNI 系统托盘、Unix Control IPC 与无缝切换/回滚链**：实现 `org.kde.StatusNotifierItem`（24×24 大端 ARGB32 `中`/`En` 徽章）+ `com.canonical.dbusmenu` 8 项中文菜单；提供 `$XDG_RUNTIME_DIR/ior-daemon.sock`（`0600`）控制 IPC（`--status`/`--reload`/`--toggle`/`--doctor`）并升级 `ior-settings`/`ior-lex` 热重载优先走 `ior-daemon.sock`；新增 `scripts/ior-daemon-launch`、`scripts/ior-daemon.service`、`scripts/switch-to-ior-daemon.sh`（支持 `--install-only`/`--no-build`/`--rollback`）及 `.github/workflows/ci.yml` 独立 `linux-daemon` 零 `fcitx5`/`ibus` CI 任务。
+- **本机 `m0-wayfire` 实机切换与 6 项全维度 E2E 验收通过**：已正式停用并禁用 `fcitx5.service`，启用独立 `ior-daemon.service`（`NRestarts=0`、`MemoryCurrent=76.6 MB`、`pgrep fcitx5|ibus-daemon` 为 0 进程）；真实会话总线 Fcitx Portal（`CommitString='你好'`）与 IBus Portal（`CommitText='你好'`）闭环、Wayland IM v1 + CUI、XIM `@im=fcitx`、`m0-panel` SNI 托盘、CLI IPC 与设置工具热重载、零崩溃日志全部 100% 通过。
+
 ### feat(ior-cui,voice,ior-ffi,fcitx5,macos)：跨平台 CUI 零系统组件自绘引擎、液态玻璃样式重塑与类 Siri 流体录音动效（2026-12-20）
 
 - **纯 Rust 零外部依赖 CUI 渲染底座与液态玻璃光学材质（`crates/ior-cui`）**：

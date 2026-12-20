@@ -56,6 +56,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ior-linux-daemon"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+ "ior-config",
+ "ior-cui",
+ "ior-ffi",
+ "voice",
+]
+
+[[package]]
 name = "llm"
 version = "0.1.0"
 dependencies = [
