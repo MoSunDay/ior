@@ -66,6 +66,7 @@ bool probeSystemDarkNow() {
 }
 
 void updatePrimaryBackend(CuiOverlayState& state) {
+    state.hasWayland = state.hasOwnWayland || state.hasSharedWayland;
     if (state.hasWayland) {
         state.backend = CuiBackendKind::Wayland;
     } else if (state.hasX11) {
@@ -73,6 +74,14 @@ void updatePrimaryBackend(CuiOverlayState& state) {
     } else {
         state.backend = CuiBackendKind::None;
     }
+}
+
+bool anyWaylandVisible(const CuiOverlayState& state) {
+    const auto isVis = [](const CuiWaylandState& wl) {
+        return wl.visible || wl.panelV1Visible || wl.popupVisible;
+    };
+    return (state.hasOwnWayland && isVis(state.wayland)) ||
+           (state.hasSharedWayland && isVis(state.waylandShared));
 }
 
 } // namespace
@@ -129,7 +138,7 @@ CuiPlacement computeCuiOverlayAnchor(const CuiAnchorInput& in) {
 bool initCuiOverlay(CuiOverlayState& state, CuiPointerCallbacks callbacks) {
     destroyCuiOverlay(state);
     if (initCuiWayland(state.wayland, callbacks)) {
-        state.hasWayland = true;
+        state.hasOwnWayland = true;
     }
     if (initCuiX11(state.x11, std::move(callbacks))) {
         state.hasX11 = true;
@@ -138,20 +147,43 @@ bool initCuiOverlay(CuiOverlayState& state, CuiPointerCallbacks callbacks) {
     return state.backend != CuiBackendKind::None;
 }
 
+bool initCuiOverlayWaylandAsync(CuiOverlayState& state, const char* displayName,
+                                CuiPointerCallbacks callbacks) {
+    state.hasOwnWayland =
+        initCuiWaylandAsync(state.wayland, displayName, std::move(callbacks));
+    updatePrimaryBackend(state);
+    return state.hasOwnWayland;
+}
+
+void detachCuiOverlayOwnWayland(CuiOverlayState& state) {
+    destroyCuiWayland(state.wayland);
+    state.hasOwnWayland = false;
+    updatePrimaryBackend(state);
+    state.visible = anyWaylandVisible(state) || (state.hasX11 && state.x11.mapped);
+}
+
 bool attachCuiOverlayWaylandShared(CuiOverlayState& state,
                                    wl_display* sharedDisplay,
                                    CuiPointerCallbacks callbacks) {
-    state.hasWayland =
-        attachCuiWaylandShared(state.wayland, sharedDisplay, std::move(callbacks));
+    state.hasSharedWayland = attachCuiWaylandShared(
+        state.waylandShared, sharedDisplay, std::move(callbacks));
     updatePrimaryBackend(state);
-    return state.hasWayland;
+    return state.hasSharedWayland;
 }
 
 void detachCuiOverlayWayland(CuiOverlayState& state) {
+    destroyCuiWayland(state.waylandShared);
     destroyCuiWayland(state.wayland);
-    state.hasWayland = false;
+    state.hasSharedWayland = false;
+    state.hasOwnWayland = false;
     updatePrimaryBackend(state);
     state.visible = state.hasX11 && state.x11.mapped;
+}
+
+bool cuiOverlayHasPanelV1(const CuiOverlayState& state) {
+    return (state.hasOwnWayland && state.wayland.inputPanelV1 != nullptr) ||
+           (state.hasSharedWayland &&
+            state.waylandShared.inputPanelV1 != nullptr);
 }
 
 bool initCuiOverlayX11(CuiOverlayState& state, CuiPointerCallbacks callbacks) {
@@ -160,12 +192,13 @@ bool initCuiOverlayX11(CuiOverlayState& state, CuiPointerCallbacks callbacks) {
     return state.hasX11;
 }
 
+int cuiOverlayWaylandFd(const CuiOverlayState& state) {
+    return state.hasOwnWayland ? cuiWaylandFd(state.wayland) : -1;
+}
+
 int cuiOverlayFd(const CuiOverlayState& state) {
-    if (state.hasWayland) {
-        const int fd = cuiWaylandFd(state.wayland);
-        if (fd >= 0) {
-            return fd;
-        }
+    if (const int fd = cuiOverlayWaylandFd(state); fd >= 0) {
+        return fd;
     }
     if (state.hasX11) {
         return cuiX11Fd(state.x11);
@@ -239,13 +272,24 @@ double computeX11PixelScale(const CuiOverlayState& state,
 
 bool dispatchCuiOverlay(CuiOverlayState& state) {
     bool ok = false;
-    if (state.hasWayland && !state.wayland.borrowedDisplay) {
+    if (state.hasOwnWayland && !state.wayland.borrowedDisplay) {
         ok = dispatchCuiWayland(state.wayland) || ok;
     }
     if (state.hasX11) {
         ok = dispatchCuiX11(state.x11) || ok;
     }
     return ok;
+}
+
+bool dispatchCuiOverlayWayland(CuiOverlayState& state) {
+    if (!state.hasOwnWayland) {
+        return false;
+    }
+    if (!dispatchCuiWayland(state.wayland)) {
+        detachCuiOverlayOwnWayland(state);
+        return false;
+    }
+    return true;
 }
 
 bool dispatchCuiOverlayX11(CuiOverlayState& state) {
@@ -271,9 +315,22 @@ bool presentCuiOverlayPanelV1(CuiOverlayState& state, const uint8_t* pixels,
     if (state.hasX11 && state.x11.mapped) {
         hideCuiX11(state.x11);
     }
-    const bool ok = presentCuiWaylandPanelV1(state.wayland, pixels, widthPx,
-                                             heightPx, logicalW, logicalH,
-                                             placement);
+    bool ok = false;
+    if (state.hasOwnWayland && state.wayland.inputPanelV1 != nullptr) {
+        if (state.hasSharedWayland) {
+            hideCuiWayland(state.waylandShared);
+        }
+        ok = presentCuiWaylandPanelV1(state.wayland, pixels, widthPx, heightPx,
+                                      logicalW, logicalH, placement);
+    }
+    if (!ok && state.hasSharedWayland &&
+        state.waylandShared.inputPanelV1 != nullptr) {
+        if (state.hasOwnWayland) {
+            hideCuiWayland(state.wayland);
+        }
+        ok = presentCuiWaylandPanelV1(state.waylandShared, pixels, widthPx,
+                                      heightPx, logicalW, logicalH, placement);
+    }
     state.visible = ok;
     return ok;
 }
@@ -282,13 +339,16 @@ bool presentCuiOverlayPopup(CuiOverlayState& state, wl_proxy* imProxy,
                             const uint8_t* pixels, uint32_t widthPx,
                             uint32_t heightPx, uint32_t logicalW,
                             uint32_t logicalH, const CuiPlacement& placement) {
-    if (!state.hasWayland) {
+    if (!state.hasSharedWayland) {
         return false;
     }
     if (state.hasX11 && state.x11.mapped) {
         hideCuiX11(state.x11);
     }
-    const bool ok = presentCuiWaylandPopup(state.wayland, imProxy, pixels,
+    if (state.hasOwnWayland) {
+        hideCuiWayland(state.wayland);
+    }
+    const bool ok = presentCuiWaylandPopup(state.waylandShared, imProxy, pixels,
                                            widthPx, heightPx, logicalW,
                                            logicalH, placement);
     state.visible = ok;
@@ -302,8 +362,11 @@ bool presentCuiOverlayX11(CuiOverlayState& state, const uint8_t* pixels,
     if (!state.hasX11) {
         return false;
     }
-    if (state.hasWayland) {
+    if (state.hasOwnWayland) {
         hideCuiWayland(state.wayland);
+    }
+    if (state.hasSharedWayland) {
+        hideCuiWayland(state.waylandShared);
     }
     const bool ok = presentCuiX11(state.x11, pixels, widthPx, heightPx,
                                   logicalW, logicalH, placement);
@@ -315,11 +378,25 @@ bool presentCuiOverlay(CuiOverlayState& state, const uint8_t* pixels,
                        uint32_t widthPx, uint32_t heightPx, uint32_t logicalW,
                        uint32_t logicalH, const CuiPlacement& placement) {
     bool ok = false;
-    if (state.hasWayland) {
+    if (state.hasOwnWayland && state.wayland.layerShell != nullptr) {
         if (state.hasX11 && state.x11.mapped) {
             hideCuiX11(state.x11);
         }
+        if (state.hasSharedWayland) {
+            hideCuiWayland(state.waylandShared);
+        }
         ok = presentCuiWayland(state.wayland, pixels, widthPx, heightPx,
+                               logicalW, logicalH, placement);
+    }
+    if (!ok && state.hasSharedWayland &&
+        state.waylandShared.layerShell != nullptr) {
+        if (state.hasX11 && state.x11.mapped) {
+            hideCuiX11(state.x11);
+        }
+        if (state.hasOwnWayland) {
+            hideCuiWayland(state.wayland);
+        }
+        ok = presentCuiWayland(state.waylandShared, pixels, widthPx, heightPx,
                                logicalW, logicalH, placement);
     }
     if (!ok && state.hasX11) {
@@ -331,8 +408,11 @@ bool presentCuiOverlay(CuiOverlayState& state, const uint8_t* pixels,
 }
 
 void hideCuiOverlay(CuiOverlayState& state) {
-    if (state.hasWayland) {
+    if (state.hasOwnWayland) {
         hideCuiWayland(state.wayland);
+    }
+    if (state.hasSharedWayland) {
+        hideCuiWayland(state.waylandShared);
     }
     if (state.hasX11) {
         hideCuiX11(state.x11);
@@ -341,8 +421,11 @@ void hideCuiOverlay(CuiOverlayState& state) {
 }
 
 void destroyCuiOverlay(CuiOverlayState& state) {
+    destroyCuiWayland(state.waylandShared);
     destroyCuiWayland(state.wayland);
     destroyCuiX11(state.x11);
+    state.hasOwnWayland = false;
+    state.hasSharedWayland = false;
     state.hasWayland = false;
     state.hasX11 = false;
     state.backend = CuiBackendKind::None;

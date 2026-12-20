@@ -144,10 +144,53 @@ void testHeadlessOverlayLifecycleIsSafe() {
            "headless_x11", "x11 should return false without backend");
     expect(!ior::attachCuiOverlayWaylandShared(st, nullptr, {}),
            "null_shared_wl", "null shared display must return false safely");
-    expect(!st.hasWayland && !st.hasX11, "headless_flags",
-           "both backend flags must remain false");
+    expect(!ior::initCuiOverlayWaylandAsync(st, nullptr, {}),
+           "headless_async_wl", "async Wayland connect must return false headless");
+    expect(ior::cuiOverlayWaylandFd(st) == -1, "headless_wl_fd",
+           "standalone Wayland fd must be -1 headless");
+    expect(!ior::dispatchCuiOverlayWayland(st), "headless_dispatch_wl",
+           "standalone Wayland dispatch must return false headless");
+    expect(!st.hasWayland && !st.hasOwnWayland && !st.hasSharedWayland &&
+               !st.hasX11,
+           "headless_flags", "all backend flags must remain false");
     ior::hideCuiOverlay(st);
     ior::destroyCuiOverlay(st);
+}
+
+void testSharedSurfaceGuardAndRoutingFlags() {
+    const void* guard = ior::cuiSharedSurfaceUserDataGuard();
+    expect(guard != nullptr, "guard_non_null",
+           "shared wl_surface user_data guard must be non-null");
+    const auto addr = reinterpret_cast<uintptr_t>(guard);
+    expect((addr % 64u) == 0u, "guard_aligned",
+           "guard must be 64-byte aligned for safe pointer loads");
+    const auto* bytes = static_cast<const uint8_t*>(guard);
+    bool allZero = true;
+    for (size_t i = 0; i < 256u; ++i) {
+        if (bytes[i] != 0u) {
+            allZero = false;
+            break;
+        }
+    }
+    expect(allZero, "guard_all_zero",
+           "all 256 guard bytes must be zero so classicui WlSurface::userData() reads nullptr");
+
+    ior::CuiOverlayState st;
+    expect(!ior::cuiOverlayHasPanelV1(st), "panel_v1_empty",
+           "empty overlay must report no panel_v1");
+    int dummyProxy = 0;
+    st.hasSharedWayland = true;
+    st.hasWayland = true;
+    st.waylandShared.inputPanelV1 = reinterpret_cast<wl_proxy*>(&dummyProxy);
+    expect(ior::cuiOverlayHasPanelV1(st), "panel_v1_shared_fallback",
+           "shared display panel_v1 must be detected as fallback");
+    ior::detachCuiOverlayOwnWayland(st);
+    expect(st.hasSharedWayland && st.hasWayland && !st.hasOwnWayland,
+           "detach_own_keeps_shared",
+           "detaching isolated display must preserve shared Wayland state");
+    st.waylandShared.inputPanelV1 = nullptr;
+    st.hasSharedWayland = false;
+    st.hasWayland = false;
 }
 
 void testImPopupProtocolSafety() {
@@ -213,6 +256,7 @@ int main() {
     testRightAndLeftEdgeClamp();
     testVoiceDockAndMissingCaretFallback();
     testHeadlessOverlayLifecycleIsSafe();
+    testSharedSurfaceGuardAndRoutingFlags();
     testImPopupProtocolSafety();
     testX11DpiScaleParity();
     if (gFailures != 0) {

@@ -32,6 +32,28 @@ void disarmAnimTimer(CuiFcitxHost& host) {
     }
 }
 
+void attachOwnWaylandIo(CuiFcitxHost& host) {
+    const int wfd = cuiOverlayWaylandFd(host.overlay);
+    if (host.loop == nullptr || wfd < 0) {
+        return;
+    }
+    host.wlIoEvent = host.loop->addIOEvent(
+        wfd, fcitx::IOEventFlag::In,
+        [&host](fcitx::EventSourceIO*, int, fcitx::IOEventFlags flags) {
+            if (flags.test(fcitx::IOEventFlag::Err) ||
+                flags.test(fcitx::IOEventFlag::Hup) ||
+                !dispatchCuiOverlayWayland(host.overlay)) {
+                detachCuiOverlayOwnWayland(host.overlay);
+                host.wlIoEvent.reset();
+                if (!host.overlay.visible) {
+                    disarmAnimTimer(host);
+                }
+                return false;
+            }
+            return true;
+        });
+}
+
 void syncAnimTimer(CuiFcitxHost& host);
 bool renderAndPresent(CuiFcitxHost& host, fcitx::InputContext* ic);
 
@@ -111,14 +133,13 @@ bool renderAndPresent(CuiFcitxHost& host, fcitx::InputContext* ic) {
     const bool x11Ic = isX11InputContext(ic);
 
     wl_proxy* imProxy =
-        (wantCaret && host.overlay.hasWayland)
+        (wantCaret && host.overlay.hasSharedWayland)
             ? lookupWaylandImV2Proxy(host, ic)
             : nullptr;
     const bool useWaylandPopup = (imProxy != nullptr);
     const bool useWaylandPanelV1 =
-        !useWaylandPopup && wantCaret && host.overlay.hasWayland &&
-        host.overlay.wayland.inputPanelV1 != nullptr && ic != nullptr &&
-        ic->frontendName() == "wayland";
+        !useWaylandPopup && wantCaret && cuiOverlayHasPanelV1(host.overlay) &&
+        ic != nullptr && ic->frontendName() == "wayland";
     const bool useX11Caret =
         !useWaylandPopup && !useWaylandPanelV1 && wantCaret &&
         host.overlay.hasX11 &&
@@ -275,17 +296,26 @@ bool initCuiFcitxHost(
         return false;
     }
 
-    // 1. Hook Fcitx5's own shared `wl_display*` (enables native
-    //    `zwp_input_popup_surface_v2` caret tracking & zero event-loop stall).
+    // 1. Hook Fcitx5's own shared `wl_display*` (for `zwp_input_popup_surface_v2`
+    //    caret tracking) AND open a dedicated non-blocking isolated `wl_display`
+    //    for `wl_output`, `zwp_input_panel_v1`, and `zwlr_layer_shell_v1` so
+    //    `libclassicui.so` never receives foreign surface/output callbacks.
     if (instance != nullptr) {
         if (auto* wayland = instance->addonManager().addon("wayland", false)) {
             host.wlCreatedEntry = wayland->callWithSignature<WaylandCreatedSig>(
                 "WaylandModule::addConnectionCreatedCallback",
-                CuiWlCreatedFn([&host](const std::string&, wl_display* dpy,
+                CuiWlCreatedFn([&host](const std::string& name, wl_display* dpy,
                                        fcitx::FocusGroup*) {
                     if (dpy != nullptr && host.sharedWlDisplay == nullptr) {
-                        if (attachCuiOverlayWaylandShared(
-                                host.overlay, dpy, makePointerCallbacks(host))) {
+                        const auto cbs = makePointerCallbacks(host);
+                        const bool sharedOk = attachCuiOverlayWaylandShared(
+                            host.overlay, dpy, cbs);
+                        const bool ownOk = initCuiOverlayWaylandAsync(
+                            host.overlay, name.c_str(), cbs);
+                        if (ownOk) {
+                            attachOwnWaylandIo(host);
+                        }
+                        if (sharedOk || ownOk) {
                             host.sharedWlDisplay = dpy;
                         }
                     }
@@ -295,6 +325,7 @@ bool initCuiFcitxHost(
                 CuiWlClosedFn([&host](const std::string&, wl_display* dpy) {
                     if (host.sharedWlDisplay == dpy) {
                         disarmAnimTimer(host);
+                        host.wlIoEvent.reset();
                         detachCuiOverlayWayland(host.overlay);
                         host.sharedWlDisplay = nullptr;
                     }
@@ -336,23 +367,9 @@ bool initCuiFcitxHost(
 
     // 3. Fallback standalone Wayland connect only if Fcitx5 has no wayland addon.
     if (!host.overlay.hasWayland && host.wlCreatedEntry == nullptr) {
-        if (initCuiWayland(host.overlay.wayland, makePointerCallbacks(host))) {
-            host.overlay.hasWayland = true;
-            host.overlay.backend = CuiBackendKind::Wayland;
-            const int wfd = cuiWaylandFd(host.overlay.wayland);
-            if (loop != nullptr && wfd >= 0) {
-                host.wlIoEvent = loop->addIOEvent(
-                    wfd, fcitx::IOEventFlag::In,
-                    [&host](fcitx::EventSourceIO*, int, fcitx::IOEventFlags) {
-                        if (!dispatchCuiWayland(host.overlay.wayland)) {
-                            disarmAnimTimer(host);
-                            host.wlIoEvent.reset();
-                            detachCuiOverlayWayland(host.overlay);
-                            return false;
-                        }
-                        return true;
-                    });
-            }
+        if (initCuiOverlayWaylandAsync(host.overlay, nullptr,
+                                       makePointerCallbacks(host))) {
+            attachOwnWaylandIo(host);
         }
     }
 

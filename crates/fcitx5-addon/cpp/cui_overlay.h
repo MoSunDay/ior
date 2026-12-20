@@ -38,8 +38,15 @@ struct CuiAnchorInput {
 struct CuiOverlayState {
     CuiBackendKind backend = CuiBackendKind::None;
     bool hasWayland = false;
+    bool hasOwnWayland = false;
+    bool hasSharedWayland = false;
     bool hasX11 = false;
+    // Dedicated isolated Wayland display (owns `wl_output`, `zwlr_layer_shell_v1`,
+    // and `zwp_input_panel_v1` so `libclassicui.so` never receives foreign events).
     CuiWaylandState wayland;
+    // Borrowed Fcitx5 shared Wayland display (strictly for `zwp_input_popup_surface_v2`
+    // and fallback when isolated display lacks a global; guards every `wl_surface`).
+    CuiWaylandState waylandShared;
     CuiX11State x11;
     bool visible = false;
     bool cachedDark = true;
@@ -52,19 +59,30 @@ CuiPlacement computeCuiOverlayAnchor(const CuiAnchorInput& in);
 // Initializes standalone best-effort backend (Wayland -> X11 -> None).
 bool initCuiOverlay(CuiOverlayState& state, CuiPointerCallbacks callbacks);
 
-// Attaches the Wayland backend onto Fcitx5's own shared `wl_display*`.
+// Connects a dedicated isolated Wayland display asynchronously (0 roundtrip).
+bool initCuiOverlayWaylandAsync(CuiOverlayState& state, const char* displayName,
+                                CuiPointerCallbacks callbacks);
+
+// Detaches only the dedicated isolated Wayland display (keeping shared intact).
+void detachCuiOverlayOwnWayland(CuiOverlayState& state);
+
+// Attaches the borrowed Wayland backend onto Fcitx5's own shared `wl_display*`.
 bool attachCuiOverlayWaylandShared(CuiOverlayState& state,
                                    wl_display* sharedDisplay,
                                    CuiPointerCallbacks callbacks);
 
-// Detaches Wayland when Fcitx5 closes that Wayland connection.
+// Detaches all Wayland backends when Fcitx5 closes that Wayland connection.
 void detachCuiOverlayWayland(CuiOverlayState& state);
+
+// True when either isolated or shared Wayland display advertised `zwp_input_panel_v1`.
+bool cuiOverlayHasPanelV1(const CuiOverlayState& state);
 
 // Initializes the X11/XCB ARGB32 backend in parallel (for X11/XWayland apps).
 bool initCuiOverlayX11(CuiOverlayState& state, CuiPointerCallbacks callbacks);
 
-// Active standalone fd (`-1` when shared or unavailable).
+// Active standalone fds (`-1` when unavailable).
 int cuiOverlayFd(const CuiOverlayState& state);
+int cuiOverlayWaylandFd(const CuiOverlayState& state);
 int cuiOverlayX11Fd(const CuiOverlayState& state);
 
 // Returns logical display dimensions and scale factor for the active backend.
@@ -79,6 +97,7 @@ double computeX11PixelScale(const CuiOverlayState& state, double icScaleFactor);
 
 // Dispatches pending display/pointer events non-blockingly.
 bool dispatchCuiOverlay(CuiOverlayState& state);
+bool dispatchCuiOverlayWayland(CuiOverlayState& state);
 bool dispatchCuiOverlayX11(CuiOverlayState& state);
 
 // Presents via Wayland compositor-tracked `zwp_input_panel_v1` overlay panel.

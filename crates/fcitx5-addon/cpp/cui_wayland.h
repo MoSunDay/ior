@@ -113,11 +113,24 @@ struct CuiWaylandState {
 };
 
 // Attaches to Fcitx5's own shared `wl_display*` (non-blocking, non-owning).
+// Used strictly for protocol surfaces that must share Fcitx5's connection
+// (e.g. `zwp_input_popup_surface_v2`); never binds `wl_output` and tags every
+// created `wl_surface*` so `libclassicui.so` pointer/touch callbacks ignore it.
 bool attachCuiWaylandShared(CuiWaylandState& state, wl_display* sharedDisplay,
                             CuiPointerCallbacks callbacks);
 
-// Connects standalone to `WAYLAND_DISPLAY` (used by tests / fallback probes).
+// Connects standalone to `displayName` (or `WAYLAND_DISPLAY` when null/empty)
+// asynchronously with ZERO `wl_display_roundtrip()` calls. Callers integrate
+// `cuiWaylandFd(state)` into their event loop and pump `dispatchCuiWayland`.
+bool initCuiWaylandAsync(CuiWaylandState& state, const char* displayName,
+                         CuiPointerCallbacks callbacks);
+
+// Connects standalone to `WAYLAND_DISPLAY` synchronously (used by tests / CLI).
 bool initCuiWayland(CuiWaylandState& state, CuiPointerCallbacks callbacks);
+
+// Returns the static zero-filled guard pointer attached to foreign `wl_surface`
+// proxies created on Fcitx5's borrowed `wl_display*` (for unit verification).
+const void* cuiSharedSurfaceUserDataGuard();
 
 // Returns Wayland socket fd ONLY for standalone connections (`-1` when shared
 // with Fcitx5's own event loop or inactive).

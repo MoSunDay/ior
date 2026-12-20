@@ -17,6 +17,29 @@
 namespace ior {
 namespace {
 
+// Fcitx5 5.1.x `libclassicui.so` (`WaylandPointer::enter` & `WaylandTouch::down`)
+// receives compositor events for every `wl_surface` on Fcitx5's shared
+// `wl_display*` and dereferences `static_cast<WlSurface*>(
+// wl_proxy_get_user_data(surface))->userData()` without null-checking the
+// `WlSurface*` pointer. Tagging foreign surfaces created on the borrowed
+// display with a static zeroed block ensures `userData()` safely reads
+// `nullptr` across all Fcitx5 5.1.x layouts so classicui ignores our surface
+// cleanly instead of crashing with SIGSEGV at `0x0 + 0x28`.
+alignas(64) constexpr uint8_t kForeignWlSurfaceUserDataGuard[256] = {};
+
+wl_surface* createOverlaySurface(CuiWaylandState& st) {
+    if (st.compositor == nullptr) {
+        return nullptr;
+    }
+    wl_surface* surf = wl_compositor_create_surface(st.compositor);
+    if (surf != nullptr && st.borrowedDisplay) {
+        wl_proxy_set_user_data(
+            reinterpret_cast<wl_proxy*>(surf),
+            const_cast<uint8_t*>(kForeignWlSurfaceUserDataGuard));
+    }
+    return surf;
+}
+
 bool isOurSurface(const CuiWaylandState& st, wl_surface* surf) {
     return surf != nullptr &&
            (surf == st.panelV1Surface || surf == st.popupSurface ||
@@ -293,8 +316,12 @@ void onRegistryGlobal(void* data, wl_registry* reg, uint32_t name,
         st->seat = static_cast<wl_seat*>(wl_registry_bind(
             reg, name, &wl_seat_interface, std::min(version, 5u)));
         wl_seat_add_listener(st->seat, &kSeatListener, st);
-    } else if (std::strcmp(iface, wl_output_interface.name) == 0 &&
+    } else if (!st->borrowedDisplay &&
+               std::strcmp(iface, wl_output_interface.name) == 0 &&
                st->output == nullptr) {
+        // Never bind `wl_output` on Fcitx5's borrowed `wl_display*`: classicui's
+        // `WlSurface::enter/leave` casts `wl_proxy_get_user_data(wl_output)` to
+        // `fcitx::wayland::WlOutput*` for every `wl_output` bound on that display.
         st->output = static_cast<wl_output*>(wl_registry_bind(
             reg, name, &wl_output_interface, std::min(version, 3u)));
         wl_output_add_listener(st->output, &outputListener(), st);
@@ -341,7 +368,7 @@ bool ensureLayerSurfaceAsync(CuiWaylandState& st, uint32_t lw, uint32_t lh,
         }
         return true;
     }
-    st.surface = wl_compositor_create_surface(st.compositor);
+    st.surface = createOverlaySurface(st);
     if (st.surface == nullptr) {
         return false;
     }
@@ -373,6 +400,10 @@ bool ensureLayerSurfaceAsync(CuiWaylandState& st, uint32_t lw, uint32_t lh,
 
 } // namespace
 
+const void* cuiSharedSurfaceUserDataGuard() {
+    return kForeignWlSurfaceUserDataGuard;
+}
+
 bool attachCuiWaylandShared(CuiWaylandState& state, wl_display* sharedDisplay,
                             CuiPointerCallbacks callbacks) {
     destroyCuiWayland(state);
@@ -389,6 +420,30 @@ bool attachCuiWaylandShared(CuiWaylandState& state, wl_display* sharedDisplay,
     }
     wl_registry_add_listener(state.registry, &kRegistryListener, &state);
     wl_display_flush(sharedDisplay);
+    return true;
+}
+
+bool initCuiWaylandAsync(CuiWaylandState& state, const char* displayName,
+                         CuiPointerCallbacks callbacks) {
+    destroyCuiWayland(state);
+    state.callbacks = std::move(callbacks);
+    if (displayName != nullptr && displayName[0] != '\0') {
+        state.display = wl_display_connect(displayName);
+    }
+    if (state.display == nullptr) {
+        state.display = wl_display_connect(nullptr);
+    }
+    state.borrowedDisplay = false;
+    if (state.display == nullptr) {
+        return false;
+    }
+    state.registry = wl_display_get_registry(state.display);
+    if (state.registry == nullptr) {
+        destroyCuiWayland(state);
+        return false;
+    }
+    wl_registry_add_listener(state.registry, &kRegistryListener, &state);
+    wl_display_flush(state.display);
     return true;
 }
 
@@ -442,6 +497,7 @@ bool dispatchCuiWayland(CuiWaylandState& state) {
     if (wl_display_dispatch_pending(state.display) < 0) {
         return false;
     }
+    wl_display_flush(state.display);
     return wl_display_get_error(state.display) == 0;
 }
 
@@ -466,7 +522,7 @@ bool presentCuiWaylandPanelV1(CuiWaylandState& state, const uint8_t* pixels,
     }
     if (state.panelV1Surface == nullptr || state.panelV1Role == nullptr) {
         destroyPanelV1Objects(state);
-        state.panelV1Surface = wl_compositor_create_surface(state.compositor);
+        state.panelV1Surface = createOverlaySurface(state);
         if (state.panelV1Surface == nullptr) {
             return false;
         }
@@ -515,7 +571,7 @@ bool presentCuiWaylandPopup(CuiWaylandState& state, wl_proxy* imProxy,
     if (state.popupSurface == nullptr || state.popupRole == nullptr ||
         state.popupImProxy != imProxy) {
         destroyPopupObjects(state);
-        state.popupSurface = wl_compositor_create_surface(state.compositor);
+        state.popupSurface = createOverlaySurface(state);
         if (state.popupSurface == nullptr) {
             return false;
         }
