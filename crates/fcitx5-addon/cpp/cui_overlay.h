@@ -1,6 +1,6 @@
-// Unified Linux CUI transparent overlay coordinator: auto-selects native
-// Wayland (`zwlr_layer_shell_v1`) -> X11/XCB ARGB32 -> headless noop, computes
-// screen-clamped caret/Siri-dock placement, and caches desktop dark preference.
+// Unified Linux CUI transparent overlay coordinator supporting simultaneous
+// native Wayland (`zwp_input_popup_surface_v2` caret popup + async
+// `zwlr_layer_shell_v1` dock) and X11/XCB ARGB32 (for X11/XWayland apps).
 // Pure `struct` + free functions (0 `class`).
 #ifndef FCITX5_IOR_CUI_OVERLAY_H_
 #define FCITX5_IOR_CUI_OVERLAY_H_
@@ -37,6 +37,8 @@ struct CuiAnchorInput {
 
 struct CuiOverlayState {
     CuiBackendKind backend = CuiBackendKind::None;
+    bool hasWayland = false;
+    bool hasX11 = false;
     CuiWaylandState wayland;
     CuiX11State x11;
     bool visible = false;
@@ -47,26 +49,58 @@ struct CuiOverlayState {
 // Pure placement calculator shared by Wayland and X11 backends (unit tested).
 CuiPlacement computeCuiOverlayAnchor(const CuiAnchorInput& in);
 
-// Initializes the best available display backend (Wayland -> X11 -> None).
+// Initializes standalone best-effort backend (Wayland -> X11 -> None).
 bool initCuiOverlay(CuiOverlayState& state, CuiPointerCallbacks callbacks);
 
-// Returns the active backend socket fd (`-1` when headless / unavailable).
+// Attaches the Wayland backend onto Fcitx5's own shared `wl_display*`.
+bool attachCuiOverlayWaylandShared(CuiOverlayState& state,
+                                   wl_display* sharedDisplay,
+                                   CuiPointerCallbacks callbacks);
+
+// Detaches Wayland when Fcitx5 closes that Wayland connection.
+void detachCuiOverlayWayland(CuiOverlayState& state);
+
+// Initializes the X11/XCB ARGB32 backend in parallel (for X11/XWayland apps).
+bool initCuiOverlayX11(CuiOverlayState& state, CuiPointerCallbacks callbacks);
+
+// Active standalone fd (`-1` when shared or unavailable).
 int cuiOverlayFd(const CuiOverlayState& state);
+int cuiOverlayX11Fd(const CuiOverlayState& state);
 
 // Returns logical display dimensions and scale factor for the active backend.
 void cuiOverlayDisplayMetrics(const CuiOverlayState& state, int32_t& outW,
                               int32_t& outH, double& outScale);
+void cuiOverlayX11Metrics(const CuiOverlayState& state, int32_t& outW,
+                          int32_t& outH);
 
-// Dispatches pending display/pointer events non-blockingly. Returns false if
-// the active display connection failed (caller should detach IO watcher).
+// Dispatches pending display/pointer events non-blockingly.
 bool dispatchCuiOverlay(CuiOverlayState& state);
+bool dispatchCuiOverlayX11(CuiOverlayState& state);
 
-// Presents one rendered premultiplied BGRA8888 frame.
+// Presents via Wayland compositor-tracked `zwp_input_panel_v1` overlay panel.
+bool presentCuiOverlayPanelV1(CuiOverlayState& state, const uint8_t* pixels,
+                              uint32_t widthPx, uint32_t heightPx,
+                              uint32_t logicalW, uint32_t logicalH,
+                              const CuiPlacement& placement);
+
+// Presents via Wayland compositor-tracked `zwp_input_popup_surface_v2`.
+bool presentCuiOverlayPopup(CuiOverlayState& state, wl_proxy* imProxy,
+                            const uint8_t* pixels, uint32_t widthPx,
+                            uint32_t heightPx, uint32_t logicalW,
+                            uint32_t logicalH, const CuiPlacement& placement);
+
+// Presents via X11/XWayland ARGB32 override-redirect window at X11 caret.
+bool presentCuiOverlayX11(CuiOverlayState& state, const uint8_t* pixels,
+                          uint32_t widthPx, uint32_t heightPx,
+                          uint32_t logicalW, uint32_t logicalH,
+                          const CuiPlacement& placement);
+
+// Presents via async Wayland layer-shell (or X11 fallback).
 bool presentCuiOverlay(CuiOverlayState& state, const uint8_t* pixels,
                        uint32_t widthPx, uint32_t heightPx, uint32_t logicalW,
                        uint32_t logicalH, const CuiPlacement& placement);
 
-// Hides any active overlay surface immediately.
+// Hides any active Wayland/X11 overlay surface immediately.
 void hideCuiOverlay(CuiOverlayState& state);
 
 // Releases all display resources.

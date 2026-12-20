@@ -1,8 +1,10 @@
 // Standalone unit tests for Linux CUI overlay anchor placement, clamping,
 // headless safety, and backend fallback routing (pure functions, 0 `class`).
+#include "cui_im_popup.h"
 #include "cui_overlay.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -133,8 +135,36 @@ void testHeadlessOverlayLifecycleIsSafe() {
     const uint8_t dummy[16] = {};
     expect(!ior::presentCuiOverlay(st, dummy, 2, 2, 2, 2, {}),
            "headless_present", "present should return false without backend");
+    expect(!ior::presentCuiOverlayPanelV1(st, dummy, 2, 2, 2, 2, {}),
+           "headless_panel_v1", "panel_v1 should return false without backend");
+    expect(!ior::presentCuiOverlayPopup(st, nullptr, dummy, 2, 2, 2, 2, {}),
+           "headless_popup_v2", "popup_v2 should return false without backend");
+    expect(!ior::presentCuiOverlayX11(st, dummy, 2, 2, 2, 2, {}),
+           "headless_x11", "x11 should return false without backend");
+    expect(!ior::attachCuiOverlayWaylandShared(st, nullptr, {}),
+           "null_shared_wl", "null shared display must return false safely");
+    expect(!st.hasWayland && !st.hasX11, "headless_flags",
+           "both backend flags must remain false");
     ior::hideCuiOverlay(st);
     ior::destroyCuiOverlay(st);
+}
+
+void testImPopupProtocolSafety() {
+    expect(ior::im_popup::extractRawInputMethodV2(nullptr, 0x80) == nullptr,
+           "im_v2_null_wrapper", "null wrapper must return nullptr");
+    uint8_t zeroBuf[256] = {};
+    expect(ior::im_popup::extractRawInputMethodV2(zeroBuf, 0x80) == nullptr,
+           "im_v2_null_raw", "zeroed raw slot must return nullptr");
+    expect(ior::im_popup::getInputPanelSurface(nullptr, nullptr) == nullptr,
+           "panel_v1_null", "null panel_v1 request must return nullptr");
+    expect(ior::im_popup::getInputPopupSurface(nullptr, nullptr) == nullptr,
+           "popup_v2_null", "null popup_v2 request must return nullptr");
+    expect(std::strcmp(ior::im_popup::kPanelIface.name,
+                       "zwp_input_panel_v1") == 0,
+           "panel_v1_iface_name", "panel v1 interface name must match protocol");
+    expect(std::strcmp(ior::im_popup::kPopupIface.name,
+                       "zwp_input_popup_surface_v2") == 0,
+           "popup_v2_iface_name", "popup v2 interface name must match protocol");
 }
 
 } // namespace
@@ -145,6 +175,7 @@ int main() {
     testRightAndLeftEdgeClamp();
     testVoiceDockAndMissingCaretFallback();
     testHeadlessOverlayLifecycleIsSafe();
+    testImPopupProtocolSafety();
     if (gFailures != 0) {
         std::cerr << "cui_overlay_test: " << gFailures << " failure(s)\n";
         return 1;

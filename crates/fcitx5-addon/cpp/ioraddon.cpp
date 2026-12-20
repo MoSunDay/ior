@@ -202,7 +202,7 @@ IorEngine::IorEngine(fcitx::Instance* instance, fcitx::EventLoop* eventLoop)
 
     ior::initWaylandCommit(waylandCommit_, instance_);
     ior::initCuiFcitxHost(
-        cuiHost_, raw_, eventLoop_,
+        cuiHost_, instance_, raw_, eventLoop_,
         [this](fcitx::InputContext* ic, uint32_t actions) {
             applyActions(ic, actions);
         });
@@ -263,10 +263,11 @@ void IorEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
         (keyEvent.origKey().states().test(fcitx::KeyState::Repeat) ||
          keyEvent.rawKey().states().test(fcitx::KeyState::Repeat));
     const uint32_t keyId = eventKeyId(keyEvent, sym);
-    const bool isWaylandV2 = (ic->frontendName() == "wayland_v2");
-    const uint64_t nowUsec = isWaylandV2 ? fcitx::now(CLOCK_MONOTONIC) : 0u;
+    const bool isWaylandIm =
+        (ic->frontendName() == "wayland_v2" || ic->frontendName() == "wayland");
+    const uint64_t nowUsec = isWaylandIm ? fcitx::now(CLOCK_MONOTONIC) : 0u;
 
-    if (isWaylandV2 && isRepeat) {
+    if (isWaylandIm && isRepeat) {
         const bool pendingSocket =
             ior::waylandHasPendingSocketInput(waylandCommit_, *ic);
         if (ior::evaluateWaylandRepeat(repeatGuard_, keyId, nowUsec,
@@ -281,7 +282,7 @@ void IorEngine::keyEvent(const fcitx::InputMethodEntry& /*entry*/,
     }
 
     const bool trackWaylandPress =
-        isWaylandV2 && !isRelease && !isRepeat && !isModifierKeysym(sym);
+        isWaylandIm && !isRelease && !isRepeat && !isModifierKeysym(sym);
     if (trackWaylandPress) {
         ior::recordKeyPressStart(repeatGuard_, keyId, nowUsec);
         armRepeatHeartbeat();
@@ -459,8 +460,10 @@ void IorEngine::clearPanelOn(fcitx::InputContext* ic) {
         voiceLayoutIc_.unwatch();
         hasVoiceLayout_ = false;
     }
-    ic->inputPanel().reset();
-    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+    if (!ic->inputPanel().empty()) {
+        ic->inputPanel().reset();
+        ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+    }
 }
 
 void IorEngine::clearAllOwnedPanels() {

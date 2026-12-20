@@ -1,14 +1,16 @@
-// Pure-functional native Linux Wayland CUI overlay backend
-// (`wl_shm` ARGB8888 + `zwlr_layer_shell_v1` OVERLAY surface, 0 `class`).
-//
-// Renders pre-rasterized premultiplied BGRA8888/ARGB8888 buffers directly from
-// Rust `ior_cui_render` with zero dependency on fcitx5 classicui, GTK, or Qt.
+// Pure-functional native Linux Wayland CUI overlay backend (0 `class`):
+// 1. Primary caret-anchored path: `zwp_input_popup_surface_v2` on Fcitx5's own
+//    shared `wl_display*` (compositor-native focus/caret tracking, 0 roundtrip,
+//    0 focus disruption, strictly ordered with `zwp_input_method_v2.commit`).
+// 2. Secondary dock/fallback path: 100% async non-blocking `zwlr_layer_shell_v1`
+//    (0 `wl_display_roundtrip`, non-destructive `attach(NULL)` hide).
 #ifndef FCITX5_IOR_CUI_WAYLAND_H_
 #define FCITX5_IOR_CUI_WAYLAND_H_
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 struct wl_buffer;
 struct wl_compositor;
@@ -54,8 +56,19 @@ struct CuiShmSlot {
     bool busy = false;
 };
 
+struct CuiPendingFrame {
+    bool valid = false;
+    std::vector<uint8_t> pixels;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    uint32_t logicalW = 0;
+    uint32_t logicalH = 0;
+    CuiPlacement placement;
+};
+
 struct CuiWaylandState {
     wl_display* display = nullptr;
+    bool borrowedDisplay = false;
     wl_registry* registry = nullptr;
     wl_compositor* compositor = nullptr;
     wl_shm* shm = nullptr;
@@ -63,15 +76,29 @@ struct CuiWaylandState {
     wl_pointer* pointer = nullptr;
     wl_output* output = nullptr;
     wl_proxy* layerShell = nullptr;
+    wl_proxy* inputPanelV1 = nullptr;
 
+    // Native compositor-positioned IME overlay (`zwp_input_panel_v1`, Wayfire/Weston).
+    wl_surface* panelV1Surface = nullptr;
+    wl_proxy* panelV1Role = nullptr;
+    bool panelV1Visible = false;
+
+    // Native compositor-positioned IME popup (`zwp_input_popup_surface_v2`, Sway/Hyprland).
+    wl_surface* popupSurface = nullptr;
+    wl_proxy* popupRole = nullptr;
+    wl_proxy* popupImProxy = nullptr;
+    bool popupVisible = false;
+    CuiPlacement lastPopupPlacement;
+
+    // Async non-blocking `zwlr_layer_shell_v1` surface (bottom-center dock / fallback).
     wl_surface* surface = nullptr;
     wl_proxy* layerSurface = nullptr;
     bool configured = false;
     bool visible = false;
-
     uint32_t lastLogicalW = 0;
     uint32_t lastLogicalH = 0;
     CuiPlacement lastPlacement;
+    CuiPendingFrame pendingLayer;
 
     int32_t outputW = 1920;
     int32_t outputH = 1080;
@@ -85,26 +112,41 @@ struct CuiWaylandState {
     CuiPointerCallbacks callbacks;
 };
 
-// Connects to the active Wayland display (`WAYLAND_DISPLAY`) and binds
-// `wl_compositor`, `wl_shm`, and `zwlr_layer_shell_v1`. Returns true if ready.
+// Attaches to Fcitx5's own shared `wl_display*` (non-blocking, non-owning).
+bool attachCuiWaylandShared(CuiWaylandState& state, wl_display* sharedDisplay,
+                            CuiPointerCallbacks callbacks);
+
+// Connects standalone to `WAYLAND_DISPLAY` (used by tests / fallback probes).
 bool initCuiWayland(CuiWaylandState& state, CuiPointerCallbacks callbacks);
 
-// Returns the Wayland socket fd for event-loop integration (`-1` if inactive).
+// Returns Wayland socket fd ONLY for standalone connections (`-1` when shared
+// with Fcitx5's own event loop or inactive).
 int cuiWaylandFd(const CuiWaylandState& state);
 
-// Dispatches pending non-blocking Wayland events. Returns false if the display
-// connection entered an error/disconnected state (caller should detach IO fd).
+// Dispatches pending non-blocking Wayland events for standalone connections.
 bool dispatchCuiWayland(CuiWaylandState& state);
 
-// Presents one premultiplied ARGB8888 frame (`4 * widthPx * heightPx` bytes).
+// Presents one frame via compositor-tracked `zwp_input_panel_v1` overlay panel.
+bool presentCuiWaylandPanelV1(CuiWaylandState& state, const uint8_t* pixels,
+                              uint32_t widthPx, uint32_t heightPx,
+                              uint32_t logicalW, uint32_t logicalH,
+                              const CuiPlacement& placement);
+
+// Presents one frame via compositor-tracked `zwp_input_popup_surface_v2`.
+bool presentCuiWaylandPopup(CuiWaylandState& state, wl_proxy* imProxy,
+                            const uint8_t* pixels, uint32_t widthPx,
+                            uint32_t heightPx, uint32_t logicalW,
+                            uint32_t logicalH, const CuiPlacement& placement);
+
+// Presents one frame via 100% async non-blocking `zwlr_layer_shell_v1`.
 bool presentCuiWayland(CuiWaylandState& state, const uint8_t* pixels,
                        uint32_t widthPx, uint32_t heightPx, uint32_t logicalW,
                        uint32_t logicalH, const CuiPlacement& placement);
 
-// Destroys the active layer surface immediately so no stale popup remains.
+// Unmaps any active Wayland popup/layer surface cleanly without blocking.
 void hideCuiWayland(CuiWaylandState& state);
 
-// Releases all Wayland proxies, SHM mappings, and the display connection.
+// Releases all Wayland proxies & SHM slots (disconnects only if standalone).
 void destroyCuiWayland(CuiWaylandState& state);
 
 } // namespace ior

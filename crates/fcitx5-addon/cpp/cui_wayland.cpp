@@ -1,6 +1,10 @@
-// Native Linux Wayland CUI overlay backend (`wl_shm` + `zwlr_layer_shell_v1`).
+// Native Linux Wayland CUI overlay backend:
+// - `zwp_input_popup_surface_v2` on Fcitx5's shared `wl_display*` (follows
+//   focused caret natively in every Wayland app, zero roundtrip, zero focus loss)
+// - 100% async non-blocking `zwlr_layer_shell_v1` (voice dock / fallback)
 // Pure `struct` + free functions (0 `class`).
 #include "cui_wayland.h"
+#include "cui_im_popup.h"
 #include "cui_layer_shell.h"
 #include "cui_wayland_shm.h"
 
@@ -13,14 +17,150 @@
 namespace ior {
 namespace {
 
+bool isOurSurface(const CuiWaylandState& st, wl_surface* surf) {
+    return surf != nullptr &&
+           (surf == st.panelV1Surface || surf == st.popupSurface ||
+            surf == st.surface);
+}
+
+void computeSurfaceScale(uint32_t widthPx, uint32_t heightPx, uint32_t logicalW,
+                         uint32_t logicalH, int32_t& outScale,
+                         uint32_t& outW, uint32_t& outH) {
+    int32_t bufScale = std::clamp(
+        static_cast<int32_t>((widthPx + logicalW / 2) / std::max(1u, logicalW)),
+        1, 3);
+    if (widthPx % static_cast<uint32_t>(bufScale) != 0 ||
+        heightPx % static_cast<uint32_t>(bufScale) != 0) {
+        bufScale = 1;
+        outW = widthPx;
+        outH = heightPx;
+    } else {
+        outW = widthPx / static_cast<uint32_t>(bufScale);
+        outH = heightPx / static_cast<uint32_t>(bufScale);
+    }
+    outScale = bufScale;
+    (void)logicalH;
+}
+
+void applyInputRegion(wl_compositor* comp, wl_surface* surf,
+                      const CuiPlacement& p) {
+    if (comp == nullptr || surf == nullptr) {
+        return;
+    }
+    wl_region* region = wl_compositor_create_region(comp);
+    if (region == nullptr) {
+        return;
+    }
+    if (!p.clickThrough && p.inputW > 0 && p.inputH > 0) {
+        wl_region_add(region, p.inputX, p.inputY, p.inputW, p.inputH);
+    }
+    wl_surface_set_input_region(surf, region);
+    wl_region_destroy(region);
+}
+
+bool commitPixelsToSurface(CuiWaylandState& st, wl_surface* surf,
+                           const uint8_t* pixels, uint32_t widthPx,
+                           uint32_t heightPx, int32_t bufScale) {
+    CuiShmSlot* slot = !st.slots[0].busy ? &st.slots[0]
+                       : !st.slots[1].busy ? &st.slots[1]
+                                           : &st.slots[0];
+    if (!wayland_shm::ensureSlot(st.shm, *slot, widthPx, heightPx)) {
+        return false;
+    }
+    std::memcpy(slot->data, pixels,
+                static_cast<size_t>(widthPx) * heightPx * 4u);
+    wl_surface_set_buffer_scale(surf, bufScale);
+    wl_surface_attach(surf, slot->buffer, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, static_cast<int32_t>(widthPx),
+                             static_cast<int32_t>(heightPx));
+    slot->busy = true;
+    wl_surface_commit(surf);
+    wl_display_flush(st.display);
+    return true;
+}
+
+void unmapSurface(wl_display* dpy, wl_surface* surf) {
+    if (dpy == nullptr || surf == nullptr) {
+        return;
+    }
+    wl_surface_attach(surf, nullptr, 0, 0);
+    wl_surface_commit(surf);
+    wl_display_flush(dpy);
+}
+
+void destroyPanelV1Objects(CuiWaylandState& st) {
+    st.panelV1Visible = false;
+    // Destroy `wl_surface` first so compositors (e.g. Wayfire `input-method-v1`)
+    // trigger their `surface.events.destroy` cleanup hook cleanly before we drop
+    // the client-side `zwp_input_panel_surface_v1` proxy.
+    if (st.panelV1Surface != nullptr) {
+        wl_surface_destroy(st.panelV1Surface);
+        st.panelV1Surface = nullptr;
+    }
+    if (st.panelV1Role != nullptr) {
+        im_popup::destroyProxyLocal(st.panelV1Role);
+        st.panelV1Role = nullptr;
+    }
+}
+
+void destroyPopupObjects(CuiWaylandState& st) {
+    st.popupVisible = false;
+    st.popupImProxy = nullptr;
+    if (st.popupRole != nullptr) {
+        im_popup::destroyPopupSurface(st.popupRole);
+        st.popupRole = nullptr;
+    }
+    if (st.popupSurface != nullptr) {
+        wl_surface_destroy(st.popupSurface);
+        st.popupSurface = nullptr;
+    }
+}
+
+void destroyLayerObjects(CuiWaylandState& st) {
+    st.visible = false;
+    st.configured = false;
+    st.pendingLayer.valid = false;
+    st.lastLogicalW = 0;
+    st.lastLogicalH = 0;
+    if (st.layerSurface != nullptr) {
+        layer_shell::destroySurface(st.layerSurface);
+        st.layerSurface = nullptr;
+    }
+    if (st.surface != nullptr) {
+        wl_surface_destroy(st.surface);
+        st.surface = nullptr;
+    }
+}
+
+void onPopupTextRect(void*, wl_proxy*, int32_t, int32_t, int32_t, int32_t) {}
+const im_popup::PopupListener kPopupListener = {onPopupTextRect};
+
 void onLayerConfigure(void* data, wl_proxy* ls, uint32_t serial, uint32_t,
                       uint32_t) {
     auto* st = static_cast<CuiWaylandState*>(data);
     layer_shell::ackConfigure(ls, serial);
     st->configured = true;
+    if (st->pendingLayer.valid && st->surface != nullptr &&
+        !st->pendingLayer.pixels.empty()) {
+        int32_t bufScale = 1;
+        uint32_t sw = 0, sh = 0;
+        computeSurfaceScale(st->pendingLayer.widthPx, st->pendingLayer.heightPx,
+                            st->pendingLayer.logicalW, st->pendingLayer.logicalH,
+                            bufScale, sw, sh);
+        applyInputRegion(st->compositor, st->surface,
+                         st->pendingLayer.placement);
+        if (commitPixelsToSurface(*st, st->surface,
+                                  st->pendingLayer.pixels.data(),
+                                  st->pendingLayer.widthPx,
+                                  st->pendingLayer.heightPx, bufScale)) {
+            st->visible = true;
+        }
+        st->pendingLayer.valid = false;
+        st->pendingLayer.pixels.clear();
+    }
 }
 void onLayerClosed(void* data, wl_proxy*) {
-    hideCuiWayland(*static_cast<CuiWaylandState*>(data));
+    destroyLayerObjects(*static_cast<CuiWaylandState*>(data));
 }
 const layer_shell::SurfaceListener kLayerListener = {onLayerConfigure,
                                                      onLayerClosed};
@@ -28,7 +168,7 @@ const layer_shell::SurfaceListener kLayerListener = {onLayerConfigure,
 void onPointerEnter(void* data, wl_pointer*, uint32_t, wl_surface* surf,
                     wl_fixed_t sx, wl_fixed_t sy) {
     auto* st = static_cast<CuiWaylandState*>(data);
-    if (surf != st->surface) {
+    if (!isOurSurface(*st, surf)) {
         return;
     }
     st->pointerInside = true;
@@ -40,7 +180,7 @@ void onPointerEnter(void* data, wl_pointer*, uint32_t, wl_surface* surf,
 }
 void onPointerLeave(void* data, wl_pointer*, uint32_t, wl_surface* surf) {
     auto* st = static_cast<CuiWaylandState*>(data);
-    if (surf != st->surface && !st->pointerInside) {
+    if (!isOurSurface(*st, surf) && !st->pointerInside) {
         return;
     }
     st->pointerInside = false;
@@ -144,6 +284,10 @@ void onRegistryGlobal(void* data, wl_registry* reg, uint32_t name,
                st->layerShell == nullptr) {
         st->layerShell = static_cast<wl_proxy*>(wl_registry_bind(
             reg, name, &layer_shell::kShellIface, std::min(version, 4u)));
+    } else if (std::strcmp(iface, im_popup::kPanelIface.name) == 0 &&
+               st->inputPanelV1 == nullptr) {
+        st->inputPanelV1 = static_cast<wl_proxy*>(wl_registry_bind(
+            reg, name, &im_popup::kPanelIface, 1u));
     } else if (std::strcmp(iface, wl_seat_interface.name) == 0 &&
                st->seat == nullptr) {
         st->seat = static_cast<wl_seat*>(wl_registry_bind(
@@ -160,20 +304,11 @@ void onRegistryRemove(void*, wl_registry*, uint32_t) {}
 const wl_registry_listener kRegistryListener = {onRegistryGlobal,
                                                 onRegistryRemove};
 
-void applyInputRegion(wl_compositor* comp, wl_surface* surf,
-                      const CuiPlacement& p) {
-    if (comp == nullptr || surf == nullptr) {
-        return;
-    }
-    wl_region* region = wl_compositor_create_region(comp);
-    if (region == nullptr) {
-        return;
-    }
-    if (!p.clickThrough && p.inputW > 0 && p.inputH > 0) {
-        wl_region_add(region, p.inputX, p.inputY, p.inputW, p.inputH);
-    }
-    wl_surface_set_input_region(surf, region);
-    wl_region_destroy(region);
+bool placementEqual(const CuiPlacement& a, const CuiPlacement& b) {
+    return a.bottomCenter == b.bottomCenter && a.x == b.x && a.y == b.y &&
+           a.bottomMargin == b.bottomMargin && a.clickThrough == b.clickThrough &&
+           a.inputX == b.inputX && a.inputY == b.inputY &&
+           a.inputW == b.inputW && a.inputH == b.inputH;
 }
 
 void applyLayerPlacement(CuiWaylandState& st, uint32_t lw, uint32_t lh,
@@ -191,15 +326,11 @@ void applyLayerPlacement(CuiWaylandState& st, uint32_t lw, uint32_t lh,
     applyInputRegion(st.compositor, st.surface, p);
 }
 
-bool placementEqual(const CuiPlacement& a, const CuiPlacement& b) {
-    return a.bottomCenter == b.bottomCenter && a.x == b.x && a.y == b.y &&
-           a.bottomMargin == b.bottomMargin && a.clickThrough == b.clickThrough &&
-           a.inputX == b.inputX && a.inputY == b.inputY &&
-           a.inputW == b.inputW && a.inputH == b.inputH;
-}
-
-bool ensureSurface(CuiWaylandState& st, uint32_t lw, uint32_t lh,
-                   const CuiPlacement& p) {
+bool ensureLayerSurfaceAsync(CuiWaylandState& st, uint32_t lw, uint32_t lh,
+                             const CuiPlacement& p) {
+    if (st.layerShell == nullptr || st.compositor == nullptr) {
+        return false;
+    }
     if (st.surface != nullptr && st.layerSurface != nullptr) {
         if (lw != st.lastLogicalW || lh != st.lastLogicalH ||
             !placementEqual(p, st.lastPlacement)) {
@@ -231,20 +362,41 @@ bool ensureSurface(CuiWaylandState& st, uint32_t lw, uint32_t lh,
                                           layer_shell::kKeyboardNone);
     applyLayerPlacement(st, lw, lh, p);
     st.configured = false;
+    // Initial empty commit triggers async compositor `configure` (ZERO roundtrip).
     wl_surface_commit(st.surface);
-    wl_display_roundtrip(st.display);
+    wl_display_flush(st.display);
     st.lastLogicalW = lw;
     st.lastLogicalH = lh;
     st.lastPlacement = p;
-    return st.configured;
+    return true;
 }
 
 } // namespace
+
+bool attachCuiWaylandShared(CuiWaylandState& state, wl_display* sharedDisplay,
+                            CuiPointerCallbacks callbacks) {
+    destroyCuiWayland(state);
+    if (sharedDisplay == nullptr) {
+        return false;
+    }
+    state.display = sharedDisplay;
+    state.borrowedDisplay = true;
+    state.callbacks = std::move(callbacks);
+    state.registry = wl_display_get_registry(sharedDisplay);
+    if (state.registry == nullptr) {
+        destroyCuiWayland(state);
+        return false;
+    }
+    wl_registry_add_listener(state.registry, &kRegistryListener, &state);
+    wl_display_flush(sharedDisplay);
+    return true;
+}
 
 bool initCuiWayland(CuiWaylandState& state, CuiPointerCallbacks callbacks) {
     destroyCuiWayland(state);
     state.callbacks = std::move(callbacks);
     state.display = wl_display_connect(nullptr);
+    state.borrowedDisplay = false;
     if (state.display == nullptr) {
         return false;
     }
@@ -265,12 +417,15 @@ bool initCuiWayland(CuiWaylandState& state, CuiPointerCallbacks callbacks) {
 }
 
 int cuiWaylandFd(const CuiWaylandState& state) {
-    return state.display != nullptr ? wl_display_get_fd(state.display) : -1;
+    if (state.display == nullptr || state.borrowedDisplay) {
+        return -1;
+    }
+    return wl_display_get_fd(state.display);
 }
 
 bool dispatchCuiWayland(CuiWaylandState& state) {
-    if (state.display == nullptr) {
-        return false;
+    if (state.display == nullptr || state.borrowedDisplay) {
+        return state.display != nullptr;
     }
     if (wl_display_get_error(state.display) != 0) {
         return false;
@@ -290,85 +445,204 @@ bool dispatchCuiWayland(CuiWaylandState& state) {
     return wl_display_get_error(state.display) == 0;
 }
 
-bool presentCuiWayland(CuiWaylandState& state, const uint8_t* pixels,
-                       uint32_t widthPx, uint32_t heightPx, uint32_t logicalW,
-                       uint32_t logicalH, const CuiPlacement& placement) {
-    if (state.display == nullptr || pixels == nullptr || widthPx == 0 ||
-        heightPx == 0 || logicalW == 0 || logicalH == 0) {
+bool presentCuiWaylandPanelV1(CuiWaylandState& state, const uint8_t* pixels,
+                              uint32_t widthPx, uint32_t heightPx,
+                              uint32_t logicalW, uint32_t logicalH,
+                              const CuiPlacement& placement) {
+    if (state.display == nullptr || state.compositor == nullptr ||
+        state.shm == nullptr || state.inputPanelV1 == nullptr ||
+        pixels == nullptr || widthPx == 0 || heightPx == 0 || logicalW == 0 ||
+        logicalH == 0) {
         return false;
     }
     if (wl_display_get_error(state.display) != 0) {
         return false;
     }
-    // Enforce Wayland `wl_surface` buffer_scale divisibility invariant: never
-    // attach a buffer whose pixel size is not an exact multiple of `bufScale`.
-    int32_t bufScale = std::clamp(
-        static_cast<int32_t>((widthPx + logicalW / 2) / logicalW), 1, 3);
-    uint32_t surfaceW = logicalW;
-    uint32_t surfaceH = logicalH;
-    if (widthPx % static_cast<uint32_t>(bufScale) != 0 ||
-        heightPx % static_cast<uint32_t>(bufScale) != 0) {
-        bufScale = 1;
-        surfaceW = widthPx;
-        surfaceH = heightPx;
-    } else {
-        surfaceW = widthPx / static_cast<uint32_t>(bufScale);
-        surfaceH = heightPx / static_cast<uint32_t>(bufScale);
+    if (state.surface != nullptr || state.layerSurface != nullptr) {
+        destroyLayerObjects(state);
     }
+    if (state.popupSurface != nullptr || state.popupRole != nullptr) {
+        destroyPopupObjects(state);
+    }
+    if (state.panelV1Surface == nullptr || state.panelV1Role == nullptr) {
+        destroyPanelV1Objects(state);
+        state.panelV1Surface = wl_compositor_create_surface(state.compositor);
+        if (state.panelV1Surface == nullptr) {
+            return false;
+        }
+        state.panelV1Role = im_popup::getInputPanelSurface(
+            state.inputPanelV1, state.panelV1Surface);
+        if (state.panelV1Role == nullptr) {
+            wl_surface_destroy(state.panelV1Surface);
+            state.panelV1Surface = nullptr;
+            return false;
+        }
+        im_popup::setOverlayPanel(state.panelV1Role);
+    }
+    int32_t bufScale = 1;
+    uint32_t sw = 0, sh = 0;
+    computeSurfaceScale(widthPx, heightPx, logicalW, logicalH, bufScale, sw, sh);
+    applyInputRegion(state.compositor, state.panelV1Surface, placement);
+    if (!commitPixelsToSurface(state, state.panelV1Surface, pixels, widthPx,
+                               heightPx, bufScale)) {
+        return false;
+    }
+    state.panelV1Visible = true;
+    return true;
+}
 
-    if (!ensureSurface(state, surfaceW, surfaceH, placement)) {
+bool presentCuiWaylandPopup(CuiWaylandState& state, wl_proxy* imProxy,
+                            const uint8_t* pixels, uint32_t widthPx,
+                            uint32_t heightPx, uint32_t logicalW,
+                            uint32_t logicalH, const CuiPlacement& placement) {
+    if (state.display == nullptr || state.compositor == nullptr ||
+        state.shm == nullptr || imProxy == nullptr || pixels == nullptr ||
+        widthPx == 0 || heightPx == 0 || logicalW == 0 || logicalH == 0) {
         return false;
     }
-    CuiShmSlot* slot = !state.slots[0].busy ? &state.slots[0]
-                       : !state.slots[1].busy ? &state.slots[1]
-                                              : &state.slots[0];
-    if (!wayland_shm::ensureSlot(state.shm, *slot, widthPx, heightPx)) {
+    if (wl_display_get_error(state.display) != 0) {
         return false;
     }
-    std::memcpy(slot->data, pixels,
-                static_cast<size_t>(widthPx) * heightPx * 4u);
-    wl_surface_set_buffer_scale(state.surface, bufScale);
-    wl_surface_attach(state.surface, slot->buffer, 0, 0);
-    wl_surface_damage_buffer(state.surface, 0, 0, static_cast<int32_t>(widthPx),
-                             static_cast<int32_t>(heightPx));
-    slot->busy = true;
-    wl_surface_commit(state.surface);
-    wl_display_flush(state.display);
+    if (state.panelV1Visible && state.panelV1Surface != nullptr) {
+        state.panelV1Visible = false;
+        unmapSurface(state.display, state.panelV1Surface);
+    }
+    // Destroy layer-shell dock cleanly if switching back to caret popup (wlroots 0.20).
+    if (state.surface != nullptr || state.layerSurface != nullptr) {
+        destroyLayerObjects(state);
+        wl_display_flush(state.display);
+    }
+    if (state.popupSurface == nullptr || state.popupRole == nullptr ||
+        state.popupImProxy != imProxy) {
+        destroyPopupObjects(state);
+        state.popupSurface = wl_compositor_create_surface(state.compositor);
+        if (state.popupSurface == nullptr) {
+            return false;
+        }
+        state.popupRole =
+            im_popup::getInputPopupSurface(imProxy, state.popupSurface);
+        if (state.popupRole == nullptr) {
+            wl_surface_destroy(state.popupSurface);
+            state.popupSurface = nullptr;
+            return false;
+        }
+        wl_proxy_add_listener(
+            state.popupRole,
+            reinterpret_cast<void (**)(void)>(
+                const_cast<im_popup::PopupListener*>(&kPopupListener)),
+            &state);
+        state.popupImProxy = imProxy;
+    }
+    int32_t bufScale = 1;
+    uint32_t sw = 0, sh = 0;
+    computeSurfaceScale(widthPx, heightPx, logicalW, logicalH, bufScale, sw, sh);
+    applyInputRegion(state.compositor, state.popupSurface, placement);
+    state.lastPopupPlacement = placement;
+    if (!commitPixelsToSurface(state, state.popupSurface, pixels, widthPx,
+                               heightPx, bufScale)) {
+        return false;
+    }
+    state.popupVisible = true;
+    return true;
+}
+
+bool presentCuiWayland(CuiWaylandState& state, const uint8_t* pixels,
+                       uint32_t widthPx, uint32_t heightPx, uint32_t logicalW,
+                       uint32_t logicalH, const CuiPlacement& placement) {
+    if (state.display == nullptr || state.compositor == nullptr ||
+        state.shm == nullptr || state.layerShell == nullptr ||
+        pixels == nullptr || widthPx == 0 || heightPx == 0 || logicalW == 0 ||
+        logicalH == 0) {
+        return false;
+    }
+    if (wl_display_get_error(state.display) != 0) {
+        return false;
+    }
+    if (state.panelV1Visible && state.panelV1Surface != nullptr) {
+        state.panelV1Visible = false;
+        unmapSurface(state.display, state.panelV1Surface);
+    }
+    if (state.popupSurface != nullptr || state.popupRole != nullptr) {
+        destroyPopupObjects(state);
+        wl_display_flush(state.display);
+    }
+    int32_t bufScale = 1;
+    uint32_t surfaceW = 0, surfaceH = 0;
+    computeSurfaceScale(widthPx, heightPx, logicalW, logicalH, bufScale,
+                        surfaceW, surfaceH);
+    if (!ensureLayerSurfaceAsync(state, surfaceW, surfaceH, placement)) {
+        return false;
+    }
+    if (!state.configured) {
+        // Stash frame until `onLayerConfigure` fires asynchronously (0 roundtrip!).
+        const size_t nbytes = static_cast<size_t>(widthPx) * heightPx * 4u;
+        state.pendingLayer.pixels.assign(pixels, pixels + nbytes);
+        state.pendingLayer.widthPx = widthPx;
+        state.pendingLayer.heightPx = heightPx;
+        state.pendingLayer.logicalW = logicalW;
+        state.pendingLayer.logicalH = logicalH;
+        state.pendingLayer.placement = placement;
+        state.pendingLayer.valid = true;
+        state.visible = true;
+        return true;
+    }
+    state.pendingLayer.valid = false;
+    if (!commitPixelsToSurface(state, state.surface, pixels, widthPx, heightPx,
+                               bufScale)) {
+        return false;
+    }
     state.visible = true;
     return true;
 }
 
 void hideCuiWayland(CuiWaylandState& state) {
-    state.visible = false;
-    state.configured = false;
     state.pointerInside = false;
-    state.lastLogicalW = 0;
-    state.lastLogicalH = 0;
-    if (state.layerSurface != nullptr) {
-        layer_shell::destroySurface(state.layerSurface);
-        state.layerSurface = nullptr;
+    state.pendingLayer.valid = false;
+    if (state.panelV1Visible && state.panelV1Surface != nullptr) {
+        state.panelV1Visible = false;
+        unmapSurface(state.display, state.panelV1Surface);
     }
-    if (state.surface != nullptr) {
-        wl_surface_destroy(state.surface);
-        state.surface = nullptr;
+    // On wlroots 0.20 `popup_surface_surface_role_commit` does NOT call
+    // `wlr_surface_unmap` on null buffer while `im->active == true`, so destroy
+    // `v2` popup objects cleanly (0 roundtrip, recreated atomically on show).
+    if (state.popupSurface != nullptr || state.popupRole != nullptr) {
+        destroyPopupObjects(state);
+        if (state.display != nullptr) {
+            wl_display_flush(state.display);
+        }
     }
-    if (state.display != nullptr) {
-        wl_display_flush(state.display);
+    if (state.surface != nullptr || state.layerSurface != nullptr) {
+        destroyLayerObjects(state);
+        if (state.display != nullptr) {
+            wl_display_flush(state.display);
+        }
     }
 }
 
 void destroyCuiWayland(CuiWaylandState& st) {
-    hideCuiWayland(st);
+    destroyPanelV1Objects(st);
+    destroyPopupObjects(st);
+    destroyLayerObjects(st);
+    st.pointerInside = false;
     wayland_shm::releaseSlot(st.slots[0]);
     wayland_shm::releaseSlot(st.slots[1]);
     if (st.pointer) { wl_pointer_destroy(st.pointer); st.pointer = nullptr; }
     if (st.seat) { wl_seat_destroy(st.seat); st.seat = nullptr; }
     if (st.output) { wl_output_destroy(st.output); st.output = nullptr; }
+    if (st.inputPanelV1) { im_popup::destroyProxyLocal(st.inputPanelV1); st.inputPanelV1 = nullptr; }
     if (st.layerShell) { layer_shell::destroyShell(st.layerShell); st.layerShell = nullptr; }
     if (st.shm) { wl_shm_destroy(st.shm); st.shm = nullptr; }
     if (st.compositor) { wl_compositor_destroy(st.compositor); st.compositor = nullptr; }
     if (st.registry) { wl_registry_destroy(st.registry); st.registry = nullptr; }
-    if (st.display) { wl_display_disconnect(st.display); st.display = nullptr; }
+    if (st.display != nullptr) {
+        if (st.borrowedDisplay) {
+            wl_display_flush(st.display);
+        } else {
+            wl_display_disconnect(st.display);
+        }
+        st.display = nullptr;
+    }
+    st.borrowedDisplay = false;
 }
 
 } // namespace ior

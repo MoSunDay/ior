@@ -6,6 +6,7 @@
 //! [`crate::text_fallback`] if `libpangocairo-1.0.so.0` is absent.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_double, c_int, c_void, CString};
 use std::ptr;
 use std::sync::OnceLock;
@@ -162,19 +163,76 @@ fn font_family_cstring(mono_digits: bool) -> CString {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FontKey {
+    weight: u8,
+    size_q: u16,
+    mono: bool,
+}
+
+struct FontDescCache {
+    map: HashMap<FontKey, *mut c_void>,
+}
+
+impl Drop for FontDescCache {
+    fn drop(&mut self) {
+        if let Some(a) = api() {
+            for (_, desc) in self.map.drain() {
+                if !desc.is_null() {
+                    unsafe { (a.pango_font_description_free)(desc) };
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static FONT_CACHE: RefCell<FontDescCache> = RefCell::new(FontDescCache { map: HashMap::new() });
+}
+
+fn font_weight_code(w: FontWeight) -> u8 {
+    match w {
+        FontWeight::Regular => 0,
+        FontWeight::Medium => 1,
+        FontWeight::SemiBold => 2,
+        FontWeight::Bold => 3,
+    }
+}
+
+unsafe fn cached_font_desc(a: &PangoCairoApi, style: TextStyle) -> *mut c_void {
+    let key = FontKey {
+        weight: font_weight_code(style.weight),
+        size_q: (style.size_px.clamp(6.0, 72.0) * 10.0).round() as u16,
+        mono: style.mono_digits,
+    };
+    FONT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(&ptr) = cache.map.get(&key) {
+            return ptr;
+        }
+        let fam = font_family_cstring(style.mono_digits);
+        let desc = (a.pango_font_description_from_string)(fam.as_ptr());
+        if !desc.is_null() {
+            (a.pango_font_description_set_weight)(desc, pango_weight(style.weight));
+            (a.pango_font_description_set_absolute_size)(
+                desc,
+                f64::from(style.size_px) * PANGO_SCALE,
+            );
+            cache.map.insert(key, desc);
+        }
+        desc
+    })
+}
+
 unsafe fn configure_layout(
     a: &PangoCairoApi,
     layout: *mut c_void,
     text: &str,
     style: TextStyle,
 ) -> TextSize {
-    let fam = font_family_cstring(style.mono_digits);
-    let desc = (a.pango_font_description_from_string)(fam.as_ptr());
+    let desc = cached_font_desc(a, style);
     if !desc.is_null() {
-        (a.pango_font_description_set_weight)(desc, pango_weight(style.weight));
-        (a.pango_font_description_set_absolute_size)(desc, f64::from(style.size_px) * PANGO_SCALE);
         (a.pango_layout_set_font_description)(layout, desc);
-        (a.pango_font_description_free)(desc);
     }
     let len = text.len().min(i32::MAX as usize) as c_int;
     (a.pango_layout_set_text)(layout, text.as_ptr() as *const c_char, len);

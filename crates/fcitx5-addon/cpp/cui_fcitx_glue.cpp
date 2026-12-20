@@ -1,14 +1,30 @@
 // Thin fcitx5 EventLoop + InputContext adapter for `ior::CuiOverlayState`.
 // Pure `struct` + free functions (0 `class`).
 #include "cui_fcitx_glue.h"
+#include "cui_im_popup.h"
 
+#include <fcitx-utils/signals.h>
+#include <fcitx/addoninstance.h>
+#include <fcitx/addonmanager.h>
+#include <fcitx/event.h>
 #include <fcitx/inputpanel.h>
 
 #include <algorithm>
 #include <cmath>
 
+namespace fcitx::wayland {
+struct ZwpInputMethodV2;
+} // namespace fcitx::wayland
+
 namespace ior {
 namespace {
+
+using WaylandCreatedSig =
+    std::unique_ptr<fcitx::HandlerTableEntry<CuiWlCreatedFn>>(CuiWlCreatedFn);
+using WaylandClosedSig =
+    std::unique_ptr<fcitx::HandlerTableEntry<CuiWlClosedFn>>(CuiWlClosedFn);
+using GetInputMethodV2Sig =
+    fcitx::wayland::ZwpInputMethodV2*(fcitx::InputContext*);
 
 void disarmAnimTimer(CuiFcitxHost& host) {
     if (host.animEvent != nullptr) {
@@ -17,28 +33,120 @@ void disarmAnimTimer(CuiFcitxHost& host) {
 }
 
 void syncAnimTimer(CuiFcitxHost& host);
+bool renderAndPresent(CuiFcitxHost& host, fcitx::InputContext* ic);
+
+CuiPointerCallbacks makePointerCallbacks(CuiFcitxHost& host) {
+    CuiPointerCallbacks cbs;
+    cbs.onMove = [&host](float x, float y) {
+        if (host.engine != nullptr &&
+            ior_cui_pointer_move(host.engine, x, y) != 0u) {
+            renderAndPresent(host, host.activeIc.get());
+        }
+    };
+    cbs.onLeave = [&host]() {
+        if (host.engine != nullptr &&
+            ior_cui_pointer_leave(host.engine) != 0u) {
+            renderAndPresent(host, host.activeIc.get());
+        }
+    };
+    cbs.onClick = [&host](float x, float y) {
+        if (host.engine == nullptr) {
+            return;
+        }
+        const uint32_t actions = ior_cui_pointer_click(host.engine, x, y);
+        if (actions != 0u && host.onActions) {
+            host.onActions(host.activeIc.get(), actions);
+        }
+    };
+    return cbs;
+}
+
+wl_proxy* lookupWaylandImV2Proxy(const CuiFcitxHost& host,
+                                 fcitx::InputContext* ic) {
+    if (host.instance == nullptr || ic == nullptr ||
+        ic->frontendName() != "wayland_v2") {
+        return nullptr;
+    }
+    auto* waylandim = host.instance->addonManager().addon("waylandim", false);
+    if (waylandim == nullptr) {
+        return nullptr;
+    }
+    auto* imv2 = waylandim->callWithSignature<GetInputMethodV2Sig>(
+        "WaylandIMModule::getInputMethodV2", ic);
+    constexpr size_t kDataOffset =
+        7u * sizeof(fcitx::Signal<void()>) + 2u * sizeof(void*);
+    return im_popup::extractRawInputMethodV2(imv2, kDataOffset);
+}
+
+bool isX11InputContext(const fcitx::InputContext* ic) {
+    if (ic == nullptr) {
+        return false;
+    }
+    if (const auto* fg = ic->focusGroup(); fg != nullptr) {
+        if (fg->display().rfind("x11:", 0) == 0) {
+            return true;
+        }
+    }
+    return ic->frontendName() == "xim";
+}
+
+bool hasValidCaretRect(const fcitx::InputContext* ic) {
+    if (ic == nullptr) {
+        return false;
+    }
+    const auto& r = ic->cursorRect();
+    return !r.isEmpty() || r.left() != 0 || r.top() != 0;
+}
 
 bool renderAndPresent(CuiFcitxHost& host, fcitx::InputContext* ic) {
     if (!cuiFcitxActive(host)) {
         return false;
     }
+
+    const bool voiceMode = ior_cui_is_voice_mode(host.engine) != 0u;
+    const bool voiceBottom =
+        ior_cui_voice_dock_mode(host.engine) == IOR_VOICE_DOCK_BOTTOM_CENTER;
+    const bool wantCaret = !voiceMode || !voiceBottom;
+    const bool hasCaret = hasValidCaretRect(ic);
+    const bool x11Ic = isX11InputContext(ic);
+
+    wl_proxy* imProxy =
+        (wantCaret && host.overlay.hasWayland)
+            ? lookupWaylandImV2Proxy(host, ic)
+            : nullptr;
+    const bool useWaylandPopup = (imProxy != nullptr);
+    const bool useWaylandPanelV1 =
+        !useWaylandPopup && wantCaret && host.overlay.hasWayland &&
+        host.overlay.wayland.inputPanelV1 != nullptr && ic != nullptr &&
+        ic->frontendName() == "wayland";
+    const bool useX11Caret =
+        !useWaylandPopup && !useWaylandPanelV1 && wantCaret &&
+        host.overlay.hasX11 &&
+        (x11Ic || (!host.overlay.hasWayland && hasCaret));
+
     int32_t screenW = 1920;
     int32_t screenH = 1080;
     double scale = 1.0;
-    cuiOverlayDisplayMetrics(host.overlay, screenW, screenH, scale);
-    if (ic != nullptr && ic->scaleFactor() > 0.5) {
-        scale = std::max(scale, ic->scaleFactor());
-    }
-    if (host.overlay.backend == CuiBackendKind::Wayland) {
-        scale = std::max(1.0, std::round(scale));
+    if (useX11Caret) {
+        cuiOverlayX11Metrics(host.overlay, screenW, screenH);
+        if (ic != nullptr && ic->scaleFactor() > 0.5) {
+            scale = std::clamp(std::round(ic->scaleFactor()), 1.0, 2.0);
+        } else {
+            scale = (screenW >= 2400) ? 2.0 : 1.0;
+        }
+    } else {
+        cuiOverlayDisplayMetrics(host.overlay, screenW, screenH, scale);
+        if (ic != nullptr && ic->scaleFactor() > 0.5) {
+            scale = std::max(scale, ic->scaleFactor());
+        }
+        if (host.overlay.hasWayland) {
+            scale = std::max(1.0, std::round(scale));
+        }
     }
 
     const uint64_t nowMs = cuiNowMs();
     const bool sysDark = detectLinuxSystemDark(host.overlay, nowMs);
-    uint32_t wPx = 0;
-    uint32_t hPx = 0;
-    uint32_t lw = 0;
-    uint32_t lh = 0;
+    uint32_t wPx = 0, hPx = 0, lw = 0, lh = 0;
     const uint8_t* pixels = ior_cui_render(host.engine, scale, sysDark ? 1u : 0u,
                                            nowMs, &wPx, &hPx, &lw, &lh);
     if (pixels == nullptr || wPx == 0 || hPx == 0 || lw == 0 || lh == 0) {
@@ -50,41 +158,60 @@ bool renderAndPresent(CuiFcitxHost& host, fcitx::InputContext* ic) {
     CuiAnchorInput anchor;
     anchor.screenW = screenW;
     anchor.screenH = screenH;
-    anchor.panelW = lw;
-    anchor.panelH = lh;
-    anchor.voiceMode = ior_cui_is_voice_mode(host.engine) != 0u;
-    anchor.voiceDockBottomCenter =
-        ior_cui_voice_dock_mode(host.engine) == IOR_VOICE_DOCK_BOTTOM_CENTER;
-    anchor.shadowPadX = ior_cui_shadow_pad_x() * uScale;
-    anchor.shadowPadTop = ior_cui_shadow_pad_top() * uScale;
-    anchor.shadowPadBottom = ior_cui_shadow_pad_bottom() * uScale;
+    anchor.voiceMode = voiceMode;
+    anchor.voiceDockBottomCenter = voiceBottom;
 
-    if (ic != nullptr) {
+    if (useX11Caret) {
+        const float pxRatio =
+            static_cast<float>(wPx) / static_cast<float>(std::max(1u, lw));
+        anchor.panelW = wPx;
+        anchor.panelH = hPx;
+        anchor.shadowPadX = ior_cui_shadow_pad_x() * uScale * pxRatio;
+        anchor.shadowPadTop = ior_cui_shadow_pad_top() * uScale * pxRatio;
+        anchor.shadowPadBottom = ior_cui_shadow_pad_bottom() * uScale * pxRatio;
+    } else {
+        anchor.panelW = lw;
+        anchor.panelH = lh;
+        anchor.shadowPadX = ior_cui_shadow_pad_x() * uScale;
+        anchor.shadowPadTop = ior_cui_shadow_pad_top() * uScale;
+        anchor.shadowPadBottom = ior_cui_shadow_pad_bottom() * uScale;
+    }
+
+    if (hasCaret) {
         const auto& r = ic->cursorRect();
-        if (!r.isEmpty() || r.left() != 0 || r.top() != 0) {
-            anchor.hasCaret = true;
-            anchor.caretX = r.left();
-            anchor.caretY = r.top();
-            anchor.caretW = r.width();
-            anchor.caretH = r.height();
-            // Fractional-scaled Wayland outputs report integer ceil(scale) via
-            // `wl_output::scale`; widen logical clamp bounds if caret exceeds it.
-            if (host.overlay.backend == CuiBackendKind::Wayland) {
-                if (anchor.caretX > anchor.screenW - 32) {
-                    anchor.screenW =
-                        std::max(anchor.screenW, host.overlay.wayland.outputW);
-                }
-                if (anchor.caretY > anchor.screenH - 32) {
-                    anchor.screenH =
-                        std::max(anchor.screenH, host.overlay.wayland.outputH);
-                }
+        anchor.hasCaret = true;
+        anchor.caretX = r.left();
+        anchor.caretY = r.top();
+        anchor.caretW = r.width();
+        anchor.caretH = r.height();
+        if (!useX11Caret && host.overlay.hasWayland) {
+            if (anchor.caretX > anchor.screenW - 32) {
+                anchor.screenW =
+                    std::max(anchor.screenW, host.overlay.wayland.outputW);
+            }
+            if (anchor.caretY > anchor.screenH - 32) {
+                anchor.screenH =
+                    std::max(anchor.screenH, host.overlay.wayland.outputH);
             }
         }
     }
 
     const CuiPlacement placement = computeCuiOverlayAnchor(anchor);
-    const bool ok =
-        presentCuiOverlay(host.overlay, pixels, wPx, hPx, lw, lh, placement);
+    bool ok = false;
+    if (useWaylandPopup) {
+        ok = presentCuiOverlayPopup(host.overlay, imProxy, pixels, wPx, hPx, lw,
+                                    lh, placement);
+    } else if (useWaylandPanelV1) {
+        ok = presentCuiOverlayPanelV1(host.overlay, pixels, wPx, hPx, lw, lh,
+                                      placement);
+    } else if (useX11Caret) {
+        ok = presentCuiOverlayX11(host.overlay, pixels, wPx, hPx, lw, lh,
+                                  placement);
+    }
+    if (!ok) {
+        ok = presentCuiOverlay(host.overlay, pixels, wPx, hPx, lw, lh,
+                               placement);
+    }
     if (ok) {
         syncAnimTimer(host);
     } else {
@@ -114,23 +241,32 @@ void syncAnimTimer(CuiFcitxHost& host) {
                 renderAndPresent(host, host.activeIc.get());
                 const uint32_t curFps =
                     std::clamp(ior_cui_animation_fps(host.engine), 15u, 120u);
-                source->setNextInterval(1'000'000u / curFps);
-                source->setEnabled(host.overlay.visible &&
-                                   ior_cui_needs_animation(host.engine) != 0u);
+                if (host.overlay.visible &&
+                    ior_cui_needs_animation(host.engine) != 0u) {
+                    // Use `setOneShot()` with monotonic `now + interval` so a
+                    // slow frame can NEVER spin `SD_EVENT_ON` and starve I/O.
+                    source->setTime(fcitx::now(CLOCK_MONOTONIC) +
+                                    1'000'000u / curFps);
+                    source->setOneShot();
+                } else {
+                    source->setEnabled(false);
+                }
                 return true;
             });
     } else if (!host.animEvent->isEnabled()) {
         host.animEvent->setTime(fcitx::now(CLOCK_MONOTONIC) + intervalUsec);
-        host.animEvent->setEnabled(true);
+        host.animEvent->setOneShot();
     }
 }
 
 } // namespace
 
 bool initCuiFcitxHost(
-    CuiFcitxHost& host, IorEngineC* engine, fcitx::EventLoop* loop,
+    CuiFcitxHost& host, fcitx::Instance* instance, IorEngineC* engine,
+    fcitx::EventLoop* loop,
     std::function<void(fcitx::InputContext*, uint32_t)> onActions) {
     destroyCuiFcitxHost(host);
+    host.instance = instance;
     host.engine = engine;
     host.loop = loop;
     host.onActions = std::move(onActions);
@@ -138,52 +274,93 @@ bool initCuiFcitxHost(
         return false;
     }
 
-    CuiPointerCallbacks cbs;
-    cbs.onMove = [&host](float x, float y) {
-        if (host.engine != nullptr &&
-            ior_cui_pointer_move(host.engine, x, y) != 0u) {
-            renderAndPresent(host, host.activeIc.get());
+    // 1. Hook Fcitx5's own shared `wl_display*` (enables native
+    //    `zwp_input_popup_surface_v2` caret tracking & zero event-loop stall).
+    if (instance != nullptr) {
+        if (auto* wayland = instance->addonManager().addon("wayland", false)) {
+            host.wlCreatedEntry = wayland->callWithSignature<WaylandCreatedSig>(
+                "WaylandModule::addConnectionCreatedCallback",
+                CuiWlCreatedFn([&host](const std::string&, wl_display* dpy,
+                                       fcitx::FocusGroup*) {
+                    if (dpy != nullptr && host.sharedWlDisplay == nullptr) {
+                        if (attachCuiOverlayWaylandShared(
+                                host.overlay, dpy, makePointerCallbacks(host))) {
+                            host.sharedWlDisplay = dpy;
+                        }
+                    }
+                }));
+            host.wlClosedEntry = wayland->callWithSignature<WaylandClosedSig>(
+                "WaylandModule::addConnectionClosedCallback",
+                CuiWlClosedFn([&host](const std::string&, wl_display* dpy) {
+                    if (host.sharedWlDisplay == dpy) {
+                        disarmAnimTimer(host);
+                        detachCuiOverlayWayland(host.overlay);
+                        host.sharedWlDisplay = nullptr;
+                    }
+                }));
         }
-    };
-    cbs.onLeave = [&host]() {
-        if (host.engine != nullptr &&
-            ior_cui_pointer_leave(host.engine) != 0u) {
-            renderAndPresent(host, host.activeIc.get());
-        }
-    };
-    cbs.onClick = [&host](float x, float y) {
-        if (host.engine == nullptr) {
-            return;
-        }
-        const uint32_t actions = ior_cui_pointer_click(host.engine, x, y);
-        if (actions != 0u && host.onActions) {
-            host.onActions(host.activeIc.get(), actions);
-        }
-    };
-
-    if (!initCuiOverlay(host.overlay, std::move(cbs))) {
-        return false;
-    }
-    const int fd = cuiOverlayFd(host.overlay);
-    if (loop != nullptr && fd >= 0) {
-        host.ioEvent = loop->addIOEvent(
-            fd, fcitx::IOEventFlag::In,
-            [&host](fcitx::EventSourceIO*, int, fcitx::IOEventFlags) {
-                if (!dispatchCuiOverlay(host.overlay)) {
-                    disarmAnimTimer(host);
-                    host.ioEvent.reset();
-                    destroyCuiOverlay(host.overlay);
-                    return false;
+        // Keep X11/XWayland and dbus/ibus caret overlays glued to cursor updates.
+        host.cursorEntry = instance->watchEvent(
+            fcitx::EventType::InputContextCursorRectChanged,
+            fcitx::EventWatcherPhase::PostInputMethod,
+            [&host](fcitx::Event& ev) {
+                if (!host.overlay.visible) {
+                    return;
                 }
-                return true;
+                auto& icEv = static_cast<fcitx::InputContextEvent&>(ev);
+                auto* ic = icEv.inputContext();
+                if (ic != nullptr && ic == host.activeIc.get() &&
+                    ic->frontendName() != "wayland_v2" &&
+                    ic->frontendName() != "wayland") {
+                    renderAndPresent(host, ic);
+                }
             });
     }
-    return true;
+
+    // 2. Also initialize X11/XCB ARGB32 in parallel for X11/XWayland apps.
+    if (initCuiOverlayX11(host.overlay, makePointerCallbacks(host))) {
+        const int xfd = cuiOverlayX11Fd(host.overlay);
+        if (loop != nullptr && xfd >= 0) {
+            host.x11IoEvent = loop->addIOEvent(
+                xfd, fcitx::IOEventFlag::In,
+                [&host](fcitx::EventSourceIO*, int, fcitx::IOEventFlags) {
+                    if (!dispatchCuiOverlayX11(host.overlay)) {
+                        host.x11IoEvent.reset();
+                        return false;
+                    }
+                    return true;
+                });
+        }
+    }
+
+    // 3. Fallback standalone Wayland connect only if Fcitx5 has no wayland addon.
+    if (!host.overlay.hasWayland && host.wlCreatedEntry == nullptr) {
+        if (initCuiWayland(host.overlay.wayland, makePointerCallbacks(host))) {
+            host.overlay.hasWayland = true;
+            host.overlay.backend = CuiBackendKind::Wayland;
+            const int wfd = cuiWaylandFd(host.overlay.wayland);
+            if (loop != nullptr && wfd >= 0) {
+                host.wlIoEvent = loop->addIOEvent(
+                    wfd, fcitx::IOEventFlag::In,
+                    [&host](fcitx::EventSourceIO*, int, fcitx::IOEventFlags) {
+                        if (!dispatchCuiWayland(host.overlay.wayland)) {
+                            disarmAnimTimer(host);
+                            host.wlIoEvent.reset();
+                            detachCuiOverlayWayland(host.overlay);
+                            return false;
+                        }
+                        return true;
+                    });
+            }
+        }
+    }
+
+    return host.overlay.hasWayland || host.overlay.hasX11;
 }
 
 bool cuiFcitxActive(const CuiFcitxHost& host) {
     return host.engine != nullptr &&
-           host.overlay.backend != CuiBackendKind::None &&
+           (host.overlay.hasWayland || host.overlay.hasX11) &&
            ior_cui_is_enabled(host.engine) != 0u;
 }
 
@@ -195,8 +372,6 @@ bool presentCuiForIc(CuiFcitxHost& host, fcitx::InputContext& ic) {
     if (!renderAndPresent(host, &ic)) {
         return false;
     }
-    // Suppress fcitx5 classicui ONLY after CUI presentation succeeds so any
-    // display failure seamlessly falls back to native classicui.
     if (!ic.inputPanel().empty()) {
         ic.inputPanel().reset();
         ic.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
@@ -216,9 +391,15 @@ void hideCuiFcitxHost(CuiFcitxHost& host) {
 void destroyCuiFcitxHost(CuiFcitxHost& host) {
     disarmAnimTimer(host);
     host.animEvent.reset();
-    host.ioEvent.reset();
+    host.wlIoEvent.reset();
+    host.x11IoEvent.reset();
+    host.cursorEntry.reset();
+    host.wlCreatedEntry.reset();
+    host.wlClosedEntry.reset();
+    host.sharedWlDisplay = nullptr;
     destroyCuiOverlay(host.overlay);
     host.activeIc.unwatch();
+    host.instance = nullptr;
     host.engine = nullptr;
     host.loop = nullptr;
 }

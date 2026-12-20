@@ -54,6 +54,10 @@ struct CuiX11Api {
                                uint32_t, const uint8_t*);
     int (*flush)(void*);
     XcbGenericEvent* (*poll_for_event)(void*);
+    XcbVoidCookie (*intern_atom)(void*, uint8_t, uint16_t, const char*);
+    XcbInternAtomReply* (*intern_atom_reply)(void*, XcbVoidCookie, void**);
+    XcbVoidCookie (*change_property)(void*, uint8_t, uint32_t, uint32_t,
+                                     uint32_t, uint8_t, uint32_t, const void*);
 };
 
 namespace {
@@ -83,6 +87,44 @@ bool loadX11Api(void* h, CuiX11Api& a) {
            loadSym(h, "xcb_put_image", a.put_image) &&
            loadSym(h, "xcb_flush", a.flush) &&
            loadSym(h, "xcb_poll_for_event", a.poll_for_event);
+}
+
+void loadOptionalAtomApi(void* h, CuiX11Api& a) {
+    loadSym(h, "xcb_intern_atom", a.intern_atom);
+    loadSym(h, "xcb_intern_atom_reply", a.intern_atom_reply);
+    loadSym(h, "xcb_change_property", a.change_property);
+}
+
+uint32_t internAtom(const CuiX11Api& a, void* conn, const char* name) {
+    if (!a.intern_atom || !a.intern_atom_reply || name == nullptr) {
+        return 0;
+    }
+    const auto cookie = a.intern_atom(
+        conn, 0, static_cast<uint16_t>(std::strlen(name)), name);
+    XcbInternAtomReply* rep = a.intern_atom_reply(conn, cookie, nullptr);
+    if (rep == nullptr) {
+        return 0;
+    }
+    const uint32_t atom = rep->atom;
+    std::free(rep);
+    return atom;
+}
+
+void applyNoFocusHints(const CuiX11Api& a, void* conn, uint32_t window) {
+    if (!a.change_property) {
+        return;
+    }
+    // ICCCM WM_HINTS: InputHint (flag bit 0) = 0 -> never accept keyboard focus.
+    const uint32_t wmHints[9] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    a.change_property(conn, kXcbPropModeReplace, window, kXcbAtomWmHints,
+                      kXcbAtomWmHints, 32, 9, wmHints);
+    const uint32_t winType = internAtom(a, conn, "_NET_WM_WINDOW_TYPE");
+    const uint32_t popupType =
+        internAtom(a, conn, "_NET_WM_WINDOW_TYPE_POPUP_MENU");
+    if (winType != 0 && popupType != 0) {
+        a.change_property(conn, kXcbPropModeReplace, window, winType,
+                          kXcbAtomAtom, 32, 1, &popupType);
+    }
 }
 
 bool pickVisual32(const CuiX11Api& a, const XcbScreen* screen, uint32_t& visId,
@@ -124,6 +166,7 @@ bool initCuiX11(CuiX11State& st, CuiPointerCallbacks callbacks) {
         destroyCuiX11(st);
         return false;
     }
+    loadOptionalAtomApi(st.dlHandle, *st.api);
     int screenNum = 0;
     st.conn = st.api->connect(disp, &screenNum);
     if (st.conn == nullptr || st.api->connection_has_error(st.conn) != 0) {
@@ -156,6 +199,7 @@ bool initCuiX11(CuiX11State& st, CuiPointerCallbacks callbacks) {
         st.colormap};
     st.api->create_window(st.conn, st.depth, st.window, st.root, 0, 0, 1, 1, 0,
                           kXcbWindowClassInputOutput, st.visualId, mask, vals);
+    applyNoFocusHints(*st.api, st.conn, st.window);
     st.gc = st.api->generate_id(st.conn);
     st.api->create_gc(st.conn, st.gc, st.window, 0, nullptr);
     st.api->flush(st.conn);

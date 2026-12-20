@@ -167,6 +167,10 @@ pub fn stroke_rounded_rect_vgrad(
     );
     let (top_y, inv_h) = (r.y * s, 1.0 / (r.h * s).max(1.0));
     let (x0, y0, x1, y1) = phys_bounds(canvas, r, stroke_width + 1.5);
+    // Skip empty interior columns on middle rows (cuts stroke work by ~90%).
+    let skip_inner_y = hy - rp - half_w - 2.0;
+    let skip_x0 = (cx - (hx - half_w - 2.0)).ceil().max(x0 as f32) as u32;
+    let skip_x1 = (cx + (hx - half_w - 2.0)).floor().min(x1 as f32) as u32;
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
         let row_color = lerp_color(top, bottom, ((fy - top_y) * inv_h).clamp(0.0, 1.0));
@@ -174,12 +178,19 @@ pub fn stroke_rounded_rect_vgrad(
             continue;
         }
         let dy = fy - cy;
-        for px in x0..x1 {
+        let mid_row = dy.abs() < skip_inner_y && skip_x1 > skip_x0;
+        let mut px = x0;
+        while px < x1 {
+            if mid_row && px == skip_x0 {
+                px = skip_x1;
+                continue;
+            }
             let d = sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp).abs() - half_w;
             let cov = sdf_cov(d);
             if cov > 0.0002 {
                 blend_px(canvas, px, py, row_color, cov);
             }
+            px += 1;
         }
     }
 }
@@ -209,9 +220,24 @@ pub fn draw_drop_shadow(
     let sigma = (blur * 0.52 * s).max(0.75);
     let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
     let (x0, y0, x1, y1) = phys_bounds(canvas, shifted, blur * 1.45);
+    // Flat interior of the caster box: skip `sd_rounded_box` + `exp` where the
+    // shadow sits cleanly behind the near-opaque card body.
+    let card_cx = (r.x + r.w * 0.5) * s;
+    let card_cy = (r.y + r.h * 0.5) * s;
+    let card_in_x = (r.w * 0.5 * s - rp - 1.5).max(0.0);
+    let card_in_y = (r.h * 0.5 * s - rp - 1.5).max(0.0);
+    let skip_x0 = (card_cx - card_in_x).ceil().max(x0 as f32) as u32;
+    let skip_x1 = (card_cx + card_in_x).floor().min(x1 as f32) as u32;
     for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
-        for px in x0..x1 {
+        let fy = py as f32 + 0.5;
+        let dy = fy - cy;
+        let inside_card_y = (fy - card_cy).abs() < card_in_y && skip_x1 > skip_x0;
+        let mut px = x0;
+        while px < x1 {
+            if inside_card_y && px == skip_x0 {
+                px = skip_x1;
+                continue;
+            }
             let d = sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp);
             let falloff = if d <= 0.0 {
                 0.85
@@ -221,6 +247,7 @@ pub fn draw_drop_shadow(
             if falloff > 0.003 {
                 blend_px(canvas, px, py, color, falloff);
             }
+            px += 1;
         }
     }
 }

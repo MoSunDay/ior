@@ -38,8 +38,20 @@ pub struct RenderedDims {
     pub logical_h: u32,
 }
 
-/// Initializes a clean idle [`CuiSessionState`].
+/// Initializes a clean idle [`CuiSessionState`] and warms up fontconfig/Pango
+/// off the keystroke hot path so the very first typed character never stalls.
 pub fn new_cui_state() -> CuiSessionState {
+    let white = ior_cui::color::rgb8(255, 255, 255);
+    for (sz, wt, mono) in [
+        (15.0, ior_cui::text::FontWeight::Regular, false),
+        (15.0, ior_cui::text::FontWeight::Medium, false),
+        (15.0, ior_cui::text::FontWeight::SemiBold, false),
+        (11.5, ior_cui::text::FontWeight::SemiBold, true),
+    ] {
+        let mut st = ior_cui::text::text_style(sz, wt, white);
+        st.mono_digits = mono;
+        let _ = ior_cui::text::measure_line("你好a1", st);
+    }
     CuiSessionState {
         canvas: new_canvas(1, 1, 1.0),
         bytes_buf: Vec::new(),

@@ -102,12 +102,25 @@ fn fill_liquid_glass_body(
     let grain_amp = if dark { 0.015 } else { 0.008 };
     let bounce_strength = if dark { 0.11 } else { 0.06 };
     let (x0, y0, x1, y1) = phys_bounds(canvas, r, 1.5);
+    let col_n = (x1.saturating_sub(x0)) as usize;
+    if col_n == 0 {
+        return;
+    }
+    let mut sin_x = Vec::with_capacity(col_n);
+    for px in x0..x1 {
+        let tx = ((px as f32 + 0.5 - left_x) * inv_w).clamp(0.0, 1.0);
+        sin_x.push((tx * std::f32::consts::PI).sin());
+    }
+    let inner_x0 = (cx - (hx - rp - 1.5).max(0.0)).ceil().max(x0 as f32) as u32;
+    let inner_x1 = (cx + (hx - rp - 1.5).max(0.0)).floor().min(x1 as f32) as u32;
+    let inner_y = (hy - rp - 1.5).max(0.0);
 
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
         let ty = ((fy - top_y) * inv_h).clamp(0.0, 1.0);
         let base_row = lerp_color(style.fill_top, style.fill_bottom, ty);
         let dy = fy - cy;
+        let flat_row = dy.abs() < inner_y;
         let top_sheen_t = if ty < 0.44 {
             (1.0 - ty / 0.44).powi(2) * style.sheen_top.a
         } else {
@@ -120,29 +133,29 @@ fn fill_liquid_glass_body(
         };
 
         for px in x0..x1 {
-            let fx = px as f32 + 0.5;
-            let cov = sdf_cov(sd_rounded_box(fx - cx, dy, hx, hy, rp));
+            let cov = if flat_row && px >= inner_x0 && px < inner_x1 {
+                1.0
+            } else {
+                sdf_cov(sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp))
+            };
             if cov <= 0.0002 {
                 continue;
             }
-            let tx = ((fx - left_x) * inv_w).clamp(0.0, 1.0);
-            // Gentle curved dome highlight strongest near horizontal center.
-            let arch = 0.65 + 0.35 * (tx * std::f32::consts::PI).sin();
+            let sx = sin_x[(px - x0) as usize];
             let mut col = base_row;
             if top_sheen_t > 0.0005 {
                 let sc = Color {
                     a: col.a,
                     ..style.sheen_top
                 };
-                col = lerp_color(col, sc, top_sheen_t * arch);
+                col = lerp_color(col, sc, top_sheen_t * (0.65 + 0.35 * sx));
             }
             if bot_bounce_t > 0.0005 {
-                let b_arch = 0.45 + 0.55 * (tx * std::f32::consts::PI).sin();
                 let bc = Color {
                     a: col.a,
                     ..bounce_tint
                 };
-                col = lerp_color(col, bc, bot_bounce_t * b_arch);
+                col = lerp_color(col, bc, bot_bounce_t * (0.45 + 0.55 * sx));
             }
             let g = micro_frost_noise(px, py) * grain_amp;
             col.r = (col.r + g).clamp(0.0, 1.0);
@@ -178,6 +191,18 @@ fn draw_inner_caustic_rim(
     let top_alpha = if dark { 0.24 } else { 0.65 };
     let bot_alpha = if dark { 0.14 } else { 0.18 };
     let (x0, y0, x1, y1) = phys_bounds(canvas, inner, 1.5);
+    let col_n = (x1.saturating_sub(x0)) as usize;
+    if col_n == 0 {
+        return;
+    }
+    let mut arch_x = Vec::with_capacity(col_n);
+    for px in x0..x1 {
+        let tx = ((px as f32 + 0.5 - left_x) * inv_w).clamp(0.0, 1.0);
+        arch_x.push((tx * std::f32::consts::PI).sin().powf(0.75));
+    }
+    let skip_inner_y = hy - rp - half_w - 2.0;
+    let skip_x0 = (cx - (hx - half_w - 2.0)).ceil().max(x0 as f32) as u32;
+    let skip_x1 = (cx + (hx - half_w - 2.0)).floor().min(x1 as f32) as u32;
 
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
@@ -186,24 +211,28 @@ fn draw_inner_caustic_rim(
             continue;
         }
         let dy = fy - cy;
-        for px in x0..x1 {
-            let fx = px as f32 + 0.5;
-            let d = sd_rounded_box(fx - cx, dy, hx, hy, rp).abs() - half_w;
-            let cov = sdf_cov(d);
-            if cov <= 0.001 {
+        let mid_row = dy.abs() < skip_inner_y && skip_x1 > skip_x0;
+        let mut px = x0;
+        while px < x1 {
+            if mid_row && px == skip_x0 {
+                px = skip_x1;
                 continue;
             }
-            let tx = ((fx - left_x) * inv_w).clamp(0.0, 1.0);
-            let arch = (tx * std::f32::consts::PI).sin().powf(0.75);
-            if ty <= 0.26 {
-                let fall = (1.0 - ty / 0.26).powi(2);
-                let col = rgba_f(1.0, 1.0, 1.0, top_alpha * fall * (0.35 + 0.65 * arch));
-                blend_px(canvas, px, py, col, cov);
-            } else {
-                let fall = ((ty - 0.78) / 0.22).powi(2);
-                let col = with_alpha(bounce_tint, bot_alpha * fall * (0.25 + 0.75 * arch));
-                blend_px(canvas, px, py, col, cov);
+            let d = sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp).abs() - half_w;
+            let cov = sdf_cov(d);
+            if cov > 0.001 {
+                let arch = arch_x[(px - x0) as usize];
+                if ty <= 0.26 {
+                    let fall = (1.0 - ty / 0.26).powi(2);
+                    let col = rgba_f(1.0, 1.0, 1.0, top_alpha * fall * (0.35 + 0.65 * arch));
+                    blend_px(canvas, px, py, col, cov);
+                } else {
+                    let fall = ((ty - 0.78) / 0.22).powi(2);
+                    let col = with_alpha(bounce_tint, bot_alpha * fall * (0.25 + 0.75 * arch));
+                    blend_px(canvas, px, py, col, cov);
+                }
             }
+            px += 1;
         }
     }
 }

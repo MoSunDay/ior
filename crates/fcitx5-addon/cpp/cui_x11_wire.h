@@ -83,6 +83,17 @@ struct XcbScreenIter {
 struct XcbVoidCookie {
     unsigned int sequence;
 };
+struct XcbInternAtomReply {
+    uint8_t response_type;
+    uint8_t pad0;
+    uint16_t sequence;
+    uint32_t length;
+    uint32_t atom;
+};
+
+constexpr uint8_t kXcbPropModeReplace = 0;
+constexpr uint32_t kXcbAtomAtom = 4;
+constexpr uint32_t kXcbAtomWmHints = 35;
 
 constexpr uint16_t kXcbWindowClassInputOutput = 1;
 constexpr uint8_t kXcbVisualTrueColor = 4;
