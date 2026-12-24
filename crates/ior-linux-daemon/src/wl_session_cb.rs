@@ -10,7 +10,7 @@ use crate::wl_im_v2;
 use crate::wl_proto::{
     self, wl_compositor_interface, wl_output_interface, wl_proxy_add_listener, wl_proxy_destroy,
     wl_seat_interface, wl_shm_interface, WlCallbackListener, WlOutputListener, WlProxy,
-    WlRegistryListener, WL_OUTPUT_MODE_CURRENT,
+    WlRegistryListener, WlSeatListener, WL_OUTPUT_MODE_CURRENT,
 };
 use crate::wl_session::{
     fallback_v2_to_v1, flush_display, negotiate_im_mode, WlImMode, WlOutputInfo, WlSession,
@@ -31,6 +31,11 @@ static OUTPUT_LISTENER: WlOutputListener = WlOutputListener {
     mode: on_output_mode,
     done: on_output_done,
     scale: on_output_scale,
+};
+
+static SESSION_SEAT_LISTENER: WlSeatListener = WlSeatListener {
+    capabilities: on_seat_capabilities,
+    name: on_seat_name,
 };
 
 extern "C" fn on_registry_global(
@@ -59,8 +64,15 @@ extern "C" fn on_registry_global(
                     wl_proto::registry_bind(registry, name, &wl_shm_interface, version.min(1));
             }
             "wl_seat" if sess.globals.seat.is_null() => {
-                sess.globals.seat =
+                let seat =
                     wl_proto::registry_bind(registry, name, &wl_seat_interface, version.min(5));
+                if !seat.is_null() {
+                    let sl =
+                        (&SESSION_SEAT_LISTENER as *const WlSeatListener).cast::<*const c_void>();
+                    let _ = wl_proxy_add_listener(seat, sl, data);
+                    sess.globals.seat = seat;
+                    sess.metrics_dirty = true;
+                }
             }
             "wl_output" => {
                 let p =
@@ -75,6 +87,7 @@ extern "C" fn on_registry_global(
                         height: 0,
                         scale: 1,
                     });
+                    sess.metrics_dirty = true;
                 }
             }
             "zwp_input_panel_v1" => {
@@ -102,6 +115,7 @@ extern "C" fn on_registry_global(
 
 extern "C" fn on_registry_remove(data: *mut c_void, _: *mut WlProxy, name: u32) {
     let sess = unsafe { &mut *data.cast::<WlSession>() };
+    let before = sess.outputs.len();
     sess.outputs.retain(|o| {
         if o.global_name == name && !o.proxy.is_null() {
             unsafe { wl_proxy_destroy(o.proxy) };
@@ -110,6 +124,9 @@ extern "C" fn on_registry_remove(data: *mut c_void, _: *mut WlProxy, name: u32) 
             true
         }
     });
+    if sess.outputs.len() != before {
+        sess.metrics_dirty = true;
+    }
 }
 
 extern "C" fn on_bootstrap_sync_done(data: *mut c_void, cb: *mut WlProxy, _: u32) {
@@ -190,8 +207,11 @@ extern "C" fn on_output_mode(
     }
     let sess = unsafe { &mut *data.cast::<WlSession>() };
     if let Some(out) = sess.outputs.iter_mut().find(|o| o.proxy == proxy) {
-        out.width = w;
-        out.height = h;
+        if out.width != w || out.height != h {
+            out.width = w;
+            out.height = h;
+            sess.metrics_dirty = true;
+        }
     }
 }
 
@@ -200,6 +220,20 @@ extern "C" fn on_output_done(_: *mut c_void, _: *mut WlProxy) {}
 extern "C" fn on_output_scale(data: *mut c_void, proxy: *mut WlProxy, factor: i32) {
     let sess = unsafe { &mut *data.cast::<WlSession>() };
     if let Some(out) = sess.outputs.iter_mut().find(|o| o.proxy == proxy) {
-        out.scale = factor.max(1);
+        let next = factor.max(1);
+        if out.scale != next {
+            out.scale = next;
+            sess.metrics_dirty = true;
+        }
     }
 }
+
+extern "C" fn on_seat_capabilities(data: *mut c_void, _: *mut WlProxy, caps: u32) {
+    let sess = unsafe { &mut *data.cast::<WlSession>() };
+    if sess.globals.seat_caps != caps {
+        sess.globals.seat_caps = caps;
+        sess.metrics_dirty = true;
+    }
+}
+
+extern "C" fn on_seat_name(_: *mut c_void, _: *mut WlProxy, _: *const c_char) {}

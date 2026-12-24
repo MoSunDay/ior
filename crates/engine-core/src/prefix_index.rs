@@ -1,11 +1,11 @@
-//! Secondary lookup indexes (initials and apostrophe-free prefix) over a flat
-//! sorted [`crate::dict::Dictionary`] table.
+//! Secondary lookup indexes (initials and apostrophe-free prefix) over a
+//! zero-copy [`crate::dict_image::DictImage`].
 //!
 //! Both indexes concatenate their ASCII lookup strings into a single `Vec<u8>`
 //! arena and store compact `(arena_off, arena_len, slot_idx)` tuples (12 bytes
 //! per key, zero per-key heap allocations).
 
-use crate::dict::KeySlot;
+use crate::dict_image::DictImage;
 
 /// Arena-backed initials index (`ni'hao` -> `nh`) sorted by `(initials, key)`.
 #[derive(Debug, Clone, Default)]
@@ -28,18 +28,13 @@ fn arena_slice(buf: &[u8], off: u32, len: u16) -> &str {
     std::str::from_utf8(&buf[start..end]).unwrap_or("")
 }
 
-fn slot_key(key_buf: &[u8], slot: KeySlot) -> &str {
-    let start = slot.key_off as usize;
-    let end = start + usize::from(slot.key_len);
-    std::str::from_utf8(&key_buf[start..end]).unwrap_or("")
-}
-
 /// Builds the initials index over all canonical dictionary slots.
-pub(crate) fn build_initials(key_buf: &[u8], slots: &[KeySlot]) -> InitialsIndex {
-    let mut buf = Vec::with_capacity(slots.len() * 4);
-    let mut rows = Vec::with_capacity(slots.len());
-    for (idx, &slot) in slots.iter().enumerate() {
-        let key = slot_key(key_buf, slot);
+pub(crate) fn build_initials(image: &DictImage) -> InitialsIndex {
+    let count = image.key_count();
+    let mut buf = Vec::with_capacity(count * 4);
+    let mut rows = Vec::with_capacity(count);
+    image.for_each_key(|idx, key_bytes, _| {
+        let key = std::str::from_utf8(key_bytes).unwrap_or("");
         let offset = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let before = buf.len();
         for syl in key.split('\'') {
@@ -50,11 +45,11 @@ pub(crate) fn build_initials(key_buf: &[u8], slots: &[KeySlot]) -> InitialsIndex
         }
         let len = u16::try_from(buf.len() - before).unwrap_or(u16::MAX);
         rows.push((offset, len, idx as u32));
-    }
+    });
     rows.sort_unstable_by(|a, b| {
         let a_init = &buf[a.0 as usize..a.0 as usize + usize::from(a.1)];
         let b_init = &buf[b.0 as usize..b.0 as usize + usize::from(b.1)];
-        // `slots` is already sorted by key, so slot index order == key order.
+        // `DictImage` keys are already sorted by key, so slot index order == key order.
         a_init.cmp(b_init).then_with(|| a.2.cmp(&b.2))
     });
     InitialsIndex { buf, rows }
@@ -62,25 +57,24 @@ pub(crate) fn build_initials(key_buf: &[u8], slots: &[KeySlot]) -> InitialsIndex
 
 /// Up to `limit` canonical keys whose initials string starts with `prefix`,
 /// returned in key lexicographic order.
-pub(crate) fn lookup_initials<'a>(
+pub(crate) fn lookup_initials(
     index: &InitialsIndex,
-    key_buf: &'a [u8],
-    slots: &[KeySlot],
+    image: &DictImage,
     prefix: &str,
     limit: usize,
-) -> Vec<&'a str> {
+) -> Vec<String> {
     if prefix.is_empty() || limit == 0 {
         return Vec::new();
     }
     let start = index
         .rows
         .partition_point(|&(off, len, _)| arena_slice(&index.buf, off, len) < prefix);
-    let mut keys: Vec<&'a str> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
     for &(off, len, slot_idx) in &index.rows[start..] {
         if !arena_slice(&index.buf, off, len).starts_with(prefix) {
             break;
         }
-        keys.push(slot_key(key_buf, slots[slot_idx as usize]));
+        keys.push(image.key_string(slot_idx as usize));
     }
     keys.sort_unstable();
     keys.truncate(limit);
@@ -88,17 +82,17 @@ pub(crate) fn lookup_initials<'a>(
 }
 
 /// Builds the apostrophe-free prefix index over all canonical dictionary slots.
-pub(crate) fn build_prefix(key_buf: &[u8], slots: &[KeySlot]) -> PrefixIndex {
-    let mut buf = Vec::with_capacity(key_buf.len());
-    let mut rows = Vec::with_capacity(slots.len());
-    for (idx, &slot) in slots.iter().enumerate() {
-        let key = slot_key(key_buf, slot);
+pub(crate) fn build_prefix(image: &DictImage) -> PrefixIndex {
+    let count = image.key_count();
+    let mut buf = Vec::with_capacity(count.saturating_mul(12));
+    let mut rows = Vec::with_capacity(count);
+    image.for_each_key(|idx, key, _| {
         let offset = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         let before = buf.len();
-        buf.extend(key.bytes().filter(|&b| b != b'\''));
+        buf.extend(key.iter().copied().filter(|&b| b != b'\''));
         let len = u16::try_from(buf.len() - before).unwrap_or(u16::MAX);
         rows.push((offset, len, idx as u32));
-    }
+    });
     rows.sort_unstable_by(|a, b| {
         let a_flat = &buf[a.0 as usize..a.0 as usize + usize::from(a.1)];
         let b_flat = &buf[b.0 as usize..b.0 as usize + usize::from(b.1)];
@@ -111,9 +105,7 @@ pub(crate) fn build_prefix(key_buf: &[u8], slots: &[KeySlot]) -> PrefixIndex {
 /// after separators are removed. One entry per key, deduped by hanzi.
 pub(crate) fn lookup_prefix(
     index: &PrefixIndex,
-    key_buf: &[u8],
-    slots: &[KeySlot],
-    values: &[(String, u32)],
+    image: &DictImage,
     prefix: &str,
     limit: usize,
 ) -> Vec<(String, String, u32)> {
@@ -127,21 +119,18 @@ pub(crate) fn lookup_prefix(
     let start = index
         .rows
         .partition_point(|&(off, len, _)| arena_slice(&index.buf, off, len) < flat.as_str());
-    let mut hits: Vec<(u32, &str, &str)> = Vec::new();
+    let mut hits: Vec<(u32, String, &str)> = Vec::new();
     for &(off, len, slot_idx) in &index.rows[start..] {
         if !arena_slice(&index.buf, off, len).starts_with(flat.as_str()) {
             break;
         }
-        let slot = slots[slot_idx as usize];
-        let v_start = slot.val_off as usize;
-        let v_end = v_start + slot.val_len as usize;
-        if let Some((hanzi, freq)) = values[v_start..v_end].first() {
-            hits.push((*freq, slot_key(key_buf, slot), hanzi.as_str()));
+        if let Some((key, hanzi, freq)) = image.key_and_top_entry(slot_idx as usize) {
+            hits.push((freq, key, hanzi));
         }
     }
     hits.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| a.1.cmp(b.1))
+            .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(b.2))
     });
     let mut out: Vec<(String, String, u32)> = Vec::new();
@@ -149,7 +138,7 @@ pub(crate) fn lookup_prefix(
         if out.iter().any(|(_, text, _)| text == hanzi) {
             continue;
         }
-        out.push((key.to_string(), hanzi.to_string(), freq));
+        out.push((key, hanzi.to_string(), freq));
         if out.len() == limit {
             break;
         }

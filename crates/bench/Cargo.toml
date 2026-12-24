@@ -13,4 +13,6 @@ path = "src/main.rs"
 [dependencies]
 dict-tools = { path = "../dict-tools" }
 engine-core = { path = "../engine-core" }
+ior-cui = { path = "../ior-cui" }
+ior-ffi = { path = "../ior-ffi" }
 llm = { path = "../llm" }

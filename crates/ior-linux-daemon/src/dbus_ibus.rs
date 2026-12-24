@@ -55,10 +55,7 @@ pub fn register_ibus_portal(bus: &mut DBusBus, st: &mut IbusPortalState) -> Resu
     dbus_ffi::enable_server_inbox(bus);
     let flags = DBUS_NAME_FLAG_ALLOW_REPLACEMENT | DBUS_NAME_FLAG_REPLACE_EXISTING;
     let _ = dbus_ffi::request_name(bus, IBUS_PORTAL_BUS_NAME, flags)?;
-    dbus_ffi::add_match(
-        bus,
-        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
-    )?;
+    dbus_ffi::ensure_name_owner_watch(bus)?;
     st.registered = true;
     Ok(())
 }

@@ -44,6 +44,7 @@ pub struct WlGlobals {
     pub compositor: *mut WlProxy,
     pub shm: *mut WlProxy,
     pub seat: *mut WlProxy,
+    pub seat_caps: u32,
     pub input_panel_v1: *mut WlProxy,
     pub layer_shell_v1: *mut WlProxy,
     pub im_v1_name: Option<u32>,
@@ -81,6 +82,7 @@ pub struct WlSession {
     pub active_ic: Option<IcId>,
     pub negotiated: bool,
     pub probe_only: bool,
+    pub metrics_dirty: bool,
 }
 
 impl Drop for WlSession {
@@ -122,6 +124,7 @@ pub fn new_mock_session(mode: WlImMode) -> Box<WlSession> {
         active_ic: None,
         negotiated: mode != WlImMode::None,
         probe_only: false,
+        metrics_dirty: true,
     })
 }
 
@@ -155,6 +158,7 @@ fn connect_wayland_inner(probe_only: bool) -> Result<Box<WlSession>, String> {
         active_ic: None,
         negotiated: false,
         probe_only,
+        metrics_dirty: true,
     });
     let data = (&mut *sess as *mut WlSession).cast::<c_void>();
     unsafe {
@@ -202,6 +206,17 @@ pub fn dispatch_wayland_fd(sess: &mut WlSession) -> bool {
         return true;
     }
     unsafe { wl_proto::dispatch_nonblocking(sess.display) }
+}
+
+/// Consumes `sess.metrics_dirty`, returning `true` only when `wl_output`
+/// geometry/scale or `wl_seat::capabilities` changed since the last sync.
+pub fn sync_metrics_if_dirty(sess: &mut WlSession) -> bool {
+    if sess.metrics_dirty {
+        sess.metrics_dirty = false;
+        true
+    } else {
+        false
+    }
 }
 
 /// Returns logical `(width, height, scale)` of the primary output (fallback 1920x1080@1).
@@ -266,6 +281,7 @@ fn empty_globals() -> WlGlobals {
         compositor: ptr::null_mut(),
         shm: ptr::null_mut(),
         seat: ptr::null_mut(),
+        seat_caps: 0,
         input_panel_v1: ptr::null_mut(),
         layer_shell_v1: ptr::null_mut(),
         im_v1_name: None,

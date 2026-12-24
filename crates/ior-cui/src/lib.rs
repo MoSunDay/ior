@@ -25,6 +25,7 @@ pub mod text;
 #[cfg(target_os = "macos")]
 pub mod text_coretext;
 pub mod text_fallback;
+pub mod text_glyph_cache;
 #[cfg(target_os = "linux")]
 pub mod text_pango;
 pub mod theme;

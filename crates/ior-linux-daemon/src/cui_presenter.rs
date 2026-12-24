@@ -14,7 +14,8 @@ use crate::controller_types::{
     has_valid_cursor_rect, ControllerEffect, CursorRect, DaemonController, FrontendKind, IcId,
 };
 use crate::cui_anchor::{self, CuiAnchorInput, DarkThemeCache};
-use crate::cui_wl::{self, CuiFrame, CuiPointerEvent, CuiWlState};
+use crate::cui_wl::{self, CuiFrame, CuiPixelSource, CuiPlacement, CuiPointerEvent, CuiWlState};
+use crate::cui_wl_shm;
 use crate::cui_x11::{self, CuiX11State, X11ScaleInput};
 use crate::wl_im_v2;
 use crate::wl_session::{self, WlSession};
@@ -40,6 +41,7 @@ pub struct CuiPresenter {
     pub wl_output_w: i32,
     pub wl_output_h: i32,
     pub wl_output_scale: i32,
+    pub last_presented: Option<(u64, CuiRouteTarget, usize, CuiPlacement)>,
 }
 
 impl Drop for CuiPresenter {
@@ -60,6 +62,7 @@ pub fn new_presenter() -> CuiPresenter {
         wl_output_w: 1920,
         wl_output_h: 1080,
         wl_output_scale: 1,
+        last_presented: None,
     }
 }
 
@@ -73,15 +76,18 @@ pub unsafe fn attach_wayland(pres: &mut CuiPresenter, sess: &WlSession) {
     }
     cui_wl::bind_from_session(&mut pres.wl, sess.display, &sess.globals);
     pres.has_wayland = true;
+    pres.last_presented = None;
     sync_output_metrics(pres, sess);
 }
 
 /// Attaches an optional X11/XWayland overlay backend.
 pub fn attach_x11(pres: &mut CuiPresenter, x11: Option<CuiX11State>) {
     pres.x11 = x11;
+    pres.last_presented = None;
 }
 
-/// Refreshes cached Wayland physical output dimensions and integer HiDPI scale.
+/// Refreshes cached Wayland physical output dimensions, integer HiDPI scale,
+/// and seat pointer attachment.
 pub fn sync_output_metrics(pres: &mut CuiPresenter, sess: &WlSession) {
     if let Some(out) = sess.outputs.first() {
         pres.wl_output_scale = out.scale.max(1);
@@ -92,6 +98,9 @@ pub fn sync_output_metrics(pres: &mut CuiPresenter, sess: &WlSession) {
         pres.wl_output_scale = sc.max(1);
         pres.wl_output_w = lw * pres.wl_output_scale;
         pres.wl_output_h = lh * pres.wl_output_scale;
+    }
+    if pres.has_wayland && !sess.globals.seat.is_null() {
+        unsafe { cui_wl::sync_seat_pointer(&mut pres.wl, sess.globals.seat_caps) };
     }
 }
 
@@ -134,22 +143,27 @@ pub fn present_for_ic(
     if route == CuiRouteTarget::None {
         pres.visible = false;
         pres.anim_interval_ms = None;
+        pres.last_presented = None;
         return empty_outcome();
     }
 
     let use_x11 = route == CuiRouteTarget::X11;
     let (screen_w, screen_h, scale) = compute_render_metrics(pres, use_x11, cursor.scale_factor);
-    let sys_dark = cui_anchor::detect_linux_system_dark(&mut pres.dark_cache, now_ms);
-    let dims = if use_x11 {
-        cui_bridge::render_frame_exact(&mut ctrl.engine, scale as f32, sys_dark, now_ms)
+    let sys_dark = if ctrl.engine.user_config.ui.theme == ior_config::UiTheme::Auto {
+        cui_anchor::detect_linux_system_dark(&mut pres.dark_cache, now_ms)
     } else {
-        cui_bridge::render_frame(&mut ctrl.engine, scale as f32, sys_dark, now_ms)
+        ctrl.engine.user_config.ui.theme == ior_config::UiTheme::Dark
+    };
+    let dims = if use_x11 {
+        cui_bridge::render_frame_exact_canvas(&mut ctrl.engine, scale as f32, sys_dark, now_ms)
+    } else {
+        cui_bridge::render_frame_canvas(&mut ctrl.engine, scale as f32, sys_dark, now_ms)
     };
     if dims.width_px == 0
         || dims.height_px == 0
         || dims.logical_w == 0
         || dims.logical_h == 0
-        || ctrl.engine.cui.bytes_buf.is_empty()
+        || ctrl.engine.cui.canvas.pixels.is_empty()
     {
         hide_presenter(pres, ctrl);
         return empty_outcome();
@@ -168,16 +182,47 @@ pub fn present_for_ic(
         screen_h,
     );
     let placement = cui_anchor::compute_cui_anchor(&anchor);
+    let present_key = (dims.generation, route, im_v2_proxy as usize, placement);
+    if pres.visible && dims.generation != 0 && pres.last_presented == Some(present_key) {
+        let next_anim_ms = if cui_bridge::needs_animation(&ctrl.engine) {
+            let fps = cui_bridge::animation_fps(&ctrl.engine).clamp(15, 120);
+            Some((1_000u64 / u64::from(fps)).max(8))
+        } else {
+            None
+        };
+        pres.anim_interval_ms = next_anim_ms;
+        return PresentOutcome {
+            presented: true,
+            route,
+            next_anim_ms,
+        };
+    }
+
     let frame = CuiFrame {
-        pixels: &ctrl.engine.cui.bytes_buf,
+        pixels: CuiPixelSource::CanvasU32 {
+            pixels: &ctrl.engine.cui.canvas.pixels,
+            width: ctrl.engine.cui.canvas.width,
+            height: ctrl.engine.cui.canvas.height,
+        },
         width_px: dims.width_px,
         height_px: dims.height_px,
         logical_w: dims.logical_w,
         logical_h: dims.logical_h,
+        dirty_rects: &dims.dirty_rects[..usize::from(dims.dirty_count)],
     };
 
     let (ok, actual_route) = dispatch_present(pres, route, im_v2_proxy, frame, placement);
     pres.visible = ok;
+    pres.last_presented = if ok && dims.generation != 0 {
+        Some((
+            dims.generation,
+            actual_route,
+            im_v2_proxy as usize,
+            placement,
+        ))
+    } else {
+        None
+    };
     let next_anim_ms = if ok && cui_bridge::needs_animation(&ctrl.engine) {
         let fps = cui_bridge::animation_fps(&ctrl.engine).clamp(15, 120);
         Some((1_000u64 / u64::from(fps)).max(8))
@@ -203,6 +248,23 @@ pub fn hide_presenter(pres: &mut CuiPresenter, ctrl: &mut DaemonController) {
     cui_bridge::hide_overlay(&mut ctrl.engine);
     pres.visible = false;
     pres.anim_interval_ms = None;
+    pres.last_presented = None;
+}
+
+/// Reclaims idle CUI heap buffers (`RenderCache`, `Canvas`, `bytes_buf`, text
+/// caches, X11 `last_frame`, and non-busy Wayland SHM slots) without touching
+/// any compositor-owned busy buffer. Returns reclaimed SHM slot count.
+pub fn reclaim_idle_memory(pres: &mut CuiPresenter, ctrl: &mut DaemonController) -> usize {
+    if !pres.visible {
+        cui_bridge::trim_idle_memory(&mut ctrl.engine);
+        if let Some(x11) = pres.x11.as_mut() {
+            if !x11.mapped {
+                x11.last_frame.clear();
+                x11.last_frame.shrink_to_fit();
+            }
+        }
+    }
+    cui_wl_shm::reclaim_idle_slots(&mut pres.wl.shm_buf)
 }
 
 /// Drains pointer hover/leave/click events from Wayland & X11 into `ctrl`.
@@ -236,6 +298,7 @@ pub fn destroy_presenter(pres: &mut CuiPresenter) {
     pres.has_wayland = false;
     pres.visible = false;
     pres.anim_interval_ms = None;
+    pres.last_presented = None;
 }
 
 fn empty_outcome() -> PresentOutcome {

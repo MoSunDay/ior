@@ -234,3 +234,28 @@ fn custom_dictionary_session_works() {
         ProcessResult::Committed("妈".to_string())
     );
 }
+
+#[test]
+fn candidate_cache_invalidates_on_fuzzy_user_dict_and_lexicon_changes() {
+    let dict = Dictionary::from_tsv("li\t里\t5\nni\t你\t9\n").expect("dict");
+    let mut s = new_session_with(EngineConfig::default(), dict);
+    for ch in "li".chars() {
+        process_key(&mut s, ch);
+    }
+    assert_eq!(session::current_page(&s)[0].text, "里");
+    assert_eq!(session::page_count(&s), 1);
+
+    // Enabling fuzzy rule directly on pub config must invalidate cache immediately.
+    s.config.fuzzy.n_l = true;
+    assert_eq!(session::current_page(&s)[0].text, "你");
+
+    // Direct user_dict::learn must invalidate cache immediately.
+    engine_core::user_dict::learn(&mut s.user_dict, "li", "离");
+    assert_eq!(session::current_page(&s)[0].text, "离");
+
+    // Direct lexicon::upsert must invalidate cache immediately.
+    let mut entry = engine_core::new_lexicon_entry("李", vec!["li".into()]);
+    entry.pinned = true;
+    engine_core::lexicon_upsert(&mut s.lexicon, entry).unwrap();
+    assert_eq!(session::current_page(&s)[0].text, "李");
+}

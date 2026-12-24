@@ -309,3 +309,84 @@ fn voice_hotkey_arms_and_disarms_voice_poll_timer_dynamically() {
     );
     assert!(!ctrl.voice_poll_armed);
 }
+
+#[test]
+fn focus_out_resets_preedit_and_disarms_active_voice_poll() {
+    let mut cfg = ior_config::Config::default();
+    cfg.voice.capture_command = "auto".to_string();
+    cfg.voice.live = false;
+    cfg.voice.asr.engine = ior_config::AsrEngineMode::Remote;
+    cfg.asr.endpoint = "http://127.0.0.1:1/v1/audio/transcriptions".to_string();
+    cfg.asr.model = "stub".to_string();
+    let tsv = "ni'hao\t你好\t1000\n";
+    let dict = Dictionary::from_tsv(tsv).expect("dict");
+    let engine = engine_state::new_engine_with_voice(
+        EngineConfig::default(),
+        dict,
+        None,
+        ior_engine::voice::settings::settings_from_config(&cfg),
+    );
+    let mut ctrl = controller::new_controller(engine);
+    ior_engine::voice::set_host_capture(&mut ctrl.engine.voice, true);
+    let ic1 = controller::register_ic(&mut ctrl, FrontendKind::WaylandV1, false, "foot");
+    let ic2 = controller::register_ic(&mut ctrl, FrontendKind::WaylandV1, false, "firefox");
+    controller::focus_in(&mut ctrl, ic1);
+
+    // 1) Compose partial pinyin on ic1, then focus_out -> preedit must be cleared,
+    //    so focusing ic2 never leaks ic1's stale composition.
+    controller::handle_key(&mut ctrl, ic1, b'n' as u32, 0, 49, false, false);
+    controller::handle_key(&mut ctrl, ic1, b'i' as u32, 0, 23, false, false);
+    assert_eq!(ctrl.panel_owner_ic, Some(ic1));
+    assert!(!ctrl.engine.session.raw.is_empty());
+
+    let out = controller::focus_out(&mut ctrl, ic1);
+    assert!(out.contains(&ControllerEffect::HideCui));
+    assert!(ctrl.engine.session.raw.is_empty());
+    assert_eq!(ctrl.panel_owner_ic, None);
+
+    // 2) Active voice recording on ic2 must also be reset & VoicePoll disarmed on focus_out.
+    controller::focus_in(&mut ctrl, ic2);
+    let start = controller::handle_key(
+        &mut ctrl,
+        ic2,
+        voice::hotkey::KEY_GRAVE,
+        voice::hotkey::MOD_CTRL,
+        41,
+        false,
+        false,
+    );
+    assert!(start.consumed);
+    assert!(ctrl.voice_poll_armed);
+
+    let out2 = controller::focus_out(&mut ctrl, ic2);
+    assert!(out2.contains(&ControllerEffect::HideCui));
+    assert!(out2.contains(&ControllerEffect::DisarmTimer {
+        kind: TimerKind::VoicePoll,
+    }));
+    assert!(!ctrl.voice_poll_armed);
+}
+
+#[test]
+fn page_next_and_page_prev_navigate_multi_page_candidates() {
+    let mut tsv = String::new();
+    for i in 0..12 {
+        tsv.push_str(&format!("ni\t字{i}\t{}\n", 1000 - i * 10));
+    }
+    let dict = Dictionary::from_tsv(&tsv).expect("dict");
+    let engine = engine_state::new_engine_with(EngineConfig::default(), dict);
+    let mut ctrl = controller::new_controller(engine);
+    let ic = controller::register_ic(&mut ctrl, FrontendKind::DbusFcitx, true, "wechat");
+    controller::focus_in(&mut ctrl, ic);
+
+    controller::handle_key(&mut ctrl, ic, b'n' as u32, 0, 49, false, false);
+    controller::handle_key(&mut ctrl, ic, b'i' as u32, 0, 23, false, false);
+    assert_eq!(ctrl.engine.session.page, 0);
+
+    let next = controller::page_next(&mut ctrl);
+    assert!(next.contains(&ControllerEffect::PresentCui { ic }));
+    assert_eq!(ctrl.engine.session.page, 1);
+
+    let prev = controller::page_prev(&mut ctrl);
+    assert!(prev.contains(&ControllerEffect::PresentCui { ic }));
+    assert_eq!(ctrl.engine.session.page, 0);
+}

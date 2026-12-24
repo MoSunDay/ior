@@ -44,11 +44,8 @@ fn main() {
             .unwrap_or_default()
     );
     for key in ["tian'qi", "jin'tian", "ni'hao", "zhong'guo", "de"] {
-        let hits = dict.lookup(key);
-        println!(
-            "{key}: {:?}",
-            hits.map(|v| v.iter().take(3).collect::<Vec<_>>())
-        );
+        let hits = dict.lookup_iter(key);
+        println!("{key}: {:?}", hits.map(|v| v.take(3).collect::<Vec<_>>()));
     }
     for (label, cfg, input) in [
         ("partial n", EngineConfig::default(), "n"),

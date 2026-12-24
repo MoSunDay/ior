@@ -9,7 +9,7 @@ use crate::model::CuiFrameInput;
 use crate::sdf::{fill_rounded_rect, stroke_rounded_rect_vgrad};
 use crate::siri_orb::draw_siri_orb;
 use crate::siri_wave::draw_siri_wave;
-use crate::text::{draw_line, text_style, FontWeight};
+use crate::text::{draw_line, text_style, with_text_frame, FontWeight};
 use crate::theme::{resolve_theme, siri_palette_for, ThemePalette};
 
 pub(crate) fn render_voice_full(
@@ -57,6 +57,7 @@ fn render_voice_static_with_theme(
     card_style.border_top = lerp_color(card_style.border_top, siri.c0, 0.28);
     draw_liquid_glass_card(canvas, scene.card, &card_style, theme.dark, siri.c0);
 
+    // Phase 1: all vector shells (glass card, badge, hint chips, subcards).
     fill_rounded_rect(canvas, scene.badge_rect, 12.0, siri.badge_bg);
     stroke_rounded_rect_vgrad(
         canvas,
@@ -66,18 +67,8 @@ fn render_voice_static_with_theme(
         siri.badge_border,
         with_alpha(siri.badge_border, 0.42),
     );
-    draw_line(
-        canvas,
-        scene.badge_pos.0,
-        scene.badge_pos.1,
-        &scene.badge,
-        text_style(13.0, FontWeight::SemiBold, siri.badge_fg),
-    );
-
-    let mut key_st = text_style(10.5, FontWeight::SemiBold, theme.text_primary);
-    key_st.mono_digits = true;
     for chip in &scene.chips {
-        if let Some((krect, ref ktext, kpos)) = chip.keycap {
+        if let Some((krect, _, _)) = chip.keycap {
             draw_mini_keycap(
                 canvas,
                 krect,
@@ -85,14 +76,6 @@ fn render_voice_static_with_theme(
                 theme.chip_border,
                 with_alpha(theme.chip_border, 0.35),
                 theme.dark,
-            );
-            draw_line(canvas, kpos.0, kpos.1, ktext, key_st);
-            draw_line(
-                canvas,
-                chip.text_pos.0,
-                chip.text_pos.1,
-                &chip.text,
-                text_style(11.0, FontWeight::Medium, theme.text_muted),
             );
         } else {
             fill_rounded_rect(canvas, chip.rect, 6.5, theme.chip_bg);
@@ -104,16 +87,8 @@ fn render_voice_static_with_theme(
                 theme.chip_border,
                 with_alpha(theme.chip_border, 0.35),
             );
-            draw_line(
-                canvas,
-                chip.text_pos.0,
-                chip.text_pos.1,
-                &chip.text,
-                text_style(11.0, FontWeight::Medium, theme.chip_fg),
-            );
         }
     }
-
     for blk in &scene.blocks {
         fill_rounded_rect(canvas, blk.card, 11.0, theme.subcard_bg);
         stroke_rounded_rect_vgrad(
@@ -124,37 +99,74 @@ fn render_voice_static_with_theme(
             theme.subcard_border,
             with_alpha(theme.subcard_border, 0.35),
         );
-        if !blk.label.is_empty() {
-            let label_fg = if scene.is_error {
-                theme.error_fg
-            } else {
-                siri.badge_fg
-            };
-            draw_line(
-                canvas,
-                blk.label_pos.0,
-                blk.label_pos.1,
-                &blk.label,
-                text_style(13.0, FontWeight::SemiBold, label_fg),
-            );
-        }
-        let body_fg = if scene.is_error {
-            theme.error_fg
-        } else if blk.primary {
-            theme.text_primary
-        } else {
-            theme.text_secondary
-        };
-        for (line, lx, ly) in &blk.lines {
-            draw_line(
-                canvas,
-                *lx,
-                *ly,
-                line,
-                text_style(14.0, FontWeight::Regular, body_fg),
-            );
-        }
     }
+
+    // Phase 2: single batched PangoCairo pass for badge, hints, and transcript lines.
+    with_text_frame(canvas, |canvas| {
+        draw_line(
+            canvas,
+            scene.badge_pos.0,
+            scene.badge_pos.1,
+            &scene.badge,
+            text_style(13.0, FontWeight::SemiBold, siri.badge_fg),
+        );
+
+        let mut key_st = text_style(10.5, FontWeight::SemiBold, theme.text_primary);
+        key_st.mono_digits = true;
+        for chip in &scene.chips {
+            if let Some((_, ref ktext, kpos)) = chip.keycap {
+                draw_line(canvas, kpos.0, kpos.1, ktext, key_st);
+                draw_line(
+                    canvas,
+                    chip.text_pos.0,
+                    chip.text_pos.1,
+                    &chip.text,
+                    text_style(11.0, FontWeight::Medium, theme.text_muted),
+                );
+            } else {
+                draw_line(
+                    canvas,
+                    chip.text_pos.0,
+                    chip.text_pos.1,
+                    &chip.text,
+                    text_style(11.0, FontWeight::Medium, theme.chip_fg),
+                );
+            }
+        }
+
+        for blk in &scene.blocks {
+            if !blk.label.is_empty() {
+                let label_fg = if scene.is_error {
+                    theme.error_fg
+                } else {
+                    siri.badge_fg
+                };
+                draw_line(
+                    canvas,
+                    blk.label_pos.0,
+                    blk.label_pos.1,
+                    &blk.label,
+                    text_style(13.0, FontWeight::SemiBold, label_fg),
+                );
+            }
+            let body_fg = if scene.is_error {
+                theme.error_fg
+            } else if blk.primary {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
+            for (line, lx, ly) in &blk.lines {
+                draw_line(
+                    canvas,
+                    *lx,
+                    *ly,
+                    line,
+                    text_style(14.0, FontWeight::Regular, body_fg),
+                );
+            }
+        }
+    });
 }
 
 fn render_voice_dynamic_with_theme(

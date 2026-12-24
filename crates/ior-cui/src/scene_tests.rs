@@ -190,3 +190,192 @@ fn candidate_layout_hit_testing_and_visual_themes() {
         std::fs::write(path, &del_png).expect("write cand del");
     }
 }
+
+#[test]
+fn glyph_cache_reuses_mask_across_colors_and_enforces_caps() {
+    use crate::text::{clear_caches, TextSize};
+    use crate::text_glyph_cache::{
+        cache_stats, glyph_font_key, insert_and_blit, is_cacheable_text, GlyphCacheStats,
+        GlyphRunMask, MAX_CACHED_TEXT_BYTES, MAX_CACHE_ENTRIES, MAX_CACHE_MASK_BYTES,
+    };
+
+    let r = text_style(15.0, FontWeight::Regular, rgb8(255, 255, 255));
+    let m = text_style(15.0, FontWeight::Medium, rgb8(255, 255, 255));
+    let sb = text_style(15.0, FontWeight::SemiBold, rgb8(255, 255, 255));
+    let b = text_style(15.0, FontWeight::Bold, rgb8(255, 255, 255));
+    assert_eq!(glyph_font_key(r, 2.0), glyph_font_key(m, 2.0));
+    assert_eq!(glyph_font_key(sb, 2.0), glyph_font_key(b, 2.0));
+    assert_ne!(glyph_font_key(r, 2.0), glyph_font_key(sb, 2.0));
+    assert!(is_cacheable_text("今天天气不错"));
+    assert!(!is_cacheable_text(""));
+    assert!(!is_cacheable_text(&"a".repeat(MAX_CACHED_TEXT_BYTES + 1)));
+    assert!(!is_cacheable_text("🔥测试"));
+
+    clear_caches();
+    let mut c_red = new_canvas(240, 64, 2.0);
+    let mut c_blue = new_canvas(240, 64, 2.0);
+    let mut c_green = new_canvas(240, 64, 2.0);
+
+    let s_red = draw_line(
+        &mut c_red,
+        10.0,
+        12.0,
+        "你好123",
+        text_style(15.0, FontWeight::Regular, rgb8(240, 40, 40)),
+    );
+    let after_first = cache_stats();
+    let s_blue = draw_line(
+        &mut c_blue,
+        10.0,
+        12.0,
+        "你好123",
+        text_style(15.0, FontWeight::Medium, rgb8(30, 120, 250)),
+    );
+    let s_green = draw_line(
+        &mut c_green,
+        10.0,
+        12.0,
+        "你好123",
+        text_style(15.0, FontWeight::Regular, rgba8(40, 220, 90, 140)),
+    );
+    assert_eq!(s_red, s_blue);
+    assert_eq!(s_red, s_green);
+    assert_eq!(after_first.entries, cache_stats().entries);
+
+    let mut red_lit = 0usize;
+    let mut max_green_a = 0u32;
+    for (&pr, (&pb, &pg)) in c_red
+        .pixels
+        .iter()
+        .zip(c_blue.pixels.iter().zip(c_green.pixels.iter()))
+    {
+        let ar = (pr >> 24) & 0xFF;
+        let ab = (pb >> 24) & 0xFF;
+        assert_eq!(ar, ab, "alpha footprint must match across color tints");
+        if ar > 180 {
+            assert!(((pr >> 16) & 0xFF) > (pr & 0xFF) + 80);
+            assert!((pb & 0xFF) > ((pb >> 16) & 0xFF) + 80);
+            red_lit += 1;
+        }
+        max_green_a = max_green_a.max((pg >> 24) & 0xFF);
+    }
+    assert!(red_lit > 100);
+    assert!(max_green_a > 40 && max_green_a <= 145);
+
+    // Capacity (entry count + byte cap) and clear_caches() verification.
+    clear_caches();
+    assert_eq!(cache_stats(), GlyphCacheStats::default());
+    let mut scratch = new_canvas(64, 32, 1.0);
+    let st = text_style(14.0, FontWeight::Regular, rgb8(255, 255, 255));
+    for i in 0..320usize {
+        let mask = GlyphRunMask {
+            size: TextSize {
+                width: 16.0,
+                height: 16.0,
+            },
+            off_x: 0,
+            off_y: 0,
+            width: 8,
+            height: 8,
+            alpha: vec![200u8; 64],
+        };
+        insert_and_blit(&mut scratch, 0.0, 0.0, &format!("k{i}"), st, mask);
+    }
+    assert!(cache_stats().entries <= MAX_CACHE_ENTRIES);
+    assert!(cache_stats().mask_bytes <= MAX_CACHE_MASK_BYTES);
+    for i in 0..120usize {
+        let mask = GlyphRunMask {
+            size: TextSize {
+                width: 64.0,
+                height: 32.0,
+            },
+            off_x: 0,
+            off_y: 0,
+            width: 64,
+            height: 128,
+            alpha: vec![128u8; 8192],
+        };
+        insert_and_blit(&mut scratch, 0.0, 0.0, &format!("big{i}"), st, mask);
+    }
+    assert!(cache_stats().entries <= MAX_CACHE_ENTRIES);
+    assert!(cache_stats().mask_bytes <= MAX_CACHE_MASK_BYTES);
+    clear_caches();
+    assert_eq!(cache_stats(), GlyphCacheStats::default());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unified_pango_weights_never_map_third_medium_cjk_ttc() {
+    use std::time::Instant;
+
+    let mut canvas = new_canvas(480, 120, 2.0);
+    for w in [
+        FontWeight::Regular,
+        FontWeight::Medium,
+        FontWeight::SemiBold,
+        FontWeight::Bold,
+    ] {
+        draw_line(
+            &mut canvas,
+            8.0,
+            8.0,
+            "液态玻璃测试",
+            text_style(15.0, w, rgb8(255, 255, 255)),
+        );
+    }
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        assert!(
+            !maps.contains("NotoSansCJK-Medium"),
+            "unified 400/700 weight mapping must not map NotoSansCJK-Medium.ttc"
+        );
+    }
+
+    // Measure 13-string candidate text pass: cold (uncached Pango) vs warm alpha-mask cache.
+    let samples: [(&str, f32, FontWeight, bool); 13] = [
+        ("jin'tian'tian'qi'bu'cuo", 15.0, FontWeight::SemiBold, false),
+        ("中", 11.0, FontWeight::SemiBold, false),
+        ("1", 11.5, FontWeight::SemiBold, true),
+        ("今天天气不错", 15.0, FontWeight::Medium, false),
+        ("2", 11.5, FontWeight::SemiBold, true),
+        ("今天天气", 15.0, FontWeight::Regular, false),
+        ("3", 11.5, FontWeight::SemiBold, true),
+        ("今天", 15.0, FontWeight::Regular, false),
+        ("4", 11.5, FontWeight::SemiBold, true),
+        ("今", 15.0, FontWeight::Regular, false),
+        ("5", 11.5, FontWeight::SemiBold, true),
+        ("金", 15.0, FontWeight::Regular, false),
+        ("1/8", 11.5, FontWeight::Medium, true),
+    ];
+    let draw_pass = |c: &mut crate::canvas::Canvas| {
+        crate::text::with_text_frame(c, |c| {
+            for (i, &(txt, sz, wt, mono)) in samples.iter().enumerate() {
+                let mut st = text_style(sz, wt, rgb8(240, 245, 255));
+                st.mono_digits = mono;
+                draw_line(c, 12.0 + (i as f32) * 32.0, 20.0, txt, st);
+            }
+        });
+    };
+
+    let t_cold = Instant::now();
+    for _ in 0..10 {
+        crate::text::clear_caches();
+        draw_pass(&mut canvas);
+    }
+    let cold_us = t_cold.elapsed().as_secs_f64() * 1e6 / 10.0;
+
+    // Warm cache once, then measure cached blit pass.
+    draw_pass(&mut canvas);
+    let t_warm = Instant::now();
+    for _ in 0..50 {
+        draw_pass(&mut canvas);
+    }
+    let warm_us = t_warm.elapsed().as_secs_f64() * 1e6 / 50.0;
+    eprintln!(
+        "glyph_cache_bench (13 cand strings @2x): cold_pango={cold_us:.1} us, cached_blit={warm_us:.1} us, speedup={:.1}x",
+        cold_us / warm_us.max(0.1)
+    );
+    assert!(
+        warm_us < cold_us,
+        "cached glyph-run blit ({warm_us:.1} us) must beat cold Pango ({cold_us:.1} us)"
+    );
+}

@@ -195,3 +195,181 @@ time.sleep(30)
     assert!(status.success(), "child should exit cleanly on SIGTERM");
     instance_lock::release_lock(lock);
 }
+
+#[test]
+fn instance_lock_replace_survives_unlink_on_exit_without_split_brain() {
+    let path = temp_lock_path("replace-unlink");
+    let _ = fs::remove_file(&path);
+
+    // Child mimics an older daemon that unlinks its lock path on SIGTERM before exit.
+    let script = r#"
+import fcntl, os, signal, sys, time
+path = sys.argv[1]
+f = open(path, "a+")
+fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+f.seek(0); f.truncate()
+f.write(f"{os.getpid()}\n"); f.flush()
+def on_term(*_):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+print("READY", flush=True)
+time.sleep(30)
+"#;
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+
+    let mut out = child.stdout.take().expect("stdout");
+    let mut line = [0u8; 6];
+    std::io::Read::read_exact(&mut out, &mut line).expect("read READY");
+    assert_eq!(&line, b"READY\n");
+
+    let lock = instance_lock::acquire_lock(&path, true, 2_000).expect("replace lock");
+    let _ = child.wait();
+    assert!(path.exists(), "replacement must lock a live path on disk");
+    assert_eq!(
+        instance_lock::read_lock_pid(&path),
+        Some(std::process::id())
+    );
+    // A third concurrent instance MUST be rejected (no split-brain).
+    assert!(
+        instance_lock::acquire_lock(&path, false, 100).is_err(),
+        "live replacement lock must reject a third instance"
+    );
+    instance_lock::release_lock(lock);
+}
+
+#[test]
+fn dirty_flags_and_idle_trim_timer_reclaim_once_idempotently() {
+    use std::collections::{HashMap, VecDeque};
+    use std::ptr;
+
+    use engine_core::config::EngineConfig;
+    use engine_core::dict::Dictionary;
+    use ior_engine::{cui_bridge, engine_state};
+
+    use crate::controller;
+    use crate::controller_types::{ControllerEffect, FrontendKind};
+    use crate::cui_presenter;
+    use crate::daemon_effects::{self, DaemonRuntime, TOK_TIMER_IDLE_TRIM};
+    use crate::daemon_x11_retry;
+    use crate::dbus_fcitx;
+    use crate::dbus_ffi::DBusBus;
+    use crate::dbus_ibus;
+    use crate::tray_sni;
+    use crate::wl_session::{self, WlImMode};
+
+    // 1) WlSession::metrics_dirty transitions cleanly without redundant syncs.
+    let mut sess = wl_session::new_mock_session(WlImMode::V1);
+    assert!(wl_session::sync_metrics_if_dirty(&mut sess));
+    assert!(!wl_session::sync_metrics_if_dirty(&mut sess));
+    sess.metrics_dirty = true;
+    assert!(wl_session::sync_metrics_if_dirty(&mut sess));
+    assert!(!wl_session::sync_metrics_if_dirty(&mut sess));
+
+    // 2) DBusBus watches_dirty / timeouts_dirty clear once synced and skip redundant work.
+    let dict = Dictionary::from_tsv("ni'hao\t你好\t1000\n").expect("dict");
+    let engine = engine_state::new_engine_with(EngineConfig::default(), dict);
+    let mut ctrl = controller::new_controller(engine);
+    let ic = controller::register_ic(&mut ctrl, FrontendKind::WaylandV1, false, "foot");
+    let _ = controller::focus_in(&mut ctrl, ic);
+    for (idx, ch) in "nihao".bytes().enumerate() {
+        let _ = controller::handle_key(
+            &mut ctrl,
+            ic,
+            u32::from(ch),
+            0,
+            10 + idx as u32,
+            false,
+            false,
+        );
+    }
+
+    let mock_bus = Box::new(DBusBus {
+        conn: ptr::null_mut(),
+        watches: Vec::new(),
+        timeouts: Vec::new(),
+        watches_dirty: true,
+        timeouts_dirty: true,
+        inbox: VecDeque::new(),
+        inbox_enabled: false,
+        name_owner_watch_installed: false,
+    });
+    let mut rt = DaemonRuntime {
+        ev_loop: sys_loop::new_loop().expect("epoll"),
+        ctrl,
+        wl: Some(sess),
+        wl_cui_attached: false,
+        cui: cui_presenter::new_presenter(),
+        dbus: Some(mock_bus),
+        dbus_fds: HashMap::new(),
+        fcitx: dbus_fcitx::new_fcitx_portal(),
+        ibus: dbus_ibus::new_ibus_portal(),
+        tray: tray_sni::new_tray_sni(),
+        xim: None,
+        x11_attach: daemon_x11_retry::new_x11_attach_state(false, "ior".to_string()),
+        idle_trim_armed: false,
+    };
+
+    daemon_effects::sync_dbus_watches(&mut rt);
+    daemon_effects::sync_dbus_timeouts(&mut rt);
+    let bus = rt.dbus.as_ref().expect("bus");
+    assert!(!bus.watches_dirty && !bus.timeouts_dirty);
+
+    // 3) Render active candidate canvas, then verify HideCui arms idle trim & PresentCui disarms it.
+    let d0 = cui_bridge::render_frame_canvas(&mut rt.ctrl.engine, 2.0, true, 1_000);
+    assert!(d0.width_px >= 200 && rt.ctrl.engine.cui.canvas.pixels.len() > 10_000);
+
+    rt.ctrl.panel_owner_ic = None;
+    daemon_effects::dispatch_effects(&mut rt, vec![ControllerEffect::HideCui]);
+    assert!(rt.idle_trim_armed, "HideCui must arm one-shot idle trim");
+
+    daemon_effects::dispatch_effects(&mut rt, vec![ControllerEffect::PresentCui { ic }]);
+    assert!(
+        !rt.idle_trim_armed,
+        "PresentCui must disarm pending idle trim immediately"
+    );
+
+    // 4) Short 25ms one-shot trim fires once, trims CUI+dict+allocator, stays 0 Hz afterwards,
+    //    is idempotent, and rebuilds cleanly on next typing burst.
+    let d1 = cui_bridge::render_frame_canvas(&mut rt.ctrl.engine, 2.0, true, 1_050);
+    assert!(d1.width_px >= 200 && rt.ctrl.engine.cui.canvas.pixels.len() > 10_000);
+    rt.cui.visible = false;
+    rt.ctrl.panel_owner_ic = None;
+    daemon_effects::arm_idle_trim_with_delay(&mut rt, 25);
+    assert!(rt.idle_trim_armed);
+
+    let mut ready = Vec::new();
+    let n = sys_loop::wait(&rt.ev_loop, 300, &mut ready).expect("wait");
+    assert_eq!(n, 1);
+    assert_eq!(ready[0].token, TOK_TIMER_IDLE_TRIM);
+    assert!(sys_loop::drain_timer(&rt.ev_loop, TOK_TIMER_IDLE_TRIM) >= 1);
+    assert!(daemon_effects::run_idle_memory_trim(&mut rt));
+    assert!(!rt.idle_trim_armed);
+    assert_eq!(rt.ctrl.engine.cui.canvas.pixels.len(), 1);
+    assert_eq!(rt.ctrl.engine.cui.bytes_buf.capacity(), 0);
+
+    // Must remain strictly 0 Hz (no re-arming or periodic firing).
+    assert_eq!(sys_loop::wait(&rt.ev_loop, 50, &mut ready).unwrap(), 0);
+    // Idempotent second call + seamless recovery on next render & dict lookup.
+    assert!(daemon_effects::run_idle_memory_trim(&mut rt));
+    assert_eq!(
+        rt.ctrl
+            .engine
+            .session
+            .dict
+            .lookup_top("ni'hao")
+            .map(|(w, _)| w),
+        Some("你好")
+    );
+    let d2 = cui_bridge::render_frame_canvas(&mut rt.ctrl.engine, 2.0, true, 2_000);
+    assert!(d2.width_px >= 200 && rt.ctrl.engine.cui.canvas.pixels.len() > 10_000);
+}

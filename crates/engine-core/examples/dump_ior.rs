@@ -5,11 +5,8 @@ fn main() {
     let bytes = std::fs::read(&path).expect("read .ior");
     let dict = Dictionary::from_ior_bytes(&bytes).expect("parse .ior");
     let mut rows: Vec<(String, String, u32)> = dict
-        .iter()
-        .flat_map(|(key, vals)| {
-            vals.iter()
-                .map(move |(h, f)| (key.to_string(), h.clone(), *f))
-        })
+        .iter_entries()
+        .flat_map(|(key, vals)| vals.map(move |(h, f)| (key.clone(), h.to_string(), f)))
         .collect();
     rows.sort();
     for (key, hanzi, freq) in rows {

@@ -61,6 +61,20 @@ pub fn measure_line(text: &str, style: TextStyle) -> TextSize {
     text_fallback::measure_line(text, style)
 }
 
+/// Runs `f` with a frame-scoped native text context bound to `canvas` so
+/// multiple [`draw_line`] calls share one Cairo surface/context/PangoLayout
+/// on Linux (no-op passthrough on macOS and fallback backends).
+pub fn with_text_frame<R>(canvas: &mut Canvas, f: impl FnOnce(&mut Canvas) -> R) -> R {
+    #[cfg(target_os = "linux")]
+    {
+        crate::text_pango::with_text_frame(canvas, f)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        f(canvas)
+    }
+}
+
 /// Renders a single line of UTF-8 text onto `canvas` at logical top-left `(x, y)`
 /// and returns its measured logical size.
 pub fn draw_line(canvas: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle) -> TextSize {
@@ -95,6 +109,14 @@ pub fn has_native_font_backend() -> bool {
     {
         false
     }
+}
+
+/// Releases thread-local text measurement, glyph alpha-mask, and scratch surface
+/// caches so idle memory trims reclaim temporary text buffers cleanly.
+pub fn clear_caches() {
+    crate::text_glyph_cache::clear_text_caches();
+    #[cfg(target_os = "linux")]
+    crate::text_pango::clear_caches();
 }
 
 /// Collapses ASCII control characters and space runs into single spaces and trims ends.

@@ -109,13 +109,22 @@ pub struct LexiconDiff {
 }
 
 /// Indexed personal lexicon keyed deterministically by canonical `term`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub struct Lexicon {
     pub(crate) entries: BTreeMap<String, LexiconEntry>,
     pub(crate) pinyin_index: HashMap<String, Vec<String>>,
     pub(crate) initials_index: BTreeMap<String, Vec<String>>,
     pub(crate) prefix_keys: Vec<String>,
+    pub(crate) revision: u64,
 }
+
+impl PartialEq for Lexicon {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for Lexicon {}
 
 /// Creates an empty personal lexicon.
 pub fn new() -> Lexicon {
@@ -151,6 +160,7 @@ pub fn from_entries(entries: Vec<LexiconEntry>) -> Result<Lexicon, String> {
         pinyin_index: HashMap::new(),
         initials_index: BTreeMap::new(),
         prefix_keys: Vec::new(),
+        revision: 0,
     };
     query::rebuild_indexes(&mut lex);
     Ok(lex)

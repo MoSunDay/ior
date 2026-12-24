@@ -255,3 +255,30 @@ fn parsed_hotkey_survives_the_none_path() {
     assert_eq!(settings.hotkey.mods, hotkey::MOD_CTRL | hotkey::MOD_SHIFT);
     assert_eq!(settings.hotkey_label.to_str().unwrap(), "ctrl+shift+u");
 }
+
+fn slow_probe_ok(_remote: &AsrSettings) -> Result<String, String> {
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    Ok("async/probed-asr-model".to_string())
+}
+
+#[test]
+fn async_auto_model_probe_does_not_block_startup_and_applies_when_ready() {
+    let t0 = std::time::Instant::now();
+    let mut settings = settings_from_config_async_with(&Config::default(), slow_probe_ok);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(50),
+        "startup must not block waiting on remote /v1/models probe"
+    );
+    assert_eq!(remote_of(&settings).model, "Qwen/Qwen3-ASR-1.7B");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        apply_resolved_auto_model(&mut settings);
+        if remote_of(&settings).model == "async/probed-asr-model" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(remote_of(&settings).model, "async/probed-asr-model");
+    assert!(settings.pending_auto_model.is_none());
+}

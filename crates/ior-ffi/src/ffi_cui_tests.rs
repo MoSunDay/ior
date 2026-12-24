@@ -307,3 +307,29 @@ fn render_exact_preserves_fractional_x11_physical_size_and_cache_isolation() {
         drop(Box::from_raw(eng));
     }
 }
+
+#[test]
+fn rendered_frame_generation_deduplicates_static_hits_and_advances_on_changes() {
+    let mut eng = engine_state::new_engine_with_user_config(Config::default(), test_dict(), None);
+    unsafe {
+        let _ = ior_host_key_event(&mut eng, b'n' as u32, 0, 0, 0);
+        let _ = ior_host_key_event(&mut eng, b'i' as u32, 0, 0, 0);
+    }
+
+    let d1 = crate::cui_bridge::render_frame(&mut eng, 2.0, true, 1000);
+    assert!(d1.generation > 0);
+    let d2 = crate::cui_bridge::render_frame(&mut eng, 2.0, true, 1016);
+    assert_eq!(
+        d1.generation, d2.generation,
+        "identical static render must keep same generation to skip SHM commits"
+    );
+
+    unsafe {
+        let _ = ior_host_key_event(&mut eng, b'h' as u32, 0, 0, 0);
+    }
+    let d3 = crate::cui_bridge::render_frame(&mut eng, 2.0, true, 1032);
+    assert!(
+        d3.generation > d2.generation,
+        "new candidate state must advance generation"
+    );
+}

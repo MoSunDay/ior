@@ -188,6 +188,18 @@ fn presenter_route_priority_and_pointer_feedback() {
     assert!(effs
         .iter()
         .all(|e| !matches!(e, ControllerEffect::CommitText { .. })));
+
+    // Zero-bytes_buf canvas render path + trim_idle_memory verification.
+    let cdims = cui_bridge::render_frame_canvas(&mut ctrl.engine, 2.0, true, 1_000);
+    assert!(cdims.width_px >= 200 && cdims.height_px >= 60);
+    assert!(
+        ctrl.engine.cui.bytes_buf.is_empty() && ctrl.engine.cui.bytes_buf.capacity() == 0,
+        "render_frame_canvas must not allocate bytes_buf"
+    );
+    assert!(cdims.dirty_count >= 1);
+    let _ = cui_presenter::reclaim_idle_memory(&mut pres, &mut ctrl);
+    assert_eq!(ctrl.engine.cui.canvas.pixels.len(), 1);
+    assert_eq!(ctrl.engine.cui.bytes_buf.capacity(), 0);
 }
 
 #[test]

@@ -7,12 +7,13 @@ use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::process::{Command, Stdio};
 
-use ior_engine::{engine_state, voice};
+use ior_engine::{engine_state, mmap_cache, voice};
 
 use crate::controller;
 use crate::controller_types::{ControllerEffect, DaemonController, FrontendKind, TimerKind};
 use crate::ctl_ipc::{self, CtlCommand, CtlServer, StatusReport};
 use crate::cui_presenter::{self, CuiPresenter};
+use crate::daemon_x11_retry::{self, X11AttachState};
 use crate::dbus_fcitx::{self, FcitxPortalState};
 use crate::dbus_ffi::{self, DBusBus, DBUS_MESSAGE_TYPE_METHOD_CALL};
 use crate::dbus_ibus::{self, IbusPortalState};
@@ -36,7 +37,12 @@ pub const TOK_TIMER_HINT: LoopToken = 13;
 pub const TOK_TIMER_USERDB: LoopToken = 14;
 pub const TOK_TIMER_VOICE_ERR: LoopToken = 15;
 pub const TOK_TIMER_DBUS_TIMEOUT: LoopToken = 16;
+pub const TOK_TIMER_X11_RETRY: LoopToken = 17;
+pub const TOK_TIMER_IDLE_TRIM: LoopToken = 18;
 pub const TOK_DBUS_BASE: LoopToken = 100;
+
+/// One-shot idle delay (30s) before reclaiming dormant CUI/SHM/mmap working set.
+pub const IDLE_TRIM_DELAY_MS: u64 = 30_000;
 
 /// Full live runtime bundle owned by `run_daemon`.
 pub struct DaemonRuntime {
@@ -51,6 +57,8 @@ pub struct DaemonRuntime {
     pub ibus: IbusPortalState,
     pub tray: TraySniState,
     pub xim: Option<Box<XimServer>>,
+    pub x11_attach: X11AttachState,
+    pub idle_trim_armed: bool,
 }
 
 pub fn timer_token(kind: TimerKind) -> LoopToken {
@@ -96,6 +104,67 @@ pub fn sync_dbus_watches(rt: &mut DaemonRuntime) {
     }
 }
 
+/// Synchronizes `libdbus` active timeouts with `TOK_TIMER_DBUS_TIMEOUT` on demand
+/// (disarms completely when no timeout is enabled so idle wakeups stay 0 Hz).
+pub fn sync_dbus_timeouts(rt: &mut DaemonRuntime) {
+    let Some(bus) = rt.dbus.as_mut() else {
+        return;
+    };
+    if !bus.timeouts_dirty {
+        return;
+    }
+    bus.timeouts_dirty = false;
+    match dbus_ffi::next_timeout_interval_ms(bus) {
+        Some(ms) => {
+            let _ = sys_loop::arm_oneshot_timer(&mut rt.ev_loop, TOK_TIMER_DBUS_TIMEOUT, ms);
+        }
+        None => {
+            let _ = sys_loop::disarm_timer(&mut rt.ev_loop, TOK_TIMER_DBUS_TIMEOUT);
+        }
+    }
+}
+
+/// Arms the one-shot idle memory trim timer with `delay_ms` (never periodic).
+pub fn arm_idle_trim_with_delay(rt: &mut DaemonRuntime, delay_ms: u64) {
+    if sys_loop::arm_oneshot_timer(&mut rt.ev_loop, TOK_TIMER_IDLE_TRIM, delay_ms.max(1)).is_ok() {
+        rt.idle_trim_armed = true;
+    }
+}
+
+/// Arms the default 30s one-shot idle memory trim timer.
+pub fn arm_idle_trim(rt: &mut DaemonRuntime) {
+    arm_idle_trim_with_delay(rt, IDLE_TRIM_DELAY_MS);
+}
+
+/// Disarms `TOK_TIMER_IDLE_TRIM` immediately on any user/CUI/voice activity
+/// (skips `timerfd_settime` syscall when already disarmed).
+pub fn disarm_idle_trim(rt: &mut DaemonRuntime) {
+    if rt.idle_trim_armed {
+        rt.idle_trim_armed = false;
+        let _ = sys_loop::disarm_timer(&mut rt.ev_loop, TOK_TIMER_IDLE_TRIM);
+    }
+}
+
+/// Runs the one-shot idle memory reclaim sequence when the daemon is completely
+/// quiescent: CUI buffers + text caches + non-busy SHM slots + read-only dict/LM
+/// `MADV_DONTNEED` + `malloc_trim(0)`. Returns `true` when trim ran.
+pub fn run_idle_memory_trim(rt: &mut DaemonRuntime) -> bool {
+    rt.idle_trim_armed = false;
+    if rt.cui.visible
+        || rt.ctrl.panel_owner_ic.is_some()
+        || voice::phase(&rt.ctrl.engine.voice) != voice::STATE_IDLE
+    {
+        return false;
+    }
+    let _ = cui_presenter::reclaim_idle_memory(&mut rt.cui, &mut rt.ctrl);
+    rt.ctrl.engine.session.dict.advise_cold();
+    if let Some(lm) = rt.ctrl.engine.session.lm.as_ref() {
+        lm.advise_cold();
+    }
+    mmap_cache::trim_allocator();
+    true
+}
+
 /// Executes a batch of [`ControllerEffect`]s across all active subsystems.
 pub fn dispatch_effects(rt: &mut DaemonRuntime, effects: Vec<ControllerEffect>) {
     for eff in effects {
@@ -105,6 +174,7 @@ pub fn dispatch_effects(rt: &mut DaemonRuntime, effects: Vec<ControllerEffect>) 
                 frontend: FrontendKind::WaylandV1 | FrontendKind::WaylandV2,
                 text,
             } => {
+                disarm_idle_trim(rt);
                 if let Some(sess) = rt.wl.as_mut() {
                     let mut tmp = Vec::new();
                     let kind = if sess.mode == WlImMode::V2 {
@@ -128,6 +198,7 @@ pub fn dispatch_effects(rt: &mut DaemonRuntime, effects: Vec<ControllerEffect>) 
                 frontend: FrontendKind::DbusFcitx,
                 text,
             } => {
+                disarm_idle_trim(rt);
                 if let Some(bus) = rt.dbus.as_ref() {
                     let _ = dbus_fcitx::apply_fcitx_effects(
                         bus,
@@ -145,6 +216,7 @@ pub fn dispatch_effects(rt: &mut DaemonRuntime, effects: Vec<ControllerEffect>) 
                 frontend: FrontendKind::DbusIbus,
                 text,
             } => {
+                disarm_idle_trim(rt);
                 if let Some(bus) = rt.dbus.as_ref() {
                     let _ = dbus_ibus::apply_ibus_effects(
                         bus,
@@ -162,6 +234,7 @@ pub fn dispatch_effects(rt: &mut DaemonRuntime, effects: Vec<ControllerEffect>) 
                 frontend: FrontendKind::Xim,
                 text,
             } => {
+                disarm_idle_trim(rt);
                 if let Some(xim) = rt.xim.as_ref() {
                     let _ = xim_server::apply_xim_effects(
                         xim,
@@ -177,6 +250,10 @@ pub fn dispatch_effects(rt: &mut DaemonRuntime, effects: Vec<ControllerEffect>) 
                 clear_preedit_for(rt, ic, frontend);
             }
             ControllerEffect::PresentCui { ic } => {
+                disarm_idle_trim(rt);
+                if rt.cui.x11.is_none() && rt.ctrl.ics.get(&ic).is_some_and(|r| r.is_x11) {
+                    let _ = daemon_x11_retry::try_attach_x11_subsystems(rt);
+                }
                 let now_ms = repeat_guard::monotonic_now_usec() / 1_000;
                 let out = cui_presenter::present_for_ic(
                     &mut rt.cui,
@@ -194,10 +271,16 @@ pub fn dispatch_effects(rt: &mut DaemonRuntime, effects: Vec<ControllerEffect>) 
             ControllerEffect::HideCui => {
                 cui_presenter::hide_presenter(&mut rt.cui, &mut rt.ctrl);
                 let _ = sys_loop::disarm_timer(&mut rt.ev_loop, TOK_TIMER_ANIM);
+                if rt.ctrl.panel_owner_ic.is_none()
+                    && voice::phase(&rt.ctrl.engine.voice) == voice::STATE_IDLE
+                {
+                    arm_idle_trim(rt);
+                }
             }
             ControllerEffect::ArmTimer { kind, delay_ms } => {
                 let tok = timer_token(kind);
                 if kind == TimerKind::VoicePoll {
+                    disarm_idle_trim(rt);
                     let _ = sys_loop::arm_periodic_timer(&mut rt.ev_loop, tok, delay_ms);
                 } else {
                     let _ = sys_loop::arm_oneshot_timer(&mut rt.ev_loop, tok, delay_ms);
@@ -324,8 +407,17 @@ pub fn handle_ctl_ready(rt: &mut DaemonRuntime, srv: &CtlServer) {
                 );
             }
             CtlCommand::Doctor => {
-                let rep = ctl_ipc::collect_doctor_report_with_running(&srv.path, Some(true));
-                ctl_ipc::write_json_reply(stream, &ctl_ipc::format_doctor_json(&rep));
+                let sock_path = srv.path.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("ior-doctor".to_string())
+                    .spawn(move || {
+                        let rep =
+                            ctl_ipc::collect_doctor_report_with_running(&sock_path, Some(true));
+                        ctl_ipc::write_json_reply(stream, &ctl_ipc::format_doctor_json(&rep));
+                    });
+                if let Err(err) = spawned {
+                    eprintln!("ior-daemon: doctor thread spawn failed: {err}");
+                }
             }
             CtlCommand::Unknown(other) => {
                 let msg = format!("unknown command: {other}");

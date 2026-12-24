@@ -1,6 +1,9 @@
 //! Inspection, search, diff, runtime lookup, and index building for [`Lexicon`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static LEXICON_REV: AtomicU64 = AtomicU64::new(1);
 
 use super::{normalize_pinyin_key, Lexicon, LexiconDiff, LexiconEntry, LexiconStats};
 
@@ -260,6 +263,7 @@ pub(crate) fn rebuild_indexes(lex: &mut Lexicon) {
     lex.pinyin_index = pinyin_index;
     lex.initials_index = initials_index;
     lex.prefix_keys = prefix_keys;
+    lex.revision = LEXICON_REV.fetch_add(1, Ordering::Relaxed);
 }
 
 fn flat_key(key: &str) -> String {

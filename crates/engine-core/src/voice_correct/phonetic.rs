@@ -282,9 +282,7 @@ fn is_common_static_span(
 }
 
 fn static_word_freq(dict: &Dictionary, key: &str, hanzi: &str) -> u32 {
-    dict.lookup(key)
-        .and_then(|vals| vals.iter().find(|(h, _)| h == hanzi).map(|(_, f)| *f))
-        .unwrap_or(0)
+    dict.entry_freq(key, hanzi).unwrap_or(0)
 }
 
 fn window_syllable_combos(slice: &[(char, Vec<String>)]) -> Vec<Vec<String>> {

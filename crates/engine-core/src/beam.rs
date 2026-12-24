@@ -27,11 +27,11 @@
 //! new vectors (bucket per consumed-syllable position, sorted + deduped +
 //! truncated); nothing mutates shared state.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
-use crate::beam_search::{build_lattice, search};
+use crate::beam_search::{build_lattice, search, SlotCache};
 use crate::config::FuzzyConfig;
-use crate::decoder::{segmentation_combos, Candidate};
+use crate::decoder::{candidates_with_combos, segmentation_combos_capped, Candidate};
 use crate::dict::Dictionary;
 use crate::lexicon::Lexicon;
 use crate::lm::GramModel;
@@ -118,35 +118,76 @@ pub fn candidates_with_lexicon(
     params: &BeamParams,
     limit: usize,
 ) -> Option<Vec<Candidate>> {
-    if params.beam_width == 0 || spelling::initials_prefix(raw).is_some() {
+    candidates_with_slot_cache(dict, user, lex, lm, fuzzy, raw, params, limit, None)
+}
+
+/// Like [`candidates_with_lexicon`], optionally reusing a caller-owned
+/// [`SlotCache`] across consecutive keystrokes of an active composition.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn candidates_with_slot_cache(
+    dict: &Dictionary,
+    user: Option<&UserDict>,
+    lex: Option<&Lexicon>,
+    lm: &GramModel,
+    fuzzy: &FuzzyConfig,
+    raw: &str,
+    params: &BeamParams,
+    limit: usize,
+    external_cache: Option<&mut SlotCache>,
+) -> Option<Vec<Candidate>> {
+    if params.beam_width == 0 || spelling::is_initials_prefix(raw) {
         return None;
     }
-    let combos = segmentation_combos(raw);
+    let combo_cap = params.max_segmentations.max(8);
+    let combos = segmentation_combos_capped(raw, combo_cap);
     let syllables = combos.first()?;
     if syllables.len() < MIN_BEAM_SYLLABLES {
         return None;
     }
     // text -> (score, pinyin, complete); the best entry per text wins
-    let mut ranked: BTreeMap<String, (f64, String, bool)> = BTreeMap::new();
+    let mut ranked: HashMap<String, (f64, String, bool)> = HashMap::with_capacity(limit.max(16));
     let ln_total = (dict.total_freq() as f64).ln();
     let combos_taken = params.max_segmentations.min(combos.len());
+    let mut local_cache: Option<SlotCache> =
+        (external_cache.is_none() && combos_taken > 1).then(|| HashMap::with_capacity(64));
+    let mut ext_cache = external_cache;
+    let mut prefix_keys: Vec<String> = Vec::new();
     for combo in combos.iter().take(combos_taken) {
-        let lattice = build_lattice(dict, user, lex, fuzzy, combo, params);
-        let (complete, partials) = search(combo, &lattice, lm, params, ln_total);
-        let key = combo.join("'");
-        for (text, score) in complete {
-            upsert(&mut ranked, &text, score, &key, true, params.complete_bonus);
+        let cache_ref = match ext_cache.as_deref_mut() {
+            Some(c) => Some(c),
+            None => local_cache.as_mut(),
+        };
+        let lattice = build_lattice(
+            dict, user, lex, lm, fuzzy, combo, params, ln_total, cache_ref,
+        );
+        let (complete, partials) = search(combo, &lattice, lm, params);
+        prefix_keys.clear();
+        let mut acc = String::new();
+        for (i, syl) in combo.iter().enumerate() {
+            if i > 0 {
+                acc.push('\'');
+            }
+            acc.push_str(syl);
+            prefix_keys.push(acc.clone());
         }
-        for (text, (score, pos)) in partials {
-            let key = combo[..pos].join("'");
+        let full_key = prefix_keys.last().map(String::as_str).unwrap_or("");
+        for (text, score) in complete {
             upsert(
                 &mut ranked,
-                &text,
+                text,
                 score,
-                &key,
-                false,
+                full_key,
+                true,
                 params.complete_bonus,
             );
+        }
+        for (text, (score, pos)) in partials {
+            let key = pos
+                .checked_sub(1)
+                .and_then(|i| prefix_keys.get(i))
+                .map(String::as_str)
+                .unwrap_or("");
+            upsert(&mut ranked, text, score, key, false, params.complete_bonus);
         }
     }
     let mut entries: Vec<(f64, bool, String, String)> = ranked
@@ -166,7 +207,7 @@ pub fn candidates_with_lexicon(
         .map(|(_, _, text, pinyin)| Candidate { text, pinyin })
         .collect();
     if out.len() < limit {
-        for legacy in crate::decoder::candidates_with_lexicon(dict, user, lex, fuzzy, raw, limit) {
+        for legacy in candidates_with_combos(dict, user, lex, fuzzy, raw, &combos, limit) {
             if out.len() >= limit {
                 break;
             }
@@ -180,23 +221,26 @@ pub fn candidates_with_lexicon(
 
 /// Keeps the entry with the higher bonus-adjusted score.
 fn upsert(
-    ranked: &mut BTreeMap<String, (f64, String, bool)>,
-    text: &str,
+    ranked: &mut HashMap<String, (f64, String, bool)>,
+    text: String,
     score: f64,
     pinyin: &str,
     complete: bool,
     complete_bonus: f64,
 ) {
     let adjusted = score + if complete { complete_bonus } else { 0.0 };
-    match ranked.get(text) {
-        Some((best, _, best_complete)) => {
-            let best_adj = *best + if *best_complete { complete_bonus } else { 0.0 };
+    match ranked.get_mut(&text) {
+        Some(entry) => {
+            let best_adj = entry.0 + if entry.2 { complete_bonus } else { 0.0 };
             if adjusted > best_adj {
-                ranked.insert(text.to_string(), (score, pinyin.to_string(), complete));
+                entry.0 = score;
+                entry.1.clear();
+                entry.1.push_str(pinyin);
+                entry.2 = complete;
             }
         }
         None => {
-            ranked.insert(text.to_string(), (score, pinyin.to_string(), complete));
+            ranked.insert(text, (score, pinyin.to_string(), complete));
         }
     }
 }

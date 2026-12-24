@@ -15,11 +15,13 @@ use crate::cui_presenter;
 use crate::cui_wl;
 use crate::cui_x11;
 use crate::daemon_effects::{
-    dispatch_effects, handle_ctl_ready, handle_dbus_ready, pump_dbus_inbox, status_json,
-    sync_dbus_watches, DaemonRuntime, TOK_CTL_IPC, TOK_DBUS_BASE, TOK_SIGNAL, TOK_TIMER_ANIM,
-    TOK_TIMER_DBUS_TIMEOUT, TOK_TIMER_HINT, TOK_TIMER_REPEAT, TOK_TIMER_USERDB, TOK_TIMER_VOICE,
-    TOK_TIMER_VOICE_ERR, TOK_WAYLAND, TOK_X11_CUI, TOK_XIM,
+    disarm_idle_trim, dispatch_effects, handle_ctl_ready, handle_dbus_ready, pump_dbus_inbox,
+    run_idle_memory_trim, status_json, sync_dbus_timeouts, sync_dbus_watches, DaemonRuntime,
+    TOK_CTL_IPC, TOK_DBUS_BASE, TOK_SIGNAL, TOK_TIMER_ANIM, TOK_TIMER_DBUS_TIMEOUT, TOK_TIMER_HINT,
+    TOK_TIMER_IDLE_TRIM, TOK_TIMER_REPEAT, TOK_TIMER_USERDB, TOK_TIMER_VOICE, TOK_TIMER_VOICE_ERR,
+    TOK_TIMER_X11_RETRY, TOK_WAYLAND, TOK_X11_CUI, TOK_XIM,
 };
+use crate::daemon_x11_retry;
 use crate::dbus_fcitx;
 use crate::dbus_ffi;
 use crate::dbus_ibus;
@@ -135,7 +137,7 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
         }
     };
 
-    let _ = sys_loop::arm_periodic_timer(&mut ev_loop, TOK_TIMER_DBUS_TIMEOUT, 1_000);
+    let x11_attach = daemon_x11_retry::new_x11_attach_state(cfg.enable_xim, cfg.xim_name.clone());
 
     let mut rt = DaemonRuntime {
         ev_loop,
@@ -149,8 +151,13 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
         ibus,
         tray,
         xim,
+        x11_attach,
+        idle_trim_armed: false,
     };
+    let _ = daemon_x11_retry::try_attach_x11_subsystems(&mut rt);
+    daemon_x11_retry::schedule_x11_retry_if_needed(&mut rt);
     sync_dbus_watches(&mut rt);
+    sync_dbus_timeouts(&mut rt);
 
     let init_tray = ControllerEffect::UpdateTray(controller::tray_snapshot(&rt.ctrl));
     dispatch_effects(&mut rt, vec![init_tray]);
@@ -178,10 +185,14 @@ pub fn run_daemon(cfg: DaemonConfig) -> ExitCode {
 fn run_event_loop(rt: &mut DaemonRuntime, ctl: Option<&CtlServer>) {
     let mut ready: Vec<ReadyEvent> = Vec::with_capacity(32);
     loop {
+        if let Some(sess) = rt.wl.as_ref() {
+            wl_session::flush_display(sess);
+        }
         if let Some(bus) = rt.dbus.as_ref() {
             dbus_ffi::dispatch_pending(bus);
         }
         sync_dbus_watches(rt);
+        sync_dbus_timeouts(rt);
         if sys_loop::wait(&rt.ev_loop, -1, &mut ready).is_err() {
             break;
         }
@@ -282,9 +293,19 @@ fn handle_ready_event(rt: &mut DaemonRuntime, ctl: Option<&CtlServer>, ev: Ready
         }
         TOK_TIMER_DBUS_TIMEOUT => {
             if sys_loop::drain_timer(&rt.ev_loop, TOK_TIMER_DBUS_TIMEOUT) > 0 {
-                if let Some(bus) = rt.dbus.as_ref() {
+                if let Some(bus) = rt.dbus.as_mut() {
                     dbus_ffi::handle_timeouts(bus);
                 }
+            }
+        }
+        TOK_TIMER_X11_RETRY => {
+            if sys_loop::drain_timer(&rt.ev_loop, TOK_TIMER_X11_RETRY) > 0 {
+                daemon_x11_retry::on_x11_retry_timer(rt);
+            }
+        }
+        TOK_TIMER_IDLE_TRIM => {
+            if sys_loop::drain_timer(&rt.ev_loop, TOK_TIMER_IDLE_TRIM) > 0 {
+                let _ = run_idle_memory_trim(rt);
             }
         }
         tok if tok >= TOK_DBUS_BASE => {
@@ -306,7 +327,14 @@ fn handle_wayland_ready(rt: &mut DaemonRuntime) {
             if sess.negotiated && !rt.wl_cui_attached {
                 unsafe { cui_presenter::attach_wayland(&mut rt.cui, sess) };
                 rt.wl_cui_attached = true;
-            } else if rt.wl_cui_attached {
+                sess.metrics_dirty = false;
+                eprintln!(
+                    "ior-daemon: wayland negotiated (mode={:?}, panel_v1={}, layer_shell={})",
+                    sess.mode,
+                    !sess.globals.input_panel_v1.is_null(),
+                    !sess.globals.layer_shell_v1.is_null(),
+                );
+            } else if rt.wl_cui_attached && wl_session::sync_metrics_if_dirty(sess) {
                 cui_presenter::sync_output_metrics(&mut rt.cui, sess);
             }
             wl_session_route::pump_im_events(sess, &mut rt.ctrl)
@@ -334,6 +362,9 @@ fn handle_wayland_ready(rt: &mut DaemonRuntime) {
 }
 
 fn consume_wl_session_outs(rt: &mut DaemonRuntime, outs: Vec<SessionOut>) {
+    if !outs.is_empty() {
+        disarm_idle_trim(rt);
+    }
     let mut effs = Vec::new();
     for out in outs {
         match out {

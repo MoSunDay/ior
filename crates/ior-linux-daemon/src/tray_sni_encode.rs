@@ -6,8 +6,7 @@ use std::ptr;
 
 use ior_cui::canvas::{new_canvas, rect};
 use ior_cui::color::{premul_to_straight_rgba8, rgb8, rgba8};
-use ior_cui::sdf::fill_rounded_rect;
-use ior_cui::text::{draw_line, measure_line, text_style, FontWeight};
+use ior_cui::sdf::{fill_rounded_rect, stroke_rounded_rect_vgrad};
 
 use crate::dbus_ffi::{
     DBusApi, DBusMessageIter, DBUS_TYPE_ARRAY, DBUS_TYPE_DICT_ENTRY, DBUS_TYPE_STRUCT,
@@ -64,7 +63,9 @@ pub(crate) const MENU_INTROSPECT_XML: &str = concat!(
     "<method name=\"Introspect\"><arg name=\"xml\" type=\"s\" direction=\"out\"/></method></interface></node>"
 );
 
-/// Renders a crisp 24x24 big-endian ARGB32 tray badge (`中` or `En`) using `ior-cui`.
+/// Renders a crisp 24x24 big-endian ARGB32 tray badge (`中` or `En`) using
+/// built-in SDF vector strokes (avoids `dlopen`ing Pango/Cairo/NotoSansCJK at
+/// idle daemon startup, saving ~26 MiB file-backed RSS until first popup).
 pub fn render_tray_badge_argb(ascii_mode: bool) -> Vec<u8> {
     let sz = TRAY_ICON_SIZE as u32;
     let mut canvas = new_canvas(sz, sz, 1.0);
@@ -73,17 +74,29 @@ pub fn render_tray_badge_argb(ascii_mode: bool) -> Vec<u8> {
     } else {
         rgba8(96, 118, 246, 250)
     };
+    let white = rgb8(255, 255, 255);
     fill_rounded_rect(&mut canvas, rect(1.0, 1.0, 22.0, 22.0), 5.5, bg);
-    let (label, font_px) = if ascii_mode {
-        ("En", 12.0)
+    if ascii_mode {
+        // Crisp geometric "En" glyph.
+        fill_rounded_rect(&mut canvas, rect(4.8, 6.5, 1.9, 11.0), 0.6, white);
+        fill_rounded_rect(&mut canvas, rect(5.2, 6.5, 6.0, 1.8), 0.6, white);
+        fill_rounded_rect(&mut canvas, rect(5.2, 11.1, 5.0, 1.7), 0.6, white);
+        fill_rounded_rect(&mut canvas, rect(5.2, 15.7, 6.2, 1.8), 0.6, white);
+        fill_rounded_rect(&mut canvas, rect(13.0, 9.5, 1.8, 8.0), 0.6, white);
+        fill_rounded_rect(&mut canvas, rect(13.5, 9.5, 5.5, 1.7), 0.8, white);
+        fill_rounded_rect(&mut canvas, rect(17.4, 9.8, 1.8, 7.7), 0.6, white);
     } else {
-        ("中", 13.5)
-    };
-    let style = text_style(font_px, FontWeight::Bold, rgb8(255, 255, 255));
-    let m = measure_line(label, style);
-    let tx = ((24.0 - m.width) * 0.5).max(1.0);
-    let ty = ((24.0 - m.height) * 0.5).max(1.0);
-    let _ = draw_line(&mut canvas, tx, ty, label, style);
+        // Crisp geometric "中" glyph (rounded 口 box + central vertical 丨).
+        stroke_rounded_rect_vgrad(
+            &mut canvas,
+            rect(5.4, 7.4, 13.2, 8.0),
+            1.4,
+            1.8,
+            white,
+            white,
+        );
+        fill_rounded_rect(&mut canvas, rect(11.1, 4.2, 1.8, 15.6), 0.8, white);
+    }
 
     let mut out = Vec::with_capacity((sz * sz * 4) as usize);
     for &px in &canvas.pixels {

@@ -26,6 +26,7 @@ pub struct CuiSessionState {
     pub hovered: HitTarget,
     last_static_sig: Option<(ThemeMode, u16, u16, u32, u32, HitTarget)>,
     last_dims: RenderedDims,
+    frame_gen: u64,
 }
 
 /// Dimensions of a freshly rendered or cached CUI framebuffer.
@@ -35,22 +36,17 @@ pub struct RenderedDims {
     pub height_px: u32,
     pub logical_w: u32,
     pub logical_h: u32,
+    /// Monotonic frame generation incremented only when framebuffer content changes;
+    /// unchanged across static cache hits so hosts can skip redundant SHM commits.
+    pub generation: u64,
+    /// Physical pixel damage rectangles `[x, y, w, h]` (`dirty_count` valid entries).
+    pub dirty_rects: [[u32; 4]; 4],
+    pub dirty_count: u8,
 }
 
-/// Initializes a clean idle [`CuiSessionState`] and warms up fontconfig/Pango
-/// off the keystroke hot path so the very first typed character never stalls.
+/// Initializes a clean idle [`CuiSessionState`] lazily without forcing
+/// fontconfig/Pango/NotoSansCJK loads before the first CUI popup renders.
 pub fn new_cui_state() -> CuiSessionState {
-    let white = ior_cui::color::rgb8(255, 255, 255);
-    for (sz, wt, mono) in [
-        (15.0, ior_cui::text::FontWeight::Regular, false),
-        (15.0, ior_cui::text::FontWeight::Medium, false),
-        (15.0, ior_cui::text::FontWeight::SemiBold, false),
-        (11.5, ior_cui::text::FontWeight::SemiBold, true),
-    ] {
-        let mut st = ior_cui::text::text_style(sz, wt, white);
-        st.mono_digits = mono;
-        let _ = ior_cui::text::measure_line("你好a1", st);
-    }
     CuiSessionState {
         canvas: new_canvas(1, 1, 1.0),
         bytes_buf: Vec::new(),
@@ -61,6 +57,7 @@ pub fn new_cui_state() -> CuiSessionState {
         hovered: HitTarget::None,
         last_static_sig: None,
         last_dims: RenderedDims::default(),
+        frame_gen: 0,
     }
 }
 
@@ -95,9 +92,17 @@ pub fn is_voice_overlay_active(engine: &IorEngine) -> bool {
 }
 
 /// True when the host shell should keep a 60fps animation timer armed.
+/// Reuses `engine.cui.last_model` to avoid rebuilding `CuiPanelModel` and
+/// recomputing candidate pages after every frame render.
 pub fn needs_animation(engine: &IorEngine) -> bool {
     if !engine.host.panel_visible {
         return false;
+    }
+    if !matches!(engine.cui.last_model, CuiPanelModel::Hidden) {
+        return anim::needs_animation(&engine.cui.last_model, &engine.cui.anim);
+    }
+    if is_voice_overlay_active(engine) {
+        return true;
     }
     let model = build_panel_model(engine);
     anim::needs_animation(&model, &engine.cui.anim)
@@ -127,6 +132,17 @@ pub fn hide_overlay(engine: &mut IorEngine) {
     render_cache::clear_cache(&mut engine.cui.cache);
 }
 
+/// Releases heap-allocated CUI framebuffers (`RenderCache`, `canvas`, `bytes_buf`)
+/// and thread-local text raster caches during extended idle periods.
+pub fn trim_idle_memory(engine: &mut IorEngine) {
+    render_cache::release_buffers(&mut engine.cui.cache);
+    engine.cui.canvas = new_canvas(1, 1, 1.0);
+    engine.cui.bytes_buf = Vec::new();
+    engine.cui.last_static_sig = None;
+    engine.cui.last_dims = RenderedDims::default();
+    ior_cui::text::clear_caches();
+}
+
 /// Renders the current engine panel into `engine.cui.bytes_buf` (premultiplied
 /// `[B, G, R, A]`) with integer backing scale (`w_px = logical_w * backing`,
 /// required by Wayland `wl_surface_set_buffer_scale` and macOS Retina).
@@ -136,7 +152,7 @@ pub fn render_frame(
     system_dark: bool,
     now_ms: u64,
 ) -> RenderedDims {
-    render_frame_inner(engine, display_scale, false, system_dark, now_ms)
+    render_frame_inner(engine, display_scale, false, true, system_dark, now_ms)
 }
 
 /// Renders the current engine panel at an exact (possibly fractional, e.g. 1.5x)
@@ -149,13 +165,38 @@ pub fn render_frame_exact(
     system_dark: bool,
     now_ms: u64,
 ) -> RenderedDims {
-    render_frame_inner(engine, pixel_scale, true, system_dark, now_ms)
+    render_frame_inner(engine, pixel_scale, true, true, system_dark, now_ms)
+}
+
+/// Zero-copy Rust-host variant of [`render_frame`]: renders directly into
+/// `engine.cui.canvas` without populating `engine.cui.bytes_buf`, and reports
+/// physical pixel damage rectangles on [`RenderedDims`].
+pub fn render_frame_canvas(
+    engine: &mut IorEngine,
+    display_scale: f32,
+    system_dark: bool,
+    now_ms: u64,
+) -> RenderedDims {
+    render_frame_inner(engine, display_scale, false, false, system_dark, now_ms)
+}
+
+/// Zero-copy Rust-host variant of [`render_frame_exact`]: renders directly into
+/// `engine.cui.canvas` at an exact fractional physical scale without populating
+/// `engine.cui.bytes_buf`.
+pub fn render_frame_exact_canvas(
+    engine: &mut IorEngine,
+    pixel_scale: f32,
+    system_dark: bool,
+    now_ms: u64,
+) -> RenderedDims {
+    render_frame_inner(engine, pixel_scale, true, false, system_dark, now_ms)
 }
 
 fn render_frame_inner(
     engine: &mut IorEngine,
     display_scale: f32,
     exact_fractional: bool,
+    export_bytes: bool,
     system_dark: bool,
     now_ms: u64,
 ) -> RenderedDims {
@@ -243,10 +284,12 @@ fn render_frame_inner(
         engine.cui.hovered,
     );
     let is_static = !anim::needs_animation(&model, &engine.cui.anim);
-    if is_static
-        && !model_changed
-        && engine.cui.last_static_sig == Some(static_sig)
-        && !engine.cui.bytes_buf.is_empty()
+    let output_ready = if export_bytes {
+        !engine.cui.bytes_buf.is_empty()
+    } else {
+        !engine.cui.canvas.pixels.is_empty() && engine.cui.last_dims.generation != 0
+    };
+    if is_static && !model_changed && engine.cui.last_static_sig == Some(static_sig) && output_ready
     {
         return engine.cui.last_dims;
     }
@@ -267,17 +310,36 @@ fn render_frame_inner(
         &engine.cui.scene,
         &frame_input,
     );
-    copy_bgra_bytes_exact(
-        &engine.cui.canvas,
-        target_w_px,
-        target_h_px,
-        &mut engine.cui.bytes_buf,
-    );
+    if export_bytes {
+        copy_bgra_bytes_exact(
+            &engine.cui.canvas,
+            target_w_px,
+            target_h_px,
+            &mut engine.cui.bytes_buf,
+        );
+    }
+    let mut dirty_rects = [[0u32; 4]; 4];
+    let dirty_count =
+        if engine.cui.canvas.width == target_w_px && engine.cui.canvas.height == target_h_px {
+            let src = render_cache::last_dirty_rects(&engine.cui.cache);
+            let n = src.len().min(4);
+            dirty_rects[..n].copy_from_slice(&src[..n]);
+            n as u8
+        } else if target_w_px > 0 && target_h_px > 0 {
+            dirty_rects[0] = [0, 0, target_w_px, target_h_px];
+            1
+        } else {
+            0
+        };
+    engine.cui.frame_gen = engine.cui.frame_gen.wrapping_add(1).max(1);
     let dims = RenderedDims {
         width_px: target_w_px,
         height_px: target_h_px,
         logical_w: out_logical_w,
         logical_h: out_logical_h,
+        generation: engine.cui.frame_gen,
+        dirty_rects,
+        dirty_count,
     };
     engine.cui.last_dims = dims;
     engine.cui.last_static_sig = is_static.then_some(static_sig);

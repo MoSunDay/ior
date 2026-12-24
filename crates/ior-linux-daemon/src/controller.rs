@@ -10,8 +10,9 @@ use ior_engine::cui_bridge;
 use ior_engine::engine_state::{self, IorEngine};
 use ior_engine::host_keys;
 use ior_engine::host_panel;
-use ior_engine::host_state::{self, ACT_CONSUMED, ACT_FILTER_ONLY};
+use ior_engine::host_state::{self, ACT_CONSUMED, ACT_FILTER_ONLY, ACT_UPDATE_UI};
 use ior_engine::keysym::{XK_SHIFT_L, XK_SHIFT_R};
+use ior_engine::voice;
 
 use crate::controller_actions::{
     active_focused_ic, apply_actions, clear_panel_owner, emit_commit, is_sensitive_ic,
@@ -101,7 +102,8 @@ pub fn focus_in(ctrl: &mut DaemonController, ic: IcId) -> Vec<ControllerEffect> 
     effects
 }
 
-/// Marks `ic` unfocused and hides any panel owned by it.
+/// Marks `ic` unfocused, clears any active composition or voice session owned
+/// by it, and hides its panel so stale preedit never leaks across windows.
 pub fn focus_out(ctrl: &mut DaemonController, ic: IcId) -> Vec<ControllerEffect> {
     let mut effects = Vec::new();
     let Some(rec) = ctrl.ics.get_mut(&ic) else {
@@ -109,12 +111,28 @@ pub fn focus_out(ctrl: &mut DaemonController, ic: IcId) -> Vec<ControllerEffect>
     };
     rec.focused = false;
     let frontend = rec.frontend;
-    if ctrl.focused_ic == Some(ic) {
+    let was_focused = ctrl.focused_ic == Some(ic);
+    let was_panel_owner = ctrl.panel_owner_ic == Some(ic);
+    if was_focused {
         ctrl.focused_ic = None;
         ctrl.consumed_key_ids.clear();
     }
-    if ctrl.panel_owner_ic == Some(ic) {
-        clear_panel_owner(ctrl, &mut effects);
+    let has_active_state = !ctrl.engine.session.raw.is_empty()
+        || !ctrl.engine.session.staged.is_empty()
+        || ctrl.engine.host.panel_visible
+        || ctrl.engine.host.delete_mode
+        || ctrl.engine.host.pin_mode
+        || voice::phase(&ctrl.engine.voice) != 0;
+    if (was_focused || was_panel_owner) && has_active_state {
+        let actions = host_panel::reset(&mut ctrl.engine);
+        apply_actions(ctrl, Some(ic), actions, &mut effects);
+    }
+    if was_panel_owner {
+        if ctrl.panel_owner_ic == Some(ic) {
+            clear_panel_owner(ctrl, &mut effects);
+        } else if !effects.contains(&ControllerEffect::HideCui) {
+            effects.push(ControllerEffect::HideCui);
+        }
         effects.push(ControllerEffect::ClearInlinePreedit { ic, frontend });
     }
     effects
@@ -227,6 +245,30 @@ pub fn select_candidate(
 ) -> Vec<ControllerEffect> {
     let target = ctrl.panel_owner_ic.or_else(|| active_focused_ic(ctrl));
     let actions = host_panel::select_candidate(&mut ctrl.engine, page_local_index);
+    let mut effects = Vec::new();
+    apply_actions(ctrl, target, actions, &mut effects);
+    effects
+}
+
+/// Navigates to the previous candidate page (used by D-Bus Fcitx `PrevPage`).
+pub fn page_prev(ctrl: &mut DaemonController) -> Vec<ControllerEffect> {
+    if !engine_state::page_prev(&mut ctrl.engine) {
+        return Vec::new();
+    }
+    let target = ctrl.panel_owner_ic.or_else(|| active_focused_ic(ctrl));
+    let actions = ACT_UPDATE_UI | host_panel::refresh_panel(&mut ctrl.engine);
+    let mut effects = Vec::new();
+    apply_actions(ctrl, target, actions, &mut effects);
+    effects
+}
+
+/// Navigates to the next candidate page (used by D-Bus Fcitx `NextPage`).
+pub fn page_next(ctrl: &mut DaemonController) -> Vec<ControllerEffect> {
+    if !engine_state::page_next(&mut ctrl.engine) {
+        return Vec::new();
+    }
+    let target = ctrl.panel_owner_ic.or_else(|| active_focused_ic(ctrl));
+    let actions = ACT_UPDATE_UI | host_panel::refresh_panel(&mut ctrl.engine);
     let mut effects = Vec::new();
     apply_actions(ctrl, target, actions, &mut effects);
     effects

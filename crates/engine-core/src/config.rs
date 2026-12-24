@@ -26,6 +26,22 @@ pub struct FuzzyConfig {
     pub in_ing: bool,
 }
 
+impl FuzzyConfig {
+    /// True when every fuzzy rule is disabled (enables zero-allocation fast
+    /// paths in the spelling pipeline and word lattice).
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        !self.z_zh
+            && !self.c_ch
+            && !self.s_sh
+            && !self.n_l
+            && !self.f_h
+            && !self.an_ang
+            && !self.en_eng
+            && !self.in_ing
+    }
+}
+
 /// Double-pinyin mode. `Off` keeps full-pinyin input; the three named
 /// schemes decode through the builtin tables bundled from
 /// `data/double-pinyin/*.tsv` (converted from the rime schema algebra);

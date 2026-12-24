@@ -5,7 +5,7 @@
 
 use std::env;
 use std::fs::{self, Permissions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -130,18 +130,21 @@ pub fn ctl_fd(srv: &CtlServer) -> RawFd {
     srv.listener.as_raw_fd()
 }
 
-/// Accepts all pending control connections and reads their command line.
+/// Accepts all pending control connections and reads their command line with
+/// strict short timeout (`25 ms`) and `256`-byte cap so a slow peer never
+/// stalls the main input event loop.
 pub fn accept_pending(srv: &CtlServer) -> Vec<(UnixStream, CtlCommand)> {
+    const MAX_CMD_BYTES: u64 = 256;
     let mut out = Vec::new();
     loop {
         match srv.listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
                 let mut line = String::new();
-                let mut reader = BufReader::new(&stream);
-                if reader.read_line(&mut line).is_ok() {
+                let mut reader = BufReader::new((&stream).take(MAX_CMD_BYTES));
+                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
                     out.push((stream, parse_ctl_command(&line)));
                 }
             }

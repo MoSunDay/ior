@@ -1,56 +1,17 @@
 //! # `.gram` — character n-gram language model (P2/M2b)
 //!
 //! A `.gram` file holds character unigram/bigram/trigram counts distilled
-//! from a pinyin→hanzi word list (dict-tools `train`: **within-word**
-//! character n-grams, weighted by word frequency — the only real signal
-//! available offline; corpus-level models are future data). engine-core
-//! parses it into a
-//! [`GramModel`] (zero I/O: bytes in, model out) and [`crate::beam`] scores
+//! from a pinyin→hanzi word list (`dict-tools train`). engine-core compiles it
+//! into a zero-copy [`GramModel`] backed by [`ByteStore`] (`IOGC` v1 sorted
+//! flat arrays + CJK direct range buckets) and [`crate::beam`] scores
 //! whole-sentence candidates with **Stupid Backoff** — trigram → bigram →
-//! unigram, fixed penalty [`BACKOFF_PENALTY`] = 0.4 per backoff level, no
-//! Katz re-normalization.
-//!
-//! ## Format (version 1 — this module doc is the authoritative spec)
-//!
-//! The writer is `dict_tools::gram` (`train` + `GramCounts::to_gram_bytes`);
-//! both ends are pinned byte-for-byte by `crates/bench/tests/gram_interlock.rs`
-//! and by golden-byte tests on each side. Multi-byte integers are
-//! little-endian; varints are strict LEB128 u32 (`.ior` v2 /
-//! `dict_tools::varint` encoding).
-//!
-//! ```text
-//! header (24 bytes):
-//!   0..6    magic "IOGRAM"
-//!   6       version u8 = 1
-//!   7       order  u8 = 3 (character trigram model)
-//!   8..12   unigram_count  u32 LE  (distinct keys in the unigram section)
-//!   12..16  bigram_count   u32 LE
-//!   16..20  trigram_count  u32 LE
-//!   20..24  total_weight   u32 LE  (sum of the stored unigram counts)
-//!
-//! body: three sections in order — unigram, bigram, trigram. Each section:
-//!   index area  `count` records of `varint(len) utf8-key`, keys distinct
-//!               and strictly ascending in utf8 byte order, each key holds
-//!               exactly as many chars as the section's order;
-//!   value area  `count` varints — the count of the i-th index key.
-//!               Counts are relative weights: the writer divides every count
-//!               by one common divisor when the raw unigram total exceeds
-//!               `u32::MAX`, then floors nonzero counts at 1, so the header
-//!               and per-key values always fit and still sum exactly.
-//! ```
-//!
-//! Readers reject bad magic, unsupported version/order, header counts that
-//! disagree with the body, mis-ordered or mis-sized keys, invalid utf8,
-//! truncated fields and trailing bytes; every error carries the offset or
-//! key index where it was detected ([`from_gram_bytes`]).
-//!
-//! Keys are stored packed (see [`bi_key`]/[`tri_key`]) so scoring does no
-//! string allocation; UTF-8 byte order equals code-point order, so the
-//! packed keys preserve the on-disk ordering.
+//! unigram, fixed penalty [`BACKOFF_PENALTY`] = 0.4 per backoff level.
 
-use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
+use crate::byte_store::ByteStore;
 use crate::lm_format::{parse_gram, RawGram};
+use crate::lm_image::{build_lm_image_bytes, LmImage};
 
 /// Magic bytes at the start of every `.gram` file (matches dict-tools).
 pub const GRAM_MAGIC: &[u8; 6] = b"IOGRAM";
@@ -64,59 +25,94 @@ pub const GRAM_ORDER: u8 = 3;
 /// Stupid Backoff multiplier per backoff level (trigram→bigram→unigram).
 pub const BACKOFF_PENALTY: f64 = 0.4;
 
-/// Squared backoff penalty (two levels skipped: trigram context and bigram).
-const BACKOFF_PENALTY2: f64 = BACKOFF_PENALTY * BACKOFF_PENALTY;
+/// `ln(BACKOFF_PENALTY)` precomputed to avoid calling `f64::ln` on every step.
+const LN_BACKOFF_1: f64 = -0.916_290_731_874_155_1;
+
+/// `ln(BACKOFF_PENALTY * BACKOFF_PENALTY)` precomputed.
+const LN_BACKOFF_2: f64 = -1.832_581_463_748_310_2;
 
 /// Pseudo-count credited to characters never seen in training, so unseen
 /// hanzi score very low but finite (no `-inf`/NaN ever enters a beam).
-const OOV_COUNT: f64 = 0.5;
+const LN_OOV_COUNT: f64 = -std::f64::consts::LN_2; // ln(0.5)
+
+const LN_LUT_MAX: usize = 4096;
+
+static LN_SMALL: OnceLock<Box<[f64; LN_LUT_MAX + 1]>> = OnceLock::new();
+
+#[inline]
+pub(crate) fn ln_u32(n: u32) -> f64 {
+    let idx = n as usize;
+    if idx <= LN_LUT_MAX {
+        let lut = LN_SMALL.get_or_init(|| {
+            let mut tbl = Box::new([0.0_f64; LN_LUT_MAX + 1]);
+            for (i, slot) in tbl.iter_mut().enumerate().skip(1) {
+                *slot = (i as f64).ln();
+            }
+            tbl
+        });
+        lut[idx]
+    } else {
+        f64::from(n).ln()
+    }
+}
+
+/// Pre-looked-up parent `(prev2, prev1)` context reused across all candidate
+/// words expanding from one surviving beam state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LmContext {
+    pub(crate) prev2: Option<char>,
+    pub(crate) prev1: Option<char>,
+    ln_ab: Option<f64>,
+    ln_b: Option<f64>,
+}
 
 /// Bits occupied by one char code inside packed n-gram keys (21 = full
 /// Unicode range).
 const CHAR_BITS: u32 = 21;
 
-/// Packs a char pair into a bigram map key.
+/// Packs a char pair into a bigram table key.
+#[inline]
 pub(crate) fn bi_key(a: char, b: char) -> u64 {
     ((a as u64) << CHAR_BITS) | b as u64
 }
 
-/// Packs a char triple into a trigram map key.
+/// Packs a char triple into a trigram table key.
+#[inline]
 pub(crate) fn tri_key(a: char, b: char, c: char) -> u64 {
     ((a as u64) << (2 * CHAR_BITS)) | ((b as u64) << CHAR_BITS) | c as u64
 }
 
-/// A parsed character-trigram model with Stupid Backoff scoring.
-///
-/// Immutable once parsed; scoring methods take everything they need as
-/// arguments and allocate nothing.
+/// A parsed character-trigram model with Stupid Backoff scoring backed by a
+/// zero-copy `IOGC` v1 image (`O(1)` `Clone` via `Arc`).
 #[derive(Debug, Clone)]
 pub struct GramModel {
-    /// Unigram count sum as f64 (denominator; at least 1.0).
-    total: f64,
-    /// Raw `total_weight` from the header.
-    total_raw: u32,
-    /// char code -> count.
-    unigrams: HashMap<u32, u32>,
-    /// [`bi_key`] -> count.
-    bigrams: HashMap<u64, u32>,
-    /// [`tri_key`] -> count.
-    trigrams: HashMap<u64, u32>,
+    image: Arc<LmImage>,
 }
 
 /// Parses a `.gram` buffer (as written by `dict-tools train`) into a model.
 pub fn from_gram_bytes(bytes: &[u8]) -> Result<GramModel, String> {
+    let img_bytes = compile_gram_image(bytes, 0)?;
+    from_image_store(ByteStore::from_vec(img_bytes))
+}
+
+/// Compiles a `.gram` buffer into a contiguous `IOGC` v1 image byte vector
+/// ready for `mmap` caching on disk.
+pub fn compile_gram_image(bytes: &[u8], source_fingerprint: u64) -> Result<Vec<u8>, String> {
     let RawGram {
         total,
         unigrams,
         bigrams,
         trigrams,
     } = parse_gram(bytes)?;
+    build_lm_image_bytes(total, &unigrams, &bigrams, &trigrams, source_fingerprint)
+}
+
+/// Wraps a pre-compiled `IOGC` v1 [`ByteStore`] (for example an `mmap` cache)
+/// in O(1) time with zero copies.
+pub fn from_image_store(store: ByteStore) -> Result<GramModel, String> {
+    let image = LmImage::from_store(store)?;
     Ok(GramModel {
-        total: f64::from(total).max(1.0),
-        total_raw: total,
-        unigrams,
-        bigrams,
-        trigrams,
+        image: Arc::new(image),
     })
 }
 
@@ -128,12 +124,101 @@ impl GramModel {
 
     /// Distinct-key counts per section: `(unigrams, bigrams, trigrams)`.
     pub fn counts(&self) -> (usize, usize, usize) {
-        (self.unigrams.len(), self.bigrams.len(), self.trigrams.len())
+        (
+            self.image.header.uni_count,
+            self.image.header.bi_count,
+            self.image.header.tri_count,
+        )
     }
 
     /// Sum of all unigram counts (the header `total_weight`).
     pub fn total_weight(&self) -> u32 {
-        self.total_raw
+        self.image.header.total_raw
+    }
+
+    /// True when backed by an external [`ByteStore`] (such as OS `mmap`).
+    pub fn is_external_backed(&self) -> bool {
+        self.image.is_external()
+    }
+
+    /// Hints to the backing read-only mapping that pages are cold and can be
+    /// reclaimed from process RSS until the next decode.
+    pub fn advise_cold(&self) {
+        self.image.advise_cold();
+    }
+
+    /// Returns the raw `IOGC` v1 image bytes for inspection or serialization.
+    pub fn image_bytes(&self) -> &[u8] {
+        self.image.as_bytes()
+    }
+
+    /// Returns the `source_fingerprint` recorded in the `IOGC` image header.
+    pub fn source_fingerprint(&self) -> u64 {
+        self.image.source_fingerprint()
+    }
+
+    /// Precomputes parent context denominators (`ln(c(prev2, prev1))` and
+    /// `ln(c(prev1))`) once per surviving beam state for reuse across all
+    /// outgoing lattice words.
+    #[inline]
+    pub(crate) fn prepare_ctx(&self, prev2: Option<char>, prev1: Option<char>) -> LmContext {
+        let ln_ab = match (prev2, prev1) {
+            (Some(a), Some(b)) => self.image.bigram(a, b).map(ln_u32),
+            _ => None,
+        };
+        let ln_b = prev1.and_then(|b| self.image.unigram(b).map(ln_u32));
+        LmContext {
+            prev2,
+            prev1,
+            ln_ab,
+            ln_b,
+        }
+    }
+
+    /// Evaluates [`GramModel::logp`] reusing precomputed parent denominators.
+    #[inline]
+    pub(crate) fn logp_with_ctx(&self, ctx: LmContext, next: char) -> f64 {
+        if let (Some(a), Some(b), Some(ln_ab)) = (ctx.prev2, ctx.prev1, ctx.ln_ab) {
+            if let Some(abc) = self.image.trigram(a, b, next) {
+                return ln_u32(abc) - ln_ab;
+            }
+        }
+        if let (Some(b), Some(ln_b)) = (ctx.prev1, ctx.ln_b) {
+            if let Some(bc) = self.image.bigram(b, next) {
+                return LN_BACKOFF_1 + ln_u32(bc) - ln_b;
+            }
+        }
+        let penalty = if ctx.prev1.is_some() {
+            LN_BACKOFF_2
+        } else {
+            0.0
+        };
+        let ln_c = match self.image.unigram(next) {
+            Some(seen) => ln_u32(seen),
+            None => LN_OOV_COUNT,
+        };
+        penalty + ln_c - self.image.ln_total_f64
+    }
+
+    /// Evaluates `logp(prev1, Some(c0), c1)` reusing the word's precomputed
+    /// backoff value `fallback_lp = logp(None, Some(c0), c1)` so trigram misses
+    /// skip redundant bigram/unigram lookups.
+    #[inline]
+    pub(crate) fn logp_second_char(
+        &self,
+        prev1: Option<char>,
+        c0: char,
+        c1: char,
+        fallback_lp: f64,
+    ) -> f64 {
+        if let Some(a) = prev1 {
+            if let Some(abc) = self.image.trigram(a, c0, c1) {
+                if let Some(ab) = self.image.bigram(a, c0) {
+                    return ln_u32(abc) - ln_u32(ab);
+                }
+            }
+        }
+        fallback_lp
     }
 
     /// log S(next | prev2 prev1) under Stupid Backoff:
@@ -144,33 +229,28 @@ impl GramModel {
     ///   the context itself is absent, i.e. at sentence start).
     ///
     /// Unseen characters score `0.4^k · OOV_COUNT/N` — low but finite.
+    #[inline]
     pub fn logp(&self, prev2: Option<char>, prev1: Option<char>, next: char) -> f64 {
         if let (Some(a), Some(b)) = (prev2, prev1) {
-            if let (Some(&abc), Some(&ab)) = (
-                self.trigrams.get(&tri_key(a, b, next)),
-                self.bigrams.get(&bi_key(a, b)),
-            ) {
-                return (f64::from(abc) / f64::from(ab)).ln();
+            if let Some(abc) = self.image.trigram(a, b, next) {
+                if let Some(ab) = self.image.bigram(a, b) {
+                    return ln_u32(abc) - ln_u32(ab);
+                }
             }
         }
         if let Some(b) = prev1 {
-            if let (Some(&bc), Some(&b_count)) = (
-                self.bigrams.get(&bi_key(b, next)),
-                self.unigrams.get(&(b as u32)),
-            ) {
-                return BACKOFF_PENALTY.ln() + (f64::from(bc) / f64::from(b_count)).ln();
+            if let Some(bc) = self.image.bigram(b, next) {
+                if let Some(b_count) = self.image.unigram(b) {
+                    return LN_BACKOFF_1 + ln_u32(bc) - ln_u32(b_count);
+                }
             }
         }
-        let penalty = if prev1.is_some() {
-            BACKOFF_PENALTY2.ln()
-        } else {
-            0.0
+        let penalty = if prev1.is_some() { LN_BACKOFF_2 } else { 0.0 };
+        let ln_c = match self.image.unigram(next) {
+            Some(seen) => ln_u32(seen),
+            None => LN_OOV_COUNT,
         };
-        let count = match self.unigrams.get(&(next as u32)) {
-            Some(&seen) => f64::from(seen),
-            None => OOV_COUNT,
-        };
-        penalty + (count / self.total).ln()
+        penalty + ln_c - self.image.ln_total_f64
     }
 
     /// Total log score of a whole hanzi string under [`GramModel::logp`].
@@ -190,10 +270,6 @@ impl GramModel {
 mod tests {
     use super::*;
 
-    /// Test-side mini writer implementing the module-doc spec (unigram +
-    /// bigram sections, single-byte counts; the production writer is
-    /// dict-tools `gram`, byte-compat pinned by the cross-crate test in
-    /// crates/bench/tests/gram_interlock.rs).
     fn gram_bytes(unigrams: &[(&str, u32)], bigrams: &[(&str, u32)]) -> Vec<u8> {
         let mut sorted: Vec<(&str, u32)> = unigrams.to_vec();
         sorted.sort_unstable();
@@ -232,24 +308,16 @@ mod tests {
 
     #[test]
     fn backoff_levels_order_sensibly() {
-        // 今=10 天=30 气=5; bigram 今天=8 (no trigram section here: the
-        // trigram level is exercised in trigram_level_beats_backoff_levels
-        // and end-to-end through dict-tools-trained models)
         let bytes = gram_bytes(&[("今", 10), ("天", 30), ("气", 5)], &[("今天", 8)]);
         let model = from_gram_bytes(&bytes).unwrap();
-        // sentence start: unigram level, no penalty
         let start = model.logp(None, None, '天');
         assert!((start - (30.0_f64 / 45.0).ln()).abs() < 1e-12);
-        // bigram level: 0.4 * 8/10
         let bigram = model.logp(None, Some('今'), '天');
         assert!((bigram - (0.4_f64 * 0.8).ln()).abs() < 1e-12);
-        // backoff to unigram: 0.16 * 30/45
         let backed = model.logp(None, Some('天'), '天');
         assert!((backed - (0.16_f64 * 30.0_f64 / 45.0).ln()).abs() < 1e-12);
-        // unseen char: 0.16 * 0.5/45, finite and lowest
         let oov = model.logp(None, Some('天'), '错');
         assert!(oov < backed && oov.is_finite());
-        // sequence scoring equals the per-char sum (今 first, then 天|今, 天|今天)
         let first = model.logp(None, None, '今');
         let seq = model.sequence_logp("今天天");
         assert!((seq - (first + bigram + backed)).abs() < 1e-12);
@@ -266,20 +334,67 @@ mod tests {
 
     #[test]
     fn trigram_level_beats_backoff_levels() {
-        // hand-built trigram section appended after the spec's two:
-        // 今=10 天=30, bigram 今天=8, trigram 今天天=2
         let mut out = gram_bytes(&[("今", 10), ("天", 30)], &[("今天", 8)]);
-        out[16] = 1; // header trigram_count: 0 -> 1 (total stays 10+30)
+        out[16] = 1;
         out.push("今天天".len() as u8);
         out.extend_from_slice("今天天".as_bytes());
         out.push(2);
         let model = from_gram_bytes(&out).unwrap();
         assert_eq!(model.counts(), (2, 1, 1));
-        // trigram 今天天=2 over context 今天=8, no backoff penalty
         let tri = model.logp(Some('今'), Some('天'), '天');
         assert!((tri - (2.0_f64 / 8.0).ln()).abs() < 1e-12);
-        // unseen trigram and unseen bigram back off to the unigram level
         let back = model.logp(Some('天'), Some('天'), '天');
         assert!((back - (0.16_f64 * 30.0 / 40.0).ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn iogc_buckets_match_exact_logp_and_clone_in_o1() {
+        // Build >= 1024 bigrams to exercise the CJK direct bucket index path.
+        let mut unis = Vec::new();
+        let mut bis = Vec::new();
+        let mut tris = Vec::new();
+        let base_chars: Vec<char> = (0..40u32)
+            .map(|i| char::from_u32(0x4E00 + i * 7).unwrap())
+            .collect();
+        for &c in &base_chars {
+            unis.push((c as u32, 100));
+        }
+        for &a in &base_chars {
+            for &b in &base_chars {
+                bis.push((bi_key(a, b), 20));
+            }
+        }
+        tris.push((tri_key(base_chars[0], base_chars[1], base_chars[2]), 5));
+        unis.sort_unstable();
+        bis.sort_unstable();
+        tris.sort_unstable();
+        let total_raw = (base_chars.len() as u32) * 100;
+        let img = build_lm_image_bytes(total_raw, &unis, &bis, &tris, 0x1234_5678).unwrap();
+        let m1 = from_image_store(ByteStore::from_vec(img.clone())).unwrap();
+        let m2 = m1.clone();
+        assert_eq!(m1.image_bytes().as_ptr(), m2.image_bytes().as_ptr());
+        assert_eq!(m1.source_fingerprint(), 0x1234_5678);
+        assert_eq!(m1.counts(), (40, 1600, 1));
+        let tri = m1.logp(Some(base_chars[0]), Some(base_chars[1]), base_chars[2]);
+        assert!((tri - (5.0_f64 / 20.0).ln()).abs() < 1e-12);
+        let bi = m1.logp(None, Some(base_chars[3]), base_chars[4]);
+        assert!((bi - (0.4_f64 * 20.0 / 100.0).ln()).abs() < 1e-12);
+        // Fast context & second-char helpers must match exact `logp`.
+        let ctx = m1.prepare_ctx(Some(base_chars[0]), Some(base_chars[1]));
+        assert!((m1.logp_with_ctx(ctx, base_chars[2]) - tri).abs() < 1e-12);
+        let fb = m1.logp(None, Some(base_chars[1]), base_chars[2]);
+        assert!(
+            (m1.logp_second_char(Some(base_chars[0]), base_chars[1], base_chars[2], fb) - tri)
+                .abs()
+                < 1e-12
+        );
+        assert!((m1.logp_second_char(None, base_chars[1], base_chars[2], fb) - fb).abs() < 1e-12);
+        for n in [1u32, 2, 17, 4096, 4097, 100_000] {
+            assert!((ln_u32(n) - f64::from(n).ln()).abs() < 1e-15);
+        }
+        // Corrupted checksum must fail cleanly.
+        let mut bad = img;
+        bad[112] ^= 0xaa;
+        assert!(from_image_store(ByteStore::from_vec(bad)).is_err());
     }
 }

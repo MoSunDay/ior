@@ -300,3 +300,117 @@ fn light_mode_siri_wave_has_strong_chromatic_contrast_and_overflow_never_collide
         );
     }
 }
+
+#[test]
+fn voice_dirty_rect_partial_restore_matches_full_render_bit_for_bit() {
+    use crate::color::{blend_luminous, blend_luminous_fast};
+    use crate::render_cache::{last_dirty_rects, release_buffers};
+
+    // 1. Verify `blend_luminous_fast` matches `blend_luminous` within <= 1 LSB across knee & linear zones.
+    for dst in [0u32, 0xFF141824, 0xCC2A3450, 0x80E0E8F4, 0xFFFFFFFF] {
+        for &(r, g, b, a) in &[
+            (0.05, 0.12, 0.22, 0.15),
+            (0.45, 0.72, 0.95, 0.40),
+            (1.10, 0.85, 0.30, 0.62),
+            (0.0, 0.0, 0.0, 0.0),
+        ] {
+            let ref_px = blend_luminous(dst, r, g, b, a);
+            let fast_px = blend_luminous_fast(dst, r, g, b, a);
+            for shift in [0u32, 8, 16, 24] {
+                let d =
+                    (((ref_px >> shift) & 0xFF) as i32 - ((fast_px >> shift) & 0xFF) as i32).abs();
+                assert!(
+                    d <= 1,
+                    "blend_luminous_fast channel diff > 1 (ref={ref_px:#x} fast={fast_px:#x})"
+                );
+            }
+        }
+    }
+
+    // 2. Verify consecutive 60fps voice frames using partial dirty-rect restore are BIT-IDENTICAL (max diff == 0)
+    //    to fresh full-frame renders across both Dark and Light themes!
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let model = sample_voice_model(SiriPhase::VoiceRecording);
+        let scene = compute_layout(&model);
+        let mut cache = RenderCache::default();
+        let mut cached_canvas = new_canvas(1, 1, 2.0);
+        let mut full_canvas = new_canvas(1, 1, 2.0);
+
+        let frame1 = CuiFrameInput {
+            theme,
+            opacity: 0.94,
+            scale: 2.0,
+            time_sec: 0.40,
+            energy: sample_energy(),
+            hovered: HitTarget::None,
+            fade_alpha: 1.0,
+            siri_palette_override: None,
+        };
+        let frame2 = CuiFrameInput {
+            time_sec: 0.40 + 1.0 / 60.0,
+            energy: AudioEnergy {
+                rms: 0.35,
+                peak: 0.50,
+                bands: [0.30, 0.45, 0.55, 0.25],
+                voiced: true,
+                is_tts: false,
+            },
+            ..frame1
+        };
+
+        // Frame 1: cold populate -> full dirty rect.
+        render_scene_cached(&mut cache, &mut cached_canvas, &scene, &frame1);
+        assert_eq!(last_dirty_rects(&cache).len(), 1);
+        assert_eq!(
+            last_dirty_rects(&cache)[0],
+            [0, 0, cached_canvas.width, cached_canvas.height]
+        );
+
+        // Frame 2: steady 60fps -> partial dirty-rect restore (shimmer + orb + wave).
+        render_scene_cached(&mut cache, &mut cached_canvas, &scene, &frame2);
+        let dirty = last_dirty_rects(&cache);
+        assert_eq!(
+            dirty.len(),
+            3,
+            "steady voice frame must emit 3 partial dirty rects"
+        );
+        let dirty_area: u64 = dirty
+            .iter()
+            .map(|r| u64::from(r[2]) * u64::from(r[3]))
+            .sum();
+        let full_area = u64::from(cached_canvas.width) * u64::from(cached_canvas.height);
+        assert!(
+            dirty_area * 3 < full_area,
+            "partial dirty area ({dirty_area}) must stay < 33% of full canvas ({full_area})"
+        );
+
+        render_scene(&mut full_canvas, &scene, &frame2);
+        assert_eq!(cached_canvas.width, full_canvas.width);
+        assert_eq!(cached_canvas.height, full_canvas.height);
+        let max_diff = cached_canvas
+            .pixels
+            .iter()
+            .zip(full_canvas.pixels.iter())
+            .map(|(&a, &b)| {
+                [0u32, 8, 16, 24]
+                    .into_iter()
+                    .map(|sh| (((a >> sh) & 0xFF) as i32 - ((b >> sh) & 0xFF) as i32).abs())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_diff, 0,
+            "partial dirty-rect restore must match full render bit-for-bit (theme={theme:?})"
+        );
+
+        // 3. Passing a different canvas or fade < 1.0 must fall back to full restore cleanly.
+        let mut other_canvas = new_canvas(scene.logical_w, scene.logical_h, 2.0);
+        render_scene_cached(&mut cache, &mut other_canvas, &scene, &frame2);
+        assert_eq!(other_canvas.pixels, full_canvas.pixels);
+
+        release_buffers(&mut cache);
+        assert!(last_dirty_rects(&cache).is_empty());
+    }
+}

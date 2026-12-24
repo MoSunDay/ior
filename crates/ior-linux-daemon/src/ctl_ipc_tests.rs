@@ -11,6 +11,7 @@ use crate::controller;
 use crate::ctl_ipc::{self, CtlCommand, StatusReport};
 use crate::cui_presenter;
 use crate::daemon_effects::{self, DaemonRuntime};
+use crate::daemon_x11_retry;
 use crate::dbus_fcitx;
 use crate::dbus_ibus;
 use crate::sys_loop;
@@ -40,6 +41,8 @@ fn new_headless_runtime() -> DaemonRuntime {
         ibus: dbus_ibus::new_ibus_portal(),
         tray: tray_sni::new_tray_sni(),
         xim: None,
+        x11_attach: daemon_x11_retry::new_x11_attach_state(false, "ior".to_string()),
+        idle_trim_armed: false,
     }
 }
 
@@ -143,4 +146,43 @@ fn ctl_doctor_probe_is_non_intrusive_and_reports_host() {
     let json = ctl_ipc::format_doctor_json(&rep);
     assert!(json.contains("\"ok\":true"));
     eprintln!("[05-2 doctor probe]\n{text}");
+}
+
+#[test]
+fn x11_retry_discovers_sorted_sockets_and_bounds_backoff() {
+    let dir = std::env::temp_dir().join(format!("ior-x11-sock-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("X2"), b"").expect("X2");
+    fs::write(dir.join("X0"), b"").expect("X0");
+    fs::write(dir.join("Xbad"), b"").expect("Xbad");
+    fs::write(dir.join("other"), b"").expect("other");
+
+    let list = daemon_x11_retry::discover_x11_displays_in(Some(":1"), &dir);
+    assert_eq!(list, vec![":1", ":0", ":2"]);
+    let list2 = daemon_x11_retry::discover_x11_displays_in(None, &dir);
+    assert_eq!(list2, vec![":0", ":2"]);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(daemon_x11_retry::next_retry_delay_ms(0), Some(500));
+    assert_eq!(
+        daemon_x11_retry::next_retry_delay_ms(daemon_x11_retry::X11_RETRY_DELAYS_MS.len()),
+        None,
+        "retry timer must stop permanently after bounded attempts"
+    );
+}
+
+#[test]
+fn ctl_ipc_does_not_hang_on_silent_client() {
+    let sock = temp_sock_path("silent");
+    let srv = ctl_ipc::bind_ctl_server(&sock).expect("bind");
+    let _silent = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
+    let t0 = std::time::Instant::now();
+    let cmds = ctl_ipc::accept_pending(&srv);
+    assert!(cmds.is_empty());
+    assert!(
+        t0.elapsed() < Duration::from_millis(120),
+        "silent client must not stall event loop"
+    );
+    drop(srv);
 }

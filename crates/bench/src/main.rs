@@ -13,6 +13,8 @@
 //! Timing uses `std::time::Instant` with median-of-runs / percentile
 //! statistics; there are no external dependencies (no criterion).
 
+mod daemon_perf;
+mod daemon_perf_sub;
 mod modern_sentence;
 mod sentence;
 mod synth;
@@ -31,6 +33,7 @@ USAGE:
     ior-bench --dict <path.ior>   benchmark cold-load and lookup on a real .ior file
     ior-bench --sentence <gram> <dict1.ior> [dict2.ior ...]
                                   benchmark modern whole-sentence decode accuracy & latency
+    ior-bench --daemon-perf       benchmark end-to-end daemon load, memory, decode & CUI render
 
 OPTIONS:
     -h, --help    print this help and exit
@@ -91,6 +94,19 @@ fn main() {
                 Ok(report) => {
                     println!("modern whole-sentence benchmark ({})", gram.display());
                     print_rows(&report.rows);
+                }
+                Err(err) => {
+                    eprintln!("ior-bench: {err}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        Some("--daemon-perf") => {
+            match daemon_perf::run_daemon_perf() {
+                Ok(rows) => {
+                    println!("ior-daemon end-to-end CPU/Mem/Render benchmark");
+                    print_rows(&rows);
                 }
                 Err(err) => {
                     eprintln!("ior-bench: {err}");

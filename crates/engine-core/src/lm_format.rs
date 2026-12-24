@@ -1,26 +1,22 @@
 //! Byte-level `.gram` reader primitives (P2/M2b).
 //!
-//! This module only turns bytes into raw count maps with precise,
-//! offset-carrying errors; the authoritative format spec, the packed-key
-//! convention and the scoring model live in [`crate::lm`]. Kept separate
-//! so `lm.rs` stays focused on the model.
-
-use std::collections::HashMap;
-use std::hash::Hash;
+//! Turns `.gram` bytes into strictly ascending packed count tables with
+//! precise, offset-carrying errors and zero per-key `Vec<char>` heap
+//! allocations.
 
 use crate::lm::{bi_key, tri_key, GRAM_MAGIC, GRAM_ORDER, GRAM_VERSION};
 
-/// Raw parsed `.gram` counts before [`crate::lm`] wraps them into a model.
+/// Raw parsed `.gram` tables in strictly ascending packed-key order.
 #[derive(Debug)]
 pub(crate) struct RawGram {
     /// Sum of all unigram counts (denominator of the unigram level).
     pub total: u32,
-    /// char code -> count.
-    pub unigrams: HashMap<u32, u32>,
-    /// packed char pair -> count (see [`bi_key`]).
-    pub bigrams: HashMap<u64, u32>,
-    /// packed char triple -> count (see [`tri_key`]).
-    pub trigrams: HashMap<u64, u32>,
+    /// Sorted `(char_u32, count)` pairs.
+    pub unigrams: Vec<(u32, u32)>,
+    /// Sorted `(bi_key, count)` pairs.
+    pub bigrams: Vec<(u64, u32)>,
+    /// Sorted `(tri_key, count)` pairs.
+    pub trigrams: Vec<(u64, u32)>,
 }
 
 /// Fixed header size: magic (6) + version (1) + order (1) + 4 x u32.
@@ -66,7 +62,7 @@ pub(crate) fn parse_gram(bytes: &[u8]) -> Result<RawGram, String> {
             bytes.len()
         ));
     }
-    let sum: u64 = unigrams.values().map(|&count| u64::from(count)).sum();
+    let sum: u64 = unigrams.iter().map(|&(_, count)| u64::from(count)).sum();
     if sum != u64::from(total) {
         return Err(format!(
             "total weight mismatch: header says {total}, unigram counts sum to {sum}"
@@ -80,21 +76,23 @@ pub(crate) fn parse_gram(bytes: &[u8]) -> Result<RawGram, String> {
     })
 }
 
-/// Parses one section: `count` index records (`varint(len)` + utf8 key,
-/// strictly ascending in byte order, exactly the chars its order demands)
-/// followed by `count` varint values zipped by position.
+/// Parses one section: `count` strictly ascending keys followed by `count`
+/// varint values zipped by position into a flat pre-sized vector.
 fn parse_section<K, F>(
     bytes: &[u8],
     mut pos: usize,
     count: u32,
     name: &str,
     pack: F,
-) -> Result<(HashMap<K, u32>, usize), String>
+) -> Result<(Vec<(K, u32)>, usize), String>
 where
-    K: Hash + Eq + Copy,
+    K: Copy,
     F: Fn(&str) -> Result<K, String>,
 {
-    let mut keys: Vec<K> = Vec::new();
+    let cap = usize::try_from(count)
+        .unwrap_or(0)
+        .min(bytes.len().saturating_sub(pos));
+    let mut rows: Vec<(K, u32)> = Vec::with_capacity(cap);
     let mut previous: Option<&str> = None;
     for index in 0..count {
         let no = index + 1;
@@ -109,21 +107,22 @@ where
                 ));
             }
         }
-        keys.push(pack(key).map_err(|err| format!("{name} key {no} {key:?}: {err}"))?);
+        let packed = pack(key).map_err(|err| format!("{name} key {no} {key:?}: {err}"))?;
+        rows.push((packed, 0));
         previous = Some(key);
         pos = next;
     }
-    let mut map: HashMap<K, u32> = HashMap::new();
-    for (index, key) in keys.iter().enumerate() {
+    for (index, row) in rows.iter_mut().enumerate() {
         let (value, next) = read_varint(bytes, pos)
             .map_err(|err| format!("{name} key {} value: {err}", index + 1))?;
-        map.insert(*key, value);
+        row.1 = value;
         pos = next;
     }
-    Ok((map, pos))
+    Ok((rows, pos))
 }
 
-/// Packs a one-char unigram key (validated; error text names the rule).
+/// Packs a one-char unigram key with zero heap allocation.
+#[inline]
 fn pack_unigram(key: &str) -> Result<u32, String> {
     let mut chars = key.chars();
     match (chars.next(), chars.next()) {
@@ -132,25 +131,26 @@ fn pack_unigram(key: &str) -> Result<u32, String> {
     }
 }
 
-/// Packs a two-char bigram key (validated).
+/// Packs a two-char bigram key with zero heap allocation.
+#[inline]
 fn pack_bigram(key: &str) -> Result<u64, String> {
-    let chars: Vec<char> = key.chars().collect();
-    if chars.len() != 2 {
-        return Err("must hold exactly two chars".to_string());
+    let mut chars = key.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(a), Some(b), None) => Ok(bi_key(a, b)),
+        _ => Err("must hold exactly two chars".to_string()),
     }
-    Ok(bi_key(chars[0], chars[1]))
 }
 
-/// Packs a three-char trigram key (validated).
+/// Packs a three-char trigram key with zero heap allocation.
+#[inline]
 fn pack_trigram(key: &str) -> Result<u64, String> {
-    let chars: Vec<char> = key.chars().collect();
-    if chars.len() != 3 {
-        return Err("must hold exactly three chars".to_string());
+    let mut chars = key.chars();
+    match (chars.next(), chars.next(), chars.next(), chars.next()) {
+        (Some(a), Some(b), Some(c), None) => Ok(tri_key(a, b, c)),
+        _ => Err("must hold exactly three chars".to_string()),
     }
-    Ok(tri_key(chars[0], chars[1], chars[2]))
 }
 
-/// Reads one byte at `pos`; returns `(value, next_pos)`.
 fn read_u8(bytes: &[u8], pos: usize) -> Result<(u8, usize), String> {
     bytes
         .get(pos)
@@ -158,17 +158,16 @@ fn read_u8(bytes: &[u8], pos: usize) -> Result<(u8, usize), String> {
         .ok_or_else(|| truncated(1, pos, bytes.len()))
 }
 
-/// Reads one little-endian u32 at `pos`; returns `(value, next_pos)`.
 fn read_u32(bytes: &[u8], pos: usize) -> Result<(u32, usize), String> {
     let raw = bytes
         .get(pos..pos.saturating_add(4))
         .ok_or_else(|| truncated(4, pos, bytes.len()))?;
-    let mut buf = [0u8; 4];
-    buf.copy_from_slice(raw);
-    Ok((u32::from_le_bytes(buf), pos + 4))
+    Ok((
+        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        pos + 4,
+    ))
 }
 
-/// Reads one strict LEB128 u32 varint at `pos` (same rules as `.ior` v2).
 fn read_varint(bytes: &[u8], pos: usize) -> Result<(u32, usize), String> {
     let mut result: u32 = 0;
     let mut shift: u32 = 0;
@@ -191,7 +190,6 @@ fn read_varint(bytes: &[u8], pos: usize) -> Result<(u32, usize), String> {
     }
 }
 
-/// Reads `len` utf8 bytes at `pos`, validating the length against the buffer.
 fn read_sized(bytes: &[u8], pos: usize, len: u32) -> Result<(&str, usize), String> {
     let len = usize::try_from(len).map_err(|_| format!("string length {len} out of range"))?;
     let end = pos
@@ -208,7 +206,6 @@ fn read_sized(bytes: &[u8], pos: usize, len: u32) -> Result<(&str, usize), Strin
         .map_err(|err| format!("invalid utf-8 at offset {pos}: {err}"))
 }
 
-/// Describes a truncated read.
 fn truncated(needed: usize, pos: usize, len: usize) -> String {
     format!("truncated data: need {needed} byte(s) at offset {pos}, buffer is {len} byte(s)")
 }
@@ -217,7 +214,6 @@ fn truncated(needed: usize, pos: usize, len: usize) -> String {
 mod tests {
     use super::*;
 
-    /// Hand-assembled valid .gram: unigrams 你=8 好=8 金=3, bigram 你好=8.
     fn sample() -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(GRAM_MAGIC);
@@ -244,8 +240,8 @@ mod tests {
         assert_eq!(gram.unigrams.len(), 3);
         assert_eq!(gram.bigrams.len(), 1);
         assert!(gram.trigrams.is_empty());
-        assert_eq!(gram.unigrams[&('你' as u32)], 8);
-        assert_eq!(gram.bigrams[&bi_key('你', '好')], 8);
+        assert!(gram.unigrams.contains(&('你' as u32, 8)));
+        assert!(gram.bigrams.contains(&(bi_key('你', '好'), 8)));
     }
 
     #[test]
@@ -267,25 +263,21 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_counts_trailing_and_unsorted_keys() {
-        // truncated body
         let mut bytes = sample();
         bytes.truncate(bytes.len() - 1);
         assert!(parse_gram(&bytes).unwrap_err().contains("truncated"));
-        // total weight altered
         let mut bytes = sample();
         bytes[23] = 20;
         assert!(parse_gram(&bytes)
             .unwrap_err()
             .contains("total weight mismatch"));
-        // trailing junk
         let mut bytes = sample();
         bytes.push(0);
         assert!(parse_gram(&bytes).unwrap_err().contains("trailing data"));
-        // unigram keys swapped out of ascending order
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&sample()[..24]);
-        bytes.extend_from_slice(&[3, 0xe5, 0xa5, 0xbd]); // 好 first...
-        bytes.extend_from_slice(&[3, 0xe4, 0xbd, 0xa0]); // ...then 你: descending
+        bytes.extend_from_slice(&[3, 0xe5, 0xa5, 0xbd]);
+        bytes.extend_from_slice(&[3, 0xe4, 0xbd, 0xa0]);
         bytes.extend_from_slice(&[3, 0xe9, 0x87, 0x91]);
         bytes.extend_from_slice(&[8, 8, 3]);
         bytes.extend_from_slice(&[6]);
@@ -298,14 +290,13 @@ mod tests {
 
     #[test]
     fn rejects_wrong_key_widths() {
-        // bigram section key holds three chars
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&sample()[..24]);
         bytes.extend_from_slice(&[3, 0xe4, 0xbd, 0xa0]);
         bytes.extend_from_slice(&[3, 0xe5, 0xa5, 0xbd]);
         bytes.extend_from_slice(&[3, 0xe9, 0x87, 0x91]);
         bytes.extend_from_slice(&[8, 8, 3]);
-        bytes.extend_from_slice(&[9]); // len 9 = three chars
+        bytes.extend_from_slice(&[9]);
         bytes.extend_from_slice("你好金".as_bytes());
         bytes.extend_from_slice(&[8]);
         assert!(

@@ -17,6 +17,14 @@
 //! bytes; reading/writing them belongs to the host (addon) layer.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static USER_DICT_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_rev() -> u64 {
+    USER_DICT_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 use crate::annotator;
 use crate::dict::Dictionary;
@@ -43,6 +51,7 @@ pub struct PromotionCandidate {
 #[derive(Debug, Default, Clone)]
 pub struct UserDict {
     pub(crate) entries: HashMap<String, Vec<(String, u32)>>,
+    pub(crate) revision: u64,
 }
 
 /// Creates an empty user dictionary.
@@ -68,6 +77,7 @@ pub(crate) fn add(u: &mut UserDict, key: &str, hanzi: &str, freq: u32) {
         None => vals.push((hanzi.to_string(), freq)),
     }
     sort_entries(vals);
+    u.revision = next_rev();
 }
 
 /// Merges `other` into `u` with learn semantics: matching entries have
@@ -103,6 +113,7 @@ pub fn forget(u: &mut UserDict, pinyin: &str, hanzi: &str) -> bool {
     if vals.is_empty() {
         u.entries.remove(&key);
     }
+    u.revision = next_rev();
     true
 }
 
@@ -137,6 +148,7 @@ pub fn decay(u: &mut UserDict, elapsed_secs: u64, half_life_secs: u64) {
     for key in dead_keys {
         u.entries.remove(&key);
     }
+    u.revision = next_rev();
 }
 
 /// Returns a clone of the entries stored for `key` (empty when unknown).
@@ -174,7 +186,6 @@ pub fn recommend_promotions(
     };
     let mut best_by_term: BTreeMap<&str, (&str, u32)> = BTreeMap::new();
     for (key, vals) in &user.entries {
-        let static_hits = static_dict.lookup(key);
         for (hanzi, freq) in vals {
             if *freq < threshold {
                 continue;
@@ -186,7 +197,7 @@ pub fn recommend_promotions(
             if lexicon::get(lexicon, hanzi).is_some() {
                 continue;
             }
-            if static_hits.is_some_and(|hits| hits.iter().any(|(h, _)| h == hanzi)) {
+            if static_dict.contains_entry(key, hanzi) {
                 continue;
             }
             match best_by_term.get(hanzi.as_str()) {

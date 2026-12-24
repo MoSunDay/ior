@@ -66,6 +66,20 @@ read_systemd_env_var() {
     systemctl --user show-environment 2>/dev/null | sed -n "s/^${key}=//p" | head -n1 || true
 }
 
+find_live_x11_display() {
+    local sock num
+    for sock in /tmp/.X11-unix/X*; do
+        [ -S "$sock" ] || continue
+        num="${sock#/tmp/.X11-unix/X}"
+        case "$num" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        printf ':%s\n' "$num"
+        return 0
+    done
+    return 1
+}
+
 start_wayland() {
     local bin="$1"
     local wl_disp="$2"
@@ -112,10 +126,14 @@ while [ "$i" -lt 300 ]; do
     if [ "$sess_type" != "x11" ] && wl_disp="$(find_live_wayland_display)"; then
         if [ -z "${DISPLAY:-}" ]; then
             j=0
-            while [ "$j" -lt 10 ]; do
+            while [ "$j" -lt 30 ]; do
                 sd_disp="$(read_systemd_env_var DISPLAY)"
                 if [ -n "$sd_disp" ]; then
                     export DISPLAY="$sd_disp"
+                    break
+                fi
+                if x_sock="$(find_live_x11_display)"; then
+                    export DISPLAY="$x_sock"
                     break
                 fi
                 sleep 0.1

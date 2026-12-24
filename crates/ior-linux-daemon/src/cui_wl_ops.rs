@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use crate::cui_wl::{CuiFrame, CuiPlacement, CuiWlState};
+use crate::cui_wl::{CuiFrame, CuiPixelSource, CuiPlacement, CuiWlState};
 use crate::cui_wl_cb::LAYER_LISTENER;
 use crate::cui_wl_shm;
 use crate::wl_im_proto::{
@@ -28,13 +28,123 @@ pub(crate) fn valid_frame_args(st: &CuiWlState, frame: CuiFrame<'_>) -> bool {
     {
         return false;
     }
-    let Some(need) = (frame.width_px as usize)
-        .checked_mul(frame.height_px as usize)
+    let has_pixels = match frame.pixels {
+        CuiPixelSource::BgraBytes(bytes) => (frame.width_px as usize)
+            .checked_mul(frame.height_px as usize)
+            .and_then(|n| n.checked_mul(4))
+            .is_some_and(|need| bytes.len() >= need),
+        CuiPixelSource::CanvasU32 {
+            pixels,
+            width,
+            height,
+        } => {
+            width > 0
+                && height > 0
+                && (width as usize)
+                    .checked_mul(height as usize)
+                    .is_some_and(|need| pixels.len() >= need)
+        }
+    };
+    has_pixels && unsafe { wl_display_get_error(st.display) == 0 }
+}
+
+/// Copies `source` into tightly-packed little-endian premultiplied BGRA bytes
+/// of exact `(target_w, target_h)` (used for X11 `last_frame` and pending async
+/// layer-shell configure stash).
+pub(crate) fn copy_pixel_source_to_bgra(
+    source: CuiPixelSource<'_>,
+    target_w: u32,
+    target_h: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    let Some(need) = (target_w as usize)
+        .checked_mul(target_h as usize)
         .and_then(|n| n.checked_mul(4))
     else {
         return false;
     };
-    frame.pixels.len() >= need && unsafe { wl_display_get_error(st.display) == 0 }
+    match source {
+        CuiPixelSource::BgraBytes(bytes) => {
+            if bytes.len() < need {
+                return false;
+            }
+            out.clear();
+            out.extend_from_slice(&bytes[..need]);
+            true
+        }
+        CuiPixelSource::CanvasU32 {
+            pixels,
+            width,
+            height,
+        } => {
+            let Some(src_n) = (width as usize).checked_mul(height as usize) else {
+                return false;
+            };
+            if pixels.len() < src_n {
+                return false;
+            }
+            if width == target_w && height == target_h {
+                out.resize(need, 0);
+                for (dst, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels.iter()) {
+                    *dst = px.to_le_bytes();
+                }
+                return true;
+            }
+            out.clear();
+            out.resize(need, 0);
+            let copy_w = (width as usize).min(target_w as usize);
+            let copy_h = (height as usize).min(target_h as usize);
+            let src_w = width as usize;
+            let dst_w = target_w as usize;
+            for y in 0..copy_h {
+                let src_row = &pixels[y * src_w..y * src_w + copy_w];
+                let dst_off = y * dst_w * 4;
+                let dst_row = &mut out[dst_off..dst_off + copy_w * 4];
+                for (dst, &px) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_row.iter())
+                {
+                    *dst = px.to_le_bytes();
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Resolves the Wayland `wl_surface` damage opcode (`9 = damage_buffer` for
+/// `ver >= 4`, else `2 = damage`) and clamped rectangles to submit.
+pub(crate) fn resolve_damage_rects(
+    dirty_rects: &[[u32; 4]],
+    width_px: u32,
+    height_px: u32,
+    same_surface_and_size: bool,
+    surface_ver: u32,
+) -> (u32, [[i32; 4]; 4], usize) {
+    let use_damage_buffer = surface_ver >= 4;
+    let dmg_op = if use_damage_buffer { 9 } else { 2 };
+    let mut out = [[0i32; 4]; 4];
+    if use_damage_buffer && same_surface_and_size && !dirty_rects.is_empty() {
+        let mut n = 0usize;
+        for &[rx, ry, rw, rh] in dirty_rects.iter().take(4) {
+            if rx >= width_px || ry >= height_px || rw == 0 || rh == 0 {
+                continue;
+            }
+            let cw = rw.min(width_px - rx);
+            let ch = rh.min(height_px - ry);
+            if cw > 0 && ch > 0 {
+                out[n] = [rx as i32, ry as i32, cw as i32, ch as i32];
+                n += 1;
+            }
+        }
+        if n > 0 {
+            return (dmg_op, out, n);
+        }
+    }
+    out[0] = [0, 0, width_px as i32, height_px as i32];
+    (dmg_op, out, 1)
 }
 
 pub(crate) fn release_pointer_proxy(slot: &mut *mut WlProxy) {
@@ -145,41 +255,49 @@ pub(crate) fn apply_input_region(compositor: *mut WlProxy, surf: *mut WlProxy, p
 pub(crate) fn commit_pixels_to_surface(
     st: &mut CuiWlState,
     surf: *mut WlProxy,
-    pixels: &[u8],
+    pixels: CuiPixelSource<'_>,
     width_px: u32,
     height_px: u32,
     buf_scale: i32,
+    dirty_rects: &[[u32; 4]],
 ) -> bool {
-    let idx = cui_wl_shm::select_free_slot_index(&st.shm_buf);
+    let idx = cui_wl_shm::acquire_free_slot_index(&mut st.shm_buf);
     let slot = &mut st.shm_buf.slots[idx];
     if !unsafe { cui_wl_shm::ensure_slot(st.shm, slot, width_px, height_px) } {
         return false;
     }
-    if !cui_wl_shm::write_slot_pixels(slot, pixels) {
+    let wrote = match pixels {
+        CuiPixelSource::BgraBytes(bytes) => cui_wl_shm::write_slot_pixels(slot, bytes),
+        CuiPixelSource::CanvasU32 {
+            pixels: u32s,
+            width,
+            height,
+        } => cui_wl_shm::write_slot_canvas_u32(slot, u32s, width, height),
+    };
+    if !wrote {
         return false;
     }
+    let same_surf_size = st.last_committed_surf == surf
+        && st.last_committed_w == width_px
+        && st.last_committed_h == height_px;
     unsafe {
         let ver = wl_proxy_get_version(surf);
         if ver >= 3 {
             wl_proxy_marshal_flags(surf, 8, ptr::null(), ver, 0, buf_scale);
         }
         wl_proxy_marshal_flags(surf, 1, ptr::null(), ver, 0, slot.buffer, 0i32, 0i32);
-        let dmg_op = if ver >= 4 { 9 } else { 2 };
-        wl_proxy_marshal_flags(
-            surf,
-            dmg_op,
-            ptr::null(),
-            ver,
-            0,
-            0i32,
-            0i32,
-            width_px as i32,
-            height_px as i32,
-        );
+        let (dmg_op, rects, count) =
+            resolve_damage_rects(dirty_rects, width_px, height_px, same_surf_size, ver);
+        for &[dx, dy, dw, dh] in &rects[..count] {
+            wl_proxy_marshal_flags(surf, dmg_op, ptr::null(), ver, 0, dx, dy, dw, dh);
+        }
         slot.busy = true;
         wl_proxy_marshal_flags(surf, 6, ptr::null(), ver, 0);
         let _ = wl_display_flush(st.display);
     }
+    st.last_committed_surf = surf;
+    st.last_committed_w = width_px;
+    st.last_committed_h = height_px;
     true
 }
 
@@ -280,6 +398,11 @@ pub(crate) fn ensure_layer_surface_async(
 
 pub(crate) fn destroy_panel_v1_objects(st: &mut CuiWlState) {
     st.panel_v1_visible = false;
+    if st.last_committed_surf == st.panel_v1_surface {
+        st.last_committed_surf = ptr::null_mut();
+        st.last_committed_w = 0;
+        st.last_committed_h = 0;
+    }
     // Destroy `wl_surface` FIRST so Wayfire `input-method-v1` runs
     // `surface.events.destroy` cleanly before dropping the role proxy.
     if !st.panel_v1_surface.is_null() {
@@ -294,6 +417,11 @@ pub(crate) fn destroy_panel_v1_objects(st: &mut CuiWlState) {
 
 pub(crate) fn destroy_popup_objects(st: &mut CuiWlState) {
     st.popup_visible = false;
+    if st.last_committed_surf == st.popup_surface {
+        st.last_committed_surf = ptr::null_mut();
+        st.last_committed_w = 0;
+        st.last_committed_h = 0;
+    }
     st.popup_im_proxy = ptr::null_mut();
     if !st.popup_role.is_null() {
         unsafe {
@@ -316,8 +444,14 @@ pub(crate) fn destroy_popup_objects(st: &mut CuiWlState) {
 pub(crate) fn destroy_layer_objects(st: &mut CuiWlState) {
     st.layer_visible = false;
     st.layer_configured = false;
+    if st.last_committed_surf == st.layer_surface_wl {
+        st.last_committed_surf = ptr::null_mut();
+        st.last_committed_w = 0;
+        st.last_committed_h = 0;
+    }
     st.pending_layer.valid = false;
     st.pending_layer.pixels.clear();
+    st.pending_layer.pixels.shrink_to_fit();
     st.last_logical_w = 0;
     st.last_logical_h = 0;
     if !st.layer_role.is_null() {

@@ -149,13 +149,18 @@ pub fn add_luminous_px(canvas: &mut Canvas, x: u32, y: u32, r: f32, g: f32, b: f
 }
 
 /// Returns the canvas pixel memory as little-endian `[B, G, R, A]` bytes.
-/// Safe without `unsafe` by filling a reusable byte buffer or returning
-/// read-only slice helpers; see [`copy_bgra_bytes`] for safe byte export.
+/// Safe without `unsafe` using fixed `[u8; 4]` chunks that LLVM auto-vectorizes
+/// into a single bulk copy on little-endian targets.
 pub fn copy_bgra_bytes(canvas: &Canvas, out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(canvas.pixels.len() * 4);
-    for &px in &canvas.pixels {
-        out.extend_from_slice(&px.to_le_bytes());
+    let byte_len = canvas.pixels.len().saturating_mul(4);
+    out.resize(byte_len, 0);
+    for (dst, &px) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(canvas.pixels.iter())
+    {
+        *dst = px.to_le_bytes();
     }
 }
 
@@ -175,12 +180,16 @@ pub fn copy_bgra_bytes_exact(canvas: &Canvas, target_w: u32, target_h: u32, out:
     let copy_h = (canvas.height as usize).min(th);
     let src_w = canvas.width as usize;
     for y in 0..copy_h {
-        let src_row = y * src_w;
-        let dst_row = y * tw * 4;
-        for x in 0..copy_w {
-            let b = canvas.pixels[src_row + x].to_le_bytes();
-            let off = dst_row + x * 4;
-            out[off..off + 4].copy_from_slice(&b);
+        let src_row = &canvas.pixels[y * src_w..y * src_w + copy_w];
+        let dst_off = y * tw * 4;
+        let dst_row = &mut out[dst_off..dst_off + copy_w * 4];
+        for (dst, &px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.iter())
+        {
+            *dst = px.to_le_bytes();
         }
     }
 }

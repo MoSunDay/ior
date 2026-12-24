@@ -264,3 +264,203 @@ fn from_ior_layers_accepts_empty_and_propagates_errors() {
     let bad = vec![b"IORX".as_slice()];
     assert!(Dictionary::from_ior_layers(&bad).is_err());
 }
+
+#[test]
+fn iorc_image_roundtrip_o1_clone_and_corrupt_header_rejection() {
+    let base = v2_bytes(&[("ni", &[("你", 5)]), ("shi", &[("是", 7)])]);
+    let extra = v2_bytes(&[("ni", &[("你", 3), ("尼", 1)]), ("hao", &[("好", 2)])]);
+    let img = Dictionary::compile_ior_layers_image(&[&base, &extra], 0xdead_beef).unwrap();
+    let d1 = Dictionary::from_image_store(crate::byte_store::ByteStore::from_vec(img.clone()))
+        .expect("valid IORC v1 image");
+    let d2 = d1.clone();
+    // O(1) Arc clone shares exact same underlying byte slice pointer.
+    assert_eq!(d1.image_bytes().as_ptr(), d2.image_bytes().as_ptr());
+    assert_eq!(d1.lookup_top("ni"), Some(("你", 8)));
+    assert_eq!(d1.entry_freq("ni", "尼"), Some(1));
+    assert!(d1.contains_entry("hao", "好"));
+    assert!(!d1.contains_entry("hao", "坏"));
+    assert_eq!(d1.total_freq(), 18);
+
+    // Corrupted checksum/magic/version must fail cleanly at load time.
+    let mut bad_hash = img.clone();
+    bad_hash[112] ^= 0xff;
+    assert!(
+        Dictionary::from_image_store(crate::byte_store::ByteStore::from_vec(bad_hash)).is_err()
+    );
+    let mut bad_magic = img;
+    bad_magic[0] = b'X';
+    assert!(
+        Dictionary::from_image_store(crate::byte_store::ByteStore::from_vec(bad_magic)).is_err()
+    );
+}
+
+#[test]
+fn embedded_indexes_match_lazy_fallback_for_initials_and_prefix() {
+    let base = v2_bytes(&[
+        ("jin'tian", &[("今天", 4500)]),
+        ("na", &[("那", 90)]),
+        ("ni", &[("你", 100)]),
+        ("ni'hai", &[("你害", 80)]),
+        ("ni'hao", &[("你好", 200)]),
+        ("ni'men", &[("你们", 900)]),
+        ("xi'an", &[("西安", 60)]),
+        ("xian", &[("先", 70)]),
+        ("zhong'guo", &[("中国", 5000)]),
+        ("zhong'hua", &[("中华", 3000)]),
+    ]);
+    let lazy = Dictionary::from_ior_bytes(&base).unwrap();
+    assert!(!lazy.has_embedded_indexes());
+    let indexed_bytes = Dictionary::compile_ior_layers_image(&[&base], 77).unwrap();
+    let indexed =
+        Dictionary::from_image_store(crate::byte_store::ByteStore::from_vec(indexed_bytes))
+            .unwrap();
+    assert!(indexed.has_embedded_indexes());
+
+    for (q, lim) in [
+        ("n", 10),
+        ("nh", 32),
+        ("nh", 1),
+        ("nm", 10),
+        ("zh", 32),
+        ("jt", 32),
+        ("xa", 32),
+        ("zz", 10),
+        ("", 10),
+    ] {
+        assert_eq!(
+            indexed.lookup_initials(q, lim),
+            lazy.lookup_initials(q, lim),
+            "initials mismatch for ({q:?}, {lim})"
+        );
+    }
+    for (q, lim) in [
+        ("n", 2),
+        ("n", 64),
+        ("ni", 10),
+        ("nih", 10),
+        ("ni'h", 10),
+        ("x", 10),
+        ("xi", 10),
+        ("xian", 10),
+        ("z", 10),
+        ("zh", 10),
+        ("NI", 10),
+        ("", 10),
+    ] {
+        assert_eq!(
+            indexed.lookup_prefix(q, lim),
+            lazy.lookup_prefix(q, lim),
+            "prefix mismatch for ({q:?}, {lim})"
+        );
+    }
+
+    // Multi-block (> 32 rows) embedded vs lazy parity including duplicate initials & 3+ char prefixes.
+    let mut big_groups: Vec<(String, Vec<(String, u32)>)> = Vec::new();
+    for i in 0..45u32 {
+        big_groups.push((
+            format!("ni'h{:02}", i),
+            vec![(format!("你好{i}"), 1000 - i)],
+        ));
+        big_groups.push((
+            format!("zhong'guo'c{:02}", i),
+            vec![(format!("中国{i}"), 2000 - i)],
+        ));
+    }
+    big_groups.sort_by(|a, b| a.0.cmp(&b.0));
+    let refs: Vec<(&str, Vec<(&str, u32)>)> = big_groups
+        .iter()
+        .map(|(k, vs)| {
+            (
+                k.as_str(),
+                vs.iter().map(|(h, f)| (h.as_str(), *f)).collect(),
+            )
+        })
+        .collect();
+    let slice_refs: Vec<(&str, &[(&str, u32)])> =
+        refs.iter().map(|(k, vs)| (*k, vs.as_slice())).collect();
+    let big_ior = v2_bytes(&slice_refs);
+    let big_lazy = Dictionary::from_ior_bytes(&big_ior).unwrap();
+    let big_idx = Dictionary::from_image_store(crate::byte_store::ByteStore::from_vec(
+        Dictionary::compile_ior_layers_image(&[&big_ior], 88).unwrap(),
+    ))
+    .unwrap();
+    for (q, lim) in [("n", 10), ("nh", 40), ("zgc", 40), ("zg", 5), ("z", 100)] {
+        assert_eq!(
+            big_idx.lookup_initials(q, lim),
+            big_lazy.lookup_initials(q, lim),
+            "multi-block initials mismatch for ({q:?}, {lim})"
+        );
+    }
+    for (q, lim) in [
+        ("n", 20),
+        ("ni", 20),
+        ("nih", 20),
+        ("zhong", 20),
+        ("zhongguoc", 20),
+        ("zhongguoc3", 20),
+    ] {
+        assert_eq!(
+            big_idx.lookup_prefix(q, lim),
+            big_lazy.lookup_prefix(q, lim),
+            "multi-block prefix mismatch for ({q:?}, {lim})"
+        );
+    }
+}
+
+#[test]
+fn iorc_v2_multi_block_front_coding_prefix_buckets_and_long_keys() {
+    // Construct > 100 sorted keys spanning multiple 32-key restart blocks,
+    // single-value & multi-value groups, short/long keys (> 256 bytes), and edge bytes.
+    let mut tsv = String::new();
+    let long_key = (0..60).map(|_| "zhong").collect::<Vec<_>>().join("'");
+    assert!(long_key.len() > 256);
+    tsv.push_str(&format!("{long_key}\t超长词条测试\t42\n"));
+    let prefixes = ["a", "ai", "an", "b", "ba", "ni", "niao", "z", "zh", "zhong"];
+    for (p_idx, p) in prefixes.iter().enumerate() {
+        for i in 0..12 {
+            let key = format!("{p}'c{i:02}");
+            let h1 = format!("词{p_idx}_{i}");
+            tsv.push_str(&format!("{key}\t{h1}\t{}\n", 1000 - i));
+            if i % 4 == 0 {
+                let h2 = format!("备{p_idx}_{i}");
+                tsv.push_str(&format!("{key}\t{h2}\t{}\n", 500 - i));
+            }
+        }
+    }
+    let dict = Dictionary::from_tsv(&tsv).expect("build v2 dict");
+    assert_eq!(dict.len(), 1 + prefixes.len() * 12);
+    assert_eq!(dict.lookup_top(&long_key), Some(("超长词条测试", 42)));
+
+    // Verify exact roundtrip for every key via lookup_top, lookup_iter, and iter_entries.
+    let all: Vec<(String, Vec<(String, u32)>)> = dict.iter().collect();
+    assert_eq!(all.len(), dict.len());
+    for (k, expected) in &all {
+        assert_eq!(
+            dict.lookup_top(k),
+            Some((expected[0].0.as_str(), expected[0].1))
+        );
+        let got: Vec<(String, u32)> = dict
+            .lookup_iter(k)
+            .expect("key must hit")
+            .map(|(h, f)| (h.to_string(), f))
+            .collect();
+        assert_eq!(&got, expected);
+    }
+    assert!(dict.lookup_top("absent'key").is_none());
+    assert!(dict.lookup_top("zzzz'zzzz").is_none());
+
+    // Monotonicity check on 2-byte prefix bucket helper across sorted edge inputs.
+    let edge_keys: &[&[u8]] = &[
+        b"", b"'", b"0a", b"9z", b"a", b"a'", b"aa", b"az", b"a~", b"b", b"ni'hao", b"z", b"zz",
+        b"~",
+    ];
+    for w in edge_keys.windows(2) {
+        assert!(w[0] < w[1]);
+        assert!(
+            crate::dict_v2::prefix_bucket(w[0]) <= crate::dict_v2::prefix_bucket(w[1]),
+            "bucket monotonicity violated between {:?} and {:?}",
+            w[0],
+            w[1]
+        );
+    }
+}

@@ -61,10 +61,7 @@ pub fn register_fcitx_portal(bus: &mut DBusBus, st: &mut FcitxPortalState) -> Re
     let flags = DBUS_NAME_FLAG_ALLOW_REPLACEMENT | DBUS_NAME_FLAG_REPLACE_EXISTING;
     let _ = dbus_ffi::request_name(bus, FCITX_PORTAL_BUS_NAME, flags)?;
     let _ = dbus_ffi::request_name(bus, FCITX5_BUS_NAME, flags)?;
-    dbus_ffi::add_match(
-        bus,
-        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
-    )?;
+    dbus_ffi::ensure_name_owner_watch(bus)?;
     st.registered = true;
     Ok(())
 }
@@ -296,7 +293,15 @@ unsafe fn handle_ic1_call(
             }
             let _ = dbus_msg::send_empty_reply(bus, msg);
         }
-        "SetSurroundingText" | "SetSurroundingTextPosition" | "PrevPage" | "NextPage" => {
+        "SetSurroundingText" | "SetSurroundingTextPosition" => {
+            let _ = dbus_msg::send_empty_reply(bus, msg);
+        }
+        "PrevPage" => {
+            effects = controller::page_prev(ctrl);
+            let _ = dbus_msg::send_empty_reply(bus, msg);
+        }
+        "NextPage" => {
+            effects = controller::page_next(ctrl);
             let _ = dbus_msg::send_empty_reply(bus, msg);
         }
         "SelectCandidate" => {
@@ -363,10 +368,10 @@ unsafe fn handle_key_rpc(
         for eff in effects {
             match eff {
                 ControllerEffect::CommitText {
+                    ic,
                     frontend: FrontendKind::DbusFcitx,
                     text,
-                    ..
-                } => commits.push(text),
+                } if ic == entry.ic_id => commits.push(text),
                 other => rem.push(other),
             }
         }

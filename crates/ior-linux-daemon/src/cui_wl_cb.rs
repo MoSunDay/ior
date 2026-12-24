@@ -1,16 +1,18 @@
 //! Wayland C callback tables for `cui_wl` (`zwlr_layer_surface_v1`,
 //! `zwp_input_popup_surface_v2`, `wl_seat`, and `wl_pointer`).
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 use std::ptr;
 
-use crate::cui_wl::{compute_surface_scale, CuiPointerEvent, CuiWlState};
-use crate::cui_wl_ops::{apply_input_region, commit_pixels_to_surface, destroy_layer_objects};
+use crate::cui_wl::{compute_surface_scale, CuiPixelSource, CuiPointerEvent, CuiWlState};
+use crate::cui_wl_ops::{
+    apply_input_region, commit_pixels_to_surface, destroy_layer_objects, release_pointer_proxy,
+};
 use crate::wl_im_proto::{LayerSurfaceListener, PopupV2Listener};
 use crate::wl_proto::{
-    self, wl_pointer_interface, wl_proxy_add_listener, wl_proxy_destroy, wl_proxy_get_version,
-    wl_proxy_marshal_flags, WlPointerListener, WlProxy, WlSeatListener, WL_MARSHAL_FLAG_DESTROY,
-    WL_POINTER_BUTTON_STATE_PRESSED, WL_SEAT_CAPABILITY_POINTER,
+    self, wl_pointer_interface, wl_proxy_add_listener, wl_proxy_get_version,
+    wl_proxy_marshal_flags, WlPointerListener, WlProxy, WL_POINTER_BUTTON_STATE_PRESSED,
+    WL_SEAT_CAPABILITY_POINTER,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -22,11 +24,6 @@ pub(crate) static POPUP_V2_LISTENER: PopupV2Listener = PopupV2Listener {
 pub(crate) static LAYER_LISTENER: LayerSurfaceListener = LayerSurfaceListener {
     configure: on_layer_configure,
     closed: on_layer_closed,
-};
-
-pub(crate) static SEAT_PTR_LISTENER: WlSeatListener = WlSeatListener {
-    capabilities: on_seat_capabilities,
-    name: on_seat_name,
 };
 
 static POINTER_LISTENER: WlPointerListener = WlPointerListener {
@@ -69,10 +66,11 @@ extern "C" fn on_layer_configure(data: *mut c_void, ls: *mut WlProxy, serial: u3
         if commit_pixels_to_surface(
             st,
             st.layer_surface_wl,
-            &frame.pixels,
+            CuiPixelSource::BgraBytes(&frame.pixels),
             frame.width_px,
             frame.height_px,
             scale,
+            &[],
         ) {
             st.layer_visible = true;
         }
@@ -83,40 +81,29 @@ extern "C" fn on_layer_closed(data: *mut c_void, _: *mut WlProxy) {
     destroy_layer_objects(unsafe { &mut *data.cast::<CuiWlState>() });
 }
 
-extern "C" fn on_seat_capabilities(data: *mut c_void, seat: *mut WlProxy, caps: u32) {
-    let st = unsafe { &mut *data.cast::<CuiWlState>() };
+/// Attaches or releases `wl_pointer` whenever `WlGlobals::seat_caps` changes.
+pub(crate) unsafe fn sync_seat_pointer_caps(st: &mut CuiWlState, caps: u32) {
     let has_ptr = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
-    if has_ptr && st.pointer.is_null() {
-        unsafe {
-            let p = wl_proxy_marshal_flags(
-                seat,
-                0,
-                &wl_pointer_interface,
-                wl_proxy_get_version(seat),
-                0,
-                ptr::null::<c_void>(),
-            );
-            if !p.is_null() {
-                st.pointer = p;
-                let l = (&POINTER_LISTENER as *const WlPointerListener).cast::<*const c_void>();
-                wl_proxy_add_listener(p, l, data);
-            }
+    if has_ptr && st.pointer.is_null() && !st.seat.is_null() {
+        let p = wl_proxy_marshal_flags(
+            st.seat,
+            0,
+            &wl_pointer_interface,
+            wl_proxy_get_version(st.seat),
+            0,
+            ptr::null::<c_void>(),
+        );
+        if !p.is_null() {
+            st.pointer = p;
+            let data = (st as *mut CuiWlState).cast::<c_void>();
+            let l = (&POINTER_LISTENER as *const WlPointerListener).cast::<*const c_void>();
+            wl_proxy_add_listener(p, l, data);
         }
     } else if !has_ptr && !st.pointer.is_null() {
-        unsafe {
-            let ver = wl_proxy_get_version(st.pointer);
-            if ver >= 3 {
-                wl_proxy_marshal_flags(st.pointer, 1, ptr::null(), ver, WL_MARSHAL_FLAG_DESTROY);
-            } else {
-                wl_proxy_destroy(st.pointer);
-            }
-        }
-        st.pointer = ptr::null_mut();
+        release_pointer_proxy(&mut st.pointer);
         st.pointer_inside = false;
     }
 }
-
-extern "C" fn on_seat_name(_: *mut c_void, _: *mut WlProxy, _: *const c_char) {}
 
 extern "C" fn on_pointer_enter(
     data: *mut c_void,

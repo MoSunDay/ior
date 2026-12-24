@@ -328,3 +328,97 @@ fn private_dbus_fcitx_portal_e2e_wechat_commit_cursor_password_and_peer_cleanup(
     assert!(ctrl.ics.is_empty(), "NameOwnerChanged must reclaim peer IC");
     assert!(st.by_path.is_empty());
 }
+
+#[test]
+fn private_dbus_name_owner_watch_deduplicates_and_fcitx_paging_works() {
+    let Some(_guard) = spawn_private_dbus() else {
+        return;
+    };
+    let Some(api) = dbus_api() else {
+        return;
+    };
+    let mut srv = dbus_ffi::connect_address(&_guard.addr).expect("server connect");
+    assert!(!srv.name_owner_watch_installed);
+    dbus_ffi::ensure_name_owner_watch(&mut srv).expect("first watch");
+    assert!(srv.name_owner_watch_installed);
+    // Calling a second time (e.g. both Fcitx5 + IBus portals on same bus) is an idempotent no-op.
+    dbus_ffi::ensure_name_owner_watch(&mut srv).expect("second watch");
+    assert!(srv.name_owner_watch_installed);
+
+    let mut st = dbus_fcitx::new_fcitx_portal();
+    dbus_fcitx::register_fcitx_portal(&mut srv, &mut st).expect("register portal");
+    let mut tsv = String::new();
+    for i in 0..10 {
+        tsv.push_str(&format!("ni\t字{i}\t{}\n", 1000 - i * 10));
+    }
+    let dict = Dictionary::from_tsv(&tsv).expect("dict");
+    let mut ctrl =
+        controller::new_controller(engine_state::new_engine_with(EngineConfig::default(), dict));
+
+    let addr = _guard.addr.clone();
+    let client_handle = std::thread::spawn(move || {
+        let cli = dbus_ffi::connect_address(&addr).expect("rpc client");
+        let call = |path: &str, iface: &str, member: &str| -> *mut DBusMessage {
+            let (cp, ci, cm) = (
+                CString::new(path).unwrap(),
+                CString::new(iface).unwrap(),
+                CString::new(member).unwrap(),
+            );
+            unsafe {
+                (api.message_new_method_call)(
+                    CString::new(FCITX_PORTAL_BUS_NAME).unwrap().as_ptr(),
+                    cp.as_ptr(),
+                    ci.as_ptr(),
+                    cm.as_ptr(),
+                )
+            }
+        };
+        let rpc = |msg: *mut DBusMessage| -> *mut DBusMessage {
+            let mut err = dbus_ffi::new_error();
+            let rep = unsafe {
+                (api.connection_send_with_reply_and_block)(cli.conn, msg, 2000, &mut err)
+            };
+            unsafe { (api.message_unref)(msg) };
+            assert!(!rep.is_null());
+            unsafe { (api.error_free)(&mut err) };
+            rep
+        };
+
+        let req = call(FCITX_PORTAL_PATH, FCITX_IM1_IFACE, "CreateInputContext");
+        unsafe {
+            let mut it = dbus_msg::new_iter();
+            (api.message_iter_init_append)(req, &mut it);
+            let mut arr = dbus_msg::new_iter();
+            (api.message_iter_open_container)(&mut it, DBUS_TYPE_ARRAY, c"(ss)".as_ptr(), &mut arr);
+            (api.message_iter_close_container)(&mut it, &mut arr);
+        }
+        let rep = rpc(req);
+        let mut it = unsafe { dbus_msg::iter_init(api, rep) }.unwrap();
+        let ic_path = unsafe { dbus_msg::iter_read_string(api, &mut it) }.unwrap();
+        unsafe { dbus_ffi::unref_message(rep) };
+
+        unsafe { dbus_ffi::unref_message(rpc(call(&ic_path, FCITX_IC1_IFACE, "FocusIn"))) };
+        for (idx, sym) in (*b"ni").into_iter().enumerate() {
+            let kreq = call(&ic_path, FCITX_IC1_IFACE, "ProcessKeyEvent");
+            unsafe {
+                let mut it = dbus_msg::new_iter();
+                (api.message_iter_init_append)(kreq, &mut it);
+                dbus_msg::append_u32(api, &mut it, u32::from(sym));
+                dbus_msg::append_u32(api, &mut it, 10 + idx as u32);
+                dbus_msg::append_u32(api, &mut it, 0);
+                dbus_msg::append_bool(api, &mut it, false);
+                dbus_msg::append_u32(api, &mut it, 100);
+            }
+            unsafe { dbus_ffi::unref_message(rpc(kreq)) };
+        }
+        unsafe { dbus_ffi::unref_message(rpc(call(&ic_path, FCITX_IC1_IFACE, "NextPage"))) };
+        unsafe { dbus_ffi::unref_message(rpc(call(&ic_path, FCITX_IC1_IFACE, "PrevPage"))) };
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !client_handle.is_finished() && Instant::now() < deadline {
+        pump_server(&mut srv, &mut st, &mut ctrl, 10);
+    }
+    client_handle.join().expect("client ok");
+    assert_eq!(ctrl.engine.session.page, 0);
+}

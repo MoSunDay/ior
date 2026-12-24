@@ -27,6 +27,8 @@ version = "0.1.0"
 dependencies = [
  "dict-tools",
  "engine-core",
+ "ior-cui",
+ "ior-ffi",
  "llm",
 ]
 

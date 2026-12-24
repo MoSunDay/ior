@@ -4,7 +4,10 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::io;
 use std::ptr;
+
+use crate::sys_ffi::{poll, PollFd, EAGAIN, POLLIN};
 
 pub const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
 pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
@@ -257,6 +260,10 @@ pub unsafe fn registry_bind(
 /// # Safety
 /// `display` must be a valid `WlDisplay*` or null.
 pub unsafe fn dispatch_nonblocking(display: *mut WlDisplay) -> bool {
+    const POLLERR: i16 = 0x008;
+    const POLLHUP: i16 = 0x010;
+    const POLLNVAL: i16 = 0x020;
+
     if display.is_null() || wl_display_get_error(display) != 0 {
         return false;
     }
@@ -265,9 +272,32 @@ pub unsafe fn dispatch_nonblocking(display: *mut WlDisplay) -> bool {
             return false;
         }
     }
-    let _ = wl_display_flush(display);
-    if wl_display_read_events(display) < 0 {
+    if wl_display_flush(display) < 0 {
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != EAGAIN {
+            wl_display_cancel_read(display);
+            return false;
+        }
+    }
+    let fd = wl_display_get_fd(display);
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    let ready = poll(&mut pfd, 1, 0);
+    if ready > 0 && (pfd.revents & POLLIN) != 0 {
+        if wl_display_read_events(display) < 0 {
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err != EAGAIN {
+                return false;
+            }
+        }
+    } else if ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+        wl_display_cancel_read(display);
         return false;
+    } else {
+        wl_display_cancel_read(display);
     }
     if wl_display_dispatch_pending(display) < 0 {
         return false;

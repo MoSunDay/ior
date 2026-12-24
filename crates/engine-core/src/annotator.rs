@@ -60,8 +60,8 @@ enum TermSegment {
 /// 2..=4-char polyphonic phrase readings).
 pub fn build_annotator(dict: &Dictionary) -> PinyinAnnotator {
     let mut raw_chars: HashMap<char, HashMap<String, u32>> = HashMap::new();
-    for (key, entries) in dict.iter() {
-        if key.contains('\'') || !is_ascii_letters(key) {
+    for (key, entries) in dict.iter_entries() {
+        if key.contains('\'') || !is_ascii_letters(&key) {
             continue;
         }
         for (hanzi, freq) in entries {
@@ -73,9 +73,9 @@ pub fn build_annotator(dict: &Dictionary) -> PinyinAnnotator {
                 let slot = raw_chars
                     .entry(ch)
                     .or_default()
-                    .entry(key.to_string())
+                    .entry(key.clone())
                     .or_insert(0);
-                *slot = (*slot).max(*freq);
+                *slot = (*slot).max(freq);
             }
         }
     }
@@ -104,7 +104,7 @@ fn build_polyphonic_phrases(
         return HashMap::new();
     }
     let mut raw_phrases: HashMap<String, HashMap<String, u32>> = HashMap::new();
-    for (key, entries) in dict.iter() {
+    for (key, entries) in dict.iter_entries() {
         let syl_count = key.split('\'').count();
         if !(2..=MAX_PHRASE_CHARS).contains(&syl_count) || !key.split('\'').all(is_ascii_letters) {
             continue;
@@ -115,11 +115,11 @@ fn build_polyphonic_phrases(
                 && hanzi.chars().any(|c| polyphonic.contains(&c))
             {
                 let slot = raw_phrases
-                    .entry(hanzi.clone())
+                    .entry(hanzi.to_string())
                     .or_default()
-                    .entry(key.to_string())
+                    .entry(key.clone())
                     .or_insert(0);
-                *slot = (*slot).max(*freq);
+                *slot = (*slot).max(freq);
             }
         }
     }

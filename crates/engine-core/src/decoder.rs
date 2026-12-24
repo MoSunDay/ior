@@ -45,7 +45,7 @@ use crate::config::FuzzyConfig;
 use crate::dict::Dictionary;
 use crate::lexicon::{self, Lexicon};
 use crate::lm::GramModel;
-use crate::segmenter::segmentations;
+use crate::segmenter::top_segmentations;
 use crate::spelling;
 use crate::user_dict::{self, UserDict};
 use std::collections::HashSet;
@@ -59,7 +59,7 @@ pub const USER_BOOST: u32 = 10_000;
 pub const LEXICON_BOOST: u32 = 50_000;
 
 /// Guard for multi-run inputs: cap on enumerated segmentation combinations.
-const MAX_COMBOS: usize = 4096;
+const MAX_COMBOS: usize = 32;
 
 /// Cap on the whole-key spelling-variant expansion ([`spelling::key_variants`]).
 const VARIANT_CAP: usize = 64;
@@ -123,9 +123,26 @@ pub fn candidates_with_lexicon(
     if limit == 0 {
         return Vec::new();
     }
+    let combos = segmentation_combos_capped(raw, MAX_COMBOS);
+    candidates_with_combos(dict, user, lex, fuzzy, raw, &combos, limit)
+}
+
+/// Legacy candidate assembly over precomputed `combos` (reused directly by
+/// [`crate::beam`] to avoid running the segmenter twice per keystroke).
+pub(crate) fn candidates_with_combos(
+    dict: &Dictionary,
+    user: Option<&UserDict>,
+    lex: Option<&Lexicon>,
+    fuzzy: &FuzzyConfig,
+    raw: &str,
+    combos: &[Vec<String>],
+    limit: usize,
+) -> Vec<Candidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut out: Vec<Candidate> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let combos = segmentation_combos(raw);
 
     if !combos.is_empty() {
         let best_key = combos[0].join("'");
@@ -147,11 +164,9 @@ pub fn candidates_with_lexicon(
 
         // (b) whole-phrase matches, one segmentation at a time, each key
         // probed over its spelling variants.
-        for combo in &combos {
+        for combo in combos {
             let key = combo.join("'");
-            for (hanzi, _freq) in dict_lookup_variants(dict, fuzzy, &key) {
-                push_unique(&mut out, &mut seen, hanzi, key.clone(), limit);
-            }
+            push_dict_variants(dict, fuzzy, &key, &mut out, &mut seen, limit);
             if out.len() >= limit {
                 return out;
             }
@@ -188,9 +203,7 @@ pub fn candidates_with_lexicon(
                     push_unique(&mut out, &mut seen, hanzi, key.clone(), limit);
                 }
             }
-            for (hanzi, _freq) in dict_lookup_variants(dict, fuzzy, &key) {
-                push_unique(&mut out, &mut seen, hanzi, key.clone(), limit);
-            }
+            push_dict_variants(dict, fuzzy, &key, &mut out, &mut seen, limit);
             if out.len() >= limit {
                 return out;
             }
@@ -209,8 +222,8 @@ pub fn candidates_with_lexicon(
         }
         let mut picks: Vec<(u32, String, String)> = Vec::new();
         for key in dict.lookup_initials(&prefix, INITIALS_KEY_LIMIT) {
-            if let Some((hanzi, freq)) = dict.lookup(key).and_then(|vals| vals.first()) {
-                picks.push((*freq, hanzi.clone(), key.to_string()));
+            if let Some((hanzi, freq)) = dict.lookup_top(&key) {
+                picks.push((freq, hanzi.to_string(), key));
             }
         }
         picks.sort_by(|a, b| {
@@ -293,27 +306,78 @@ pub fn candidates_full(
     candidates_with_lexicon(dict, user, lex, fuzzy, raw, limit)
 }
 
-/// Probes every spelling variant of `key` in the dictionary and merges the
-/// hits: the same hanzi keeps its **highest** frequency across variants
-/// (frequencies are never summed across spellings), the result re-sorted
-/// freq descending / hanzi ascending.
-pub(crate) fn dict_lookup_variants(
+/// Appends up to `limit` unique candidates from `dict` for `key`, taking a
+/// zero-allocation fast path directly over `dict.lookup_iter(key)` when all
+/// fuzzy rules are disabled.
+fn push_dict_variants(
     dict: &Dictionary,
     fuzzy: &FuzzyConfig,
     key: &str,
+    out: &mut Vec<Candidate>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if fuzzy.is_empty() {
+        if let Some(entries) = dict.lookup_iter(key) {
+            for (hanzi, _freq) in entries {
+                if out.len() >= limit {
+                    break;
+                }
+                if !seen.contains(hanzi) {
+                    let text = hanzi.to_string();
+                    seen.insert(text.clone());
+                    out.push(Candidate {
+                        text,
+                        pinyin: key.to_string(),
+                    });
+                }
+            }
+        }
+        return;
+    }
+    for (hanzi, _freq) in dict_lookup_variants_capped(dict, fuzzy, key, limit) {
+        push_unique(out, seen, hanzi, key.to_string(), limit);
+        if out.len() >= limit {
+            break;
+        }
+    }
+}
+
+/// Probes every spelling variant of `key` in the dictionary and returns up to
+/// `cap` merged hits (highest frequency per hanzi, freq desc / hanzi asc).
+pub(crate) fn dict_lookup_variants_capped(
+    dict: &Dictionary,
+    fuzzy: &FuzzyConfig,
+    key: &str,
+    cap: usize,
 ) -> Vec<(String, u32)> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    if fuzzy.is_empty() {
+        return dict
+            .lookup_iter(key)
+            .map(|entries| {
+                entries
+                    .take(cap)
+                    .map(|(hanzi, freq)| (hanzi.to_string(), freq))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
     let mut merged: Vec<(String, u32)> = Vec::new();
     for variant in spelling::key_variants(fuzzy, key, VARIANT_CAP) {
-        if let Some(entries) = dict.lookup(&variant) {
-            for (hanzi, freq) in entries {
+        if let Some(entries) = dict.lookup_iter(&variant) {
+            for (hanzi, freq) in entries.take(cap.saturating_mul(2)) {
                 match merged.iter_mut().find(|(h, _)| h == hanzi) {
-                    Some((_, best)) => *best = (*best).max(*freq),
-                    None => merged.push((hanzi.clone(), *freq)),
+                    Some((_, best)) => *best = (*best).max(freq),
+                    None => merged.push((hanzi.to_string(), freq)),
                 }
             }
         }
     }
     merged.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    merged.truncate(cap);
     merged
 }
 
@@ -323,6 +387,9 @@ pub(crate) fn user_lookup_variants(
     fuzzy: &FuzzyConfig,
     key: &str,
 ) -> Vec<(String, u32)> {
+    if fuzzy.is_empty() {
+        return user_dict::lookup(user, key);
+    }
     let mut merged: Vec<(String, u32)> = Vec::new();
     for variant in spelling::key_variants(fuzzy, key, VARIANT_CAP) {
         for (hanzi, freq) in user_dict::lookup(user, &variant) {
@@ -338,35 +405,46 @@ pub(crate) fn user_lookup_variants(
 
 /// Top hanzi of the first spelling variant of `syl` that has an entry.
 fn top_hanzi_any_variant(dict: &Dictionary, fuzzy: &FuzzyConfig, syl: &str) -> Option<String> {
+    if fuzzy.is_empty() {
+        return dict.lookup_top(syl).map(|(h, _)| h.to_string());
+    }
     for variant in spelling::syllable_variants(fuzzy, syl) {
-        if let Some((hanzi, _)) = dict.lookup(&variant).and_then(|vals| vals.first()) {
-            return Some(hanzi.clone());
+        if let Some((hanzi, _)) = dict.lookup_top(&variant) {
+            return Some(hanzi.to_string());
         }
     }
     None
 }
 
-/// All segmentation combinations of the `'`-separated runs of `raw`, ordered
-/// by fewest total segments first, then lexicographically. Empty when any
-/// run cannot be segmented.
-pub(crate) fn segmentation_combos(raw: &str) -> Vec<Vec<String>> {
+/// Up to `max_k` preferred segmentation combinations of the `'`-separated runs
+/// of `raw`, ordered by fewest total segments first, then lexicographically.
+pub(crate) fn segmentation_combos_capped(raw: &str, max_k: usize) -> Vec<Vec<String>> {
+    if max_k == 0 {
+        return Vec::new();
+    }
     let mut combos: Vec<Vec<String>> = vec![Vec::new()];
     for run in raw.split('\'') {
-        let segs = segmentations(run);
+        let segs = top_segmentations(run, max_k);
         if segs.is_empty() {
             return Vec::new();
         }
-        let mut next: Vec<Vec<String>> = Vec::with_capacity(combos.len() * segs.len());
+        if combos.len() == 1 && combos[0].is_empty() {
+            combos = segs;
+            continue;
+        }
+        let mut next: Vec<Vec<String>> =
+            Vec::with_capacity((combos.len() * segs.len()).min(max_k * 2));
         for combo in &combos {
             for seg in &segs {
-                let mut merged = combo.clone();
+                let mut merged = Vec::with_capacity(combo.len() + seg.len());
+                merged.extend(combo.iter().cloned());
                 merged.extend(seg.iter().cloned());
                 next.push(merged);
             }
         }
         next.sort_by(|a, b| compare_combos(a, b));
         next.dedup();
-        next.truncate(MAX_COMBOS);
+        next.truncate(max_k);
         combos = next;
     }
     combos

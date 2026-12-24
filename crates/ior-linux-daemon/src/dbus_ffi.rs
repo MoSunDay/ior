@@ -18,8 +18,10 @@ pub struct DBusBus {
     pub watches: Vec<*mut DBusWatch>,
     pub timeouts: Vec<*mut DBusTimeout>,
     pub watches_dirty: bool,
+    pub timeouts_dirty: bool,
     pub inbox: VecDeque<*mut DBusMessage>,
     pub inbox_enabled: bool,
+    pub name_owner_watch_installed: bool,
 }
 
 impl Drop for DBusBus {
@@ -125,6 +127,20 @@ pub fn add_match(bus: &DBusBus, rule: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Subscribes to `org.freedesktop.DBus::NameOwnerChanged` at most once per bus
+/// connection so Fcitx and IBus portals never register duplicate match rules.
+pub fn ensure_name_owner_watch(bus: &mut DBusBus) -> Result<(), String> {
+    if bus.name_owner_watch_installed {
+        return Ok(());
+    }
+    add_match(
+        bus,
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+    )?;
+    bus.name_owner_watch_installed = true;
+    Ok(())
+}
+
 /// Returns this connection's unique bus name (e.g. `:1.42`).
 pub fn unique_name(bus: &DBusBus) -> Option<String> {
     let api = dbus_api()?;
@@ -211,8 +227,24 @@ pub fn dispatch_pending(bus: &DBusBus) {
     }
 }
 
-/// Handles enabled `DBusTimeout`s (called periodically by `sys_loop`).
-pub fn handle_timeouts(bus: &DBusBus) {
+/// Returns the shortest enabled `DBusTimeout` interval (ms), or `None` when
+/// no timeout is enabled so the daemon sleeps with 0 Hz idle wakeups.
+pub fn next_timeout_interval_ms(bus: &DBusBus) -> Option<u64> {
+    let api = dbus_api()?;
+    let mut best: Option<u64> = None;
+    for &t in &bus.timeouts {
+        if unsafe { (api.timeout_get_enabled)(t) == 0 } {
+            continue;
+        }
+        let raw_ms = unsafe { (api.timeout_get_interval)(t) };
+        let ms = if raw_ms <= 0 { 10 } else { raw_ms as u64 };
+        best = Some(best.map_or(ms, |prev| prev.min(ms)));
+    }
+    best
+}
+
+/// Handles enabled `DBusTimeout`s (called on-demand when `TOK_TIMER_DBUS_TIMEOUT` fires).
+pub fn handle_timeouts(bus: &mut DBusBus) {
     let Some(api) = dbus_api() else {
         return;
     };
@@ -224,6 +256,7 @@ pub fn handle_timeouts(bus: &DBusBus) {
             }
         }
     }
+    bus.timeouts_dirty = true;
 }
 
 /// Disconnects and unrefs the private `DBusConnection` cleanly.
@@ -259,6 +292,8 @@ pub fn disconnect_bus(bus: &mut DBusBus) {
     bus.conn = ptr::null_mut();
     bus.watches.clear();
     bus.timeouts.clear();
+    bus.watches_dirty = false;
+    bus.timeouts_dirty = false;
 }
 
 pub fn new_error() -> DBusError {
@@ -295,8 +330,10 @@ fn init_bus_box(api: &DBusApi, conn: *mut DBusConnection) -> Result<Box<DBusBus>
         watches: Vec::new(),
         timeouts: Vec::new(),
         watches_dirty: true,
+        timeouts_dirty: true,
         inbox: VecDeque::new(),
         inbox_enabled: false,
+        name_owner_watch_installed: false,
     });
     let data = (&mut *bus as *mut DBusBus).cast::<c_void>();
     unsafe {
@@ -374,6 +411,7 @@ extern "C" fn on_add_timeout(t: *mut DBusTimeout, data: *mut c_void) -> u32 {
         if !bus.timeouts.contains(&t) {
             bus.timeouts.push(t);
         }
+        bus.timeouts_dirty = true;
     }
     1
 }
@@ -382,7 +420,13 @@ extern "C" fn on_remove_timeout(t: *mut DBusTimeout, data: *mut c_void) {
     if !data.is_null() {
         let bus = unsafe { &mut *data.cast::<DBusBus>() };
         bus.timeouts.retain(|&x| x != t);
+        bus.timeouts_dirty = true;
     }
 }
 
-extern "C" fn on_toggle_timeout(_: *mut DBusTimeout, _: *mut c_void) {}
+extern "C" fn on_toggle_timeout(_: *mut DBusTimeout, data: *mut c_void) {
+    if !data.is_null() {
+        let bus = unsafe { &mut *data.cast::<DBusBus>() };
+        bus.timeouts_dirty = true;
+    }
+}

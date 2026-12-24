@@ -10,7 +10,10 @@
 //! only through `&mut Session`, and reports what the frontend should do
 //! with the key.
 
+use std::cell::RefCell;
+
 use crate::annotator;
+use crate::beam::{self, BeamParams};
 use crate::config::{DoublePinyin, EngineConfig, EnterAction};
 use crate::decoder::{self, Candidate};
 use crate::dict::Dictionary;
@@ -19,6 +22,9 @@ use crate::lexicon::{self, Lexicon};
 use crate::lm::GramModel;
 use crate::punct;
 use crate::segmenter::best_segmentation;
+use crate::session_cache::{
+    CandidateCache, CandidateCacheMeta, PersistentSlotCache, SlotCacheFingerprint,
+};
 use crate::user_dict::{self, UserDict};
 use crate::width;
 
@@ -75,6 +81,12 @@ pub struct Session {
     pub page: usize,
     /// Paired-quote parity for Chinese punctuation.
     pub punct: punct::PunctState,
+    /// Stale-proof per-keystroke candidate cache eliminating redundant
+    /// re-decoding across `current_page`/`page_count`/`select_flat`.
+    cand_cache: RefCell<CandidateCache>,
+    /// Bounded cross-keystroke beam lattice slot cache reused incrementally
+    /// while typing a multi-syllable phrase.
+    slot_cache: RefCell<PersistentSlotCache>,
 }
 
 /// What the frontend should do with a key event.
@@ -113,6 +125,8 @@ pub fn new_session_with(config: EngineConfig, dict: Dictionary) -> Session {
         full_width,
         page: 0,
         punct: punct::new(),
+        cand_cache: RefCell::new(CandidateCache::default()),
+        slot_cache: RefCell::new(PersistentSlotCache::default()),
     }
 }
 
@@ -331,11 +345,7 @@ fn should_auto_learn_composed(s: &Session, full_key: &str, text: &str) -> bool {
     if full_key.split('\'').count() != char_count {
         return false;
     }
-    let static_top = s
-        .dict
-        .lookup(full_key)
-        .and_then(|vals| vals.first())
-        .map(|(h, _)| h.as_str());
+    let static_top = s.dict.lookup_top(full_key).map(|(h, _)| h);
     static_top != Some(text)
 }
 
@@ -381,6 +391,7 @@ fn reset_composition(s: &mut Session) {
     s.staged.clear();
     s.staged_dirty = false;
     s.page = 0;
+    s.slot_cache.borrow_mut().clear();
 }
 
 /// Effective page size, never zero (a zero `config.page_size` degrades to
@@ -392,7 +403,7 @@ fn page_size(s: &Session) -> usize {
 /// Number of candidate pages for the current preedit (0 when there are no
 /// candidates): flat candidate count rounded up over `config.page_size`.
 pub fn page_count(s: &Session) -> usize {
-    let n = candidates(s, FLAT_CANDIDATE_LIMIT).len();
+    let n = with_cached_candidates(s, FLAT_CANDIDATE_LIMIT, |flat| flat.len());
     if n == 0 {
         0
     } else {
@@ -402,10 +413,12 @@ pub fn page_count(s: &Session) -> usize {
 
 /// The candidates of page `s.page`, sliced out of the flat list.
 pub fn current_page(s: &Session) -> Vec<Candidate> {
-    let flat = candidates(s, FLAT_CANDIDATE_LIMIT);
-    let start = (s.page * page_size(s)).min(flat.len());
-    let end = (start + page_size(s)).min(flat.len());
-    flat[start..end].to_vec()
+    let ps = page_size(s);
+    with_cached_candidates(s, FLAT_CANDIDATE_LIMIT, |flat| {
+        let start = (s.page * ps).min(flat.len());
+        let end = (start + ps).min(flat.len());
+        flat[start..end].to_vec()
+    })
 }
 
 /// Advances to the next page, wrapping from the last page back to the
@@ -559,12 +572,69 @@ fn handle_punct(s: &mut Session, ch: char) -> ProcessResult {
 }
 
 /// Up to `min(limit, config.max_candidates)` candidates for the preedit.
-/// Decoding runs on the double-pinyin transform of the raw buffer when a
-/// table is active (builtin scheme or `Custom` + installed table; a failed
-/// transform falls back to the raw letters); the preedit itself keeps
-/// showing `s.raw`.
+/// Backed by a stale-proof version-fingerprinted cache on `Session` so
+/// consecutive UI/paging/commit queries on the same keystroke cost O(1).
 pub fn candidates(s: &Session, limit: usize) -> Vec<Candidate> {
-    let limit = limit.min(s.config.max_candidates);
+    with_cached_candidates(s, limit, <[Candidate]>::to_vec)
+}
+
+fn cache_meta(s: &Session, eff_limit: usize) -> CandidateCacheMeta {
+    CandidateCacheMeta {
+        limit: eff_limit,
+        fuzzy: s.config.fuzzy,
+        double_pinyin: s.config.double_pinyin,
+        dp_ptr: s
+            .dp_table
+            .as_ref()
+            .map_or(0, |t| t.finals.as_ptr() as usize),
+        user_learning: s.config.user_learning,
+        user_rev: s.user_dict.revision,
+        user_len: s.user_dict.entries.len(),
+        lex_rev: s.lexicon.revision,
+        lex_len: s.lexicon.entries.len(),
+        dict_ptr: s.dict.image_bytes().as_ptr() as usize,
+        lm_ptr: s
+            .lm
+            .as_ref()
+            .map_or(0, |m| m.image_bytes().as_ptr() as usize),
+    }
+}
+
+fn slot_cache_fp(s: &Session) -> SlotCacheFingerprint {
+    SlotCacheFingerprint {
+        fuzzy: s.config.fuzzy,
+        user_learning: s.config.user_learning,
+        user_rev: s.user_dict.revision,
+        user_len: s.user_dict.entries.len(),
+        lex_rev: s.lexicon.revision,
+        lex_len: s.lexicon.entries.len(),
+        dict_ptr: s.dict.image_bytes().as_ptr() as usize,
+        lm_ptr: s
+            .lm
+            .as_ref()
+            .map_or(0, |m| m.image_bytes().as_ptr() as usize),
+    }
+}
+
+fn with_cached_candidates<R>(s: &Session, limit: usize, f: impl FnOnce(&[Candidate]) -> R) -> R {
+    let eff_limit = limit.min(s.config.max_candidates);
+    if eff_limit == 0 || s.raw.is_empty() {
+        return f(&[]);
+    }
+    let meta = cache_meta(s, eff_limit);
+    {
+        let cache = s.cand_cache.borrow();
+        if let Some(items) = cache.get(&s.raw, meta) {
+            return f(items);
+        }
+    }
+    let computed = compute_candidates(s, eff_limit);
+    let result = f(&computed);
+    s.cand_cache.borrow_mut().store(&s.raw, meta, computed);
+    result
+}
+
+fn compute_candidates(s: &Session, limit: usize) -> Vec<Candidate> {
     let user = if s.config.user_learning {
         Some(&s.user_dict)
     } else {
@@ -572,15 +642,26 @@ pub fn candidates(s: &Session, limit: usize) -> Vec<Candidate> {
     };
     let raw = decode_input(s);
     let lex = (!lexicon::is_empty(&s.lexicon)).then_some(&s.lexicon);
-    let mut out = decoder::candidates_full(
-        &s.dict,
-        user,
-        lex,
-        s.lm.as_ref(),
-        &s.config.fuzzy,
-        &raw,
-        limit,
-    );
+    let mut out = if let Some(model) = s.lm.as_ref() {
+        let mut slot_guard = s.slot_cache.borrow_mut();
+        let slot_map = slot_guard.prepare(slot_cache_fp(s));
+        beam::candidates_with_slot_cache(
+            &s.dict,
+            user,
+            lex,
+            model,
+            &s.config.fuzzy,
+            &raw,
+            &BeamParams::defaults(),
+            limit,
+            Some(slot_map),
+        )
+        .unwrap_or_else(|| {
+            decoder::candidates_with_lexicon(&s.dict, user, lex, &s.config.fuzzy, &raw, limit)
+        })
+    } else {
+        decoder::candidates_with_lexicon(&s.dict, user, lex, &s.config.fuzzy, &raw, limit)
+    };
     // In double-pinyin mode, if the raw typed letters directly match an ASCII
     // personal-lexicon key (e.g. `opencoder`, `vllm`), keep it reachable too.
     if let Some(l) = lex {
@@ -593,6 +674,11 @@ pub fn candidates(s: &Session, limit: usize) -> Vec<Candidate> {
         }
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn slot_cache_len(s: &Session) -> usize {
+    s.slot_cache.borrow().len()
 }
 
 /// The string decoding operates on: `s.raw` under full pinyin, or its

@@ -142,6 +142,7 @@ pub struct DBusApi {
     pub watch_get_enabled: unsafe extern "C" fn(*mut DBusWatch) -> u32,
     pub watch_handle: unsafe extern "C" fn(*mut DBusWatch, c_uint) -> u32,
     pub timeout_get_enabled: unsafe extern "C" fn(*mut DBusTimeout) -> u32,
+    pub timeout_get_interval: unsafe extern "C" fn(*mut DBusTimeout) -> c_int,
     pub timeout_handle: unsafe extern "C" fn(*mut DBusTimeout) -> u32,
     pub message_new_method_call: unsafe extern "C" fn(
         *const c_char,
@@ -230,6 +231,7 @@ fn load_once() -> Option<DBusApi> {
             watch_get_enabled: load_sym(h, c"dbus_watch_get_enabled")?,
             watch_handle: load_sym(h, c"dbus_watch_handle")?,
             timeout_get_enabled: load_sym(h, c"dbus_timeout_get_enabled")?,
+            timeout_get_interval: load_sym(h, c"dbus_timeout_get_interval")?,
             timeout_handle: load_sym(h, c"dbus_timeout_handle")?,
             message_new_method_call: load_sym(h, c"dbus_message_new_method_call")?,
             message_new_method_return: load_sym(h, c"dbus_message_new_method_return")?,

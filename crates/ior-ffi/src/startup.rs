@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use engine_core::config::{self as core_config, EngineConfig, FuzzyConfig};
 use engine_core::dict::Dictionary;
-use engine_core::lm::{self, GramModel};
+use engine_core::lm::GramModel;
 use ior_config as user_config;
 
+use crate::mmap_cache;
 use crate::paths::{self, RuntimePaths};
 
 /// The full user config (engine + voice/llm sections), defaults on any
@@ -145,26 +146,42 @@ pub fn startup_dictionary_from(resolved: &RuntimePaths) -> Dictionary {
 }
 
 /// Loads and overlays every valid `.ior` layer listed in `dict_cfg.layers`
-/// (in order, using [`Dictionary::from_ior_layers`]). Searches
-/// `dict_cfg.extra_dirs` first, then `resolved.data_dirs`. Missing or corrupt
-/// individual layers log a diagnostic and are skipped; if no valid layer
-/// loads, falls back to [`Dictionary::builtin`].
+/// using the zero-copy `mmap` `IORC` cache (`mmap_cache::load_or_build_dictionary`),
+/// eliminating redundant per-layer parsing and multi-pass full merges. Missing
+/// or corrupt individual layers log a diagnostic and are skipped; if no valid
+/// layer loads, falls back to [`Dictionary::builtin`].
 pub fn startup_dictionary_for(resolved: &RuntimePaths, dict_cfg: &user_config::Dict) -> Dictionary {
     let search_dirs = build_dict_search_dirs(resolved, &dict_cfg.extra_dirs);
-    let mut valid_buffers: Vec<Vec<u8>> = Vec::new();
-    for layer in &dict_cfg.layers {
-        if let Some(bytes) = read_layer_bytes(layer, &search_dirs) {
-            valid_buffers.push(bytes);
-        }
-    }
-    if valid_buffers.is_empty() {
+    let layer_paths = resolve_existing_layer_paths(&dict_cfg.layers, &search_dirs);
+    if layer_paths.is_empty() {
         return Dictionary::builtin();
     }
-    let refs: Vec<&[u8]> = valid_buffers.iter().map(Vec::as_slice).collect();
-    Dictionary::from_ior_layers(&refs).unwrap_or_else(|err| {
+    let cache_dir = mmap_cache::default_cache_dir();
+    mmap_cache::load_or_build_dictionary(&layer_paths, cache_dir.as_deref()).unwrap_or_else(|err| {
         eprintln!("ior: dict overlay failed ({err}); falling back to builtin");
         Dictionary::builtin()
     })
+}
+
+fn resolve_existing_layer_paths(layers: &[String], search_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::with_capacity(layers.len());
+    for layer in layers {
+        if Path::new(layer).is_absolute() {
+            let p = PathBuf::from(layer);
+            if p.is_file() {
+                found.push(p);
+            }
+            continue;
+        }
+        for dir in search_dirs {
+            let p = dir.join(layer);
+            if p.is_file() {
+                found.push(p);
+                break;
+            }
+        }
+    }
+    found
 }
 
 pub(crate) fn build_dict_search_dirs(
@@ -197,25 +214,6 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     }
 }
 
-fn read_layer_bytes(layer: &str, search_dirs: &[PathBuf]) -> Option<Vec<u8>> {
-    let candidate_paths: Vec<PathBuf> = if Path::new(layer).is_absolute() {
-        vec![PathBuf::from(layer)]
-    } else {
-        search_dirs.iter().map(|d| d.join(layer)).collect()
-    };
-    for path in candidate_paths {
-        match fs::read(&path) {
-            Ok(bytes) => match Dictionary::from_ior_bytes(&bytes) {
-                Ok(_) => return Some(bytes),
-                Err(err) => eprintln!("ior: {}: {err}", path.display()),
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("ior: {}: {err}", path.display()),
-        }
-    }
-    None
-}
-
 /// Optional language model for a fresh client using default paths.
 pub fn startup_lm() -> Option<GramModel> {
     let resolved = paths::resolve_runtime_paths(None, None, None);
@@ -227,15 +225,16 @@ pub fn startup_lm_from(resolved: &RuntimePaths) -> Option<GramModel> {
     read_lm(&paths::asset_paths(resolved, "core.gram"))
 }
 
-/// First readable, parseable `.gram` in `paths`; diagnostics to stderr.
+/// First readable, parseable `.gram` in `paths` via the zero-copy `mmap`
+/// `IOGC` cache; diagnostics to stderr.
 pub(crate) fn read_lm(paths: &[PathBuf]) -> Option<GramModel> {
+    let cache_dir = mmap_cache::default_cache_dir();
     for path in paths {
-        match fs::read(path) {
-            Ok(bytes) => match lm::from_gram_bytes(&bytes) {
-                Ok(model) => return Some(model),
-                Err(err) => eprintln!("ior: {}: {err}", path.display()),
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        if !path.is_file() {
+            continue;
+        }
+        match mmap_cache::load_or_build_lm(path, cache_dir.as_deref()) {
+            Ok(model) => return Some(model),
             Err(err) => eprintln!("ior: {}: {err}", path.display()),
         }
     }

@@ -33,9 +33,13 @@
 pub mod annotator;
 pub mod beam;
 pub mod beam_search;
+pub mod byte_store;
 pub mod config;
 pub mod decoder;
 pub mod dict;
+pub mod dict_image;
+mod dict_image_build;
+mod dict_v2;
 pub mod double_pinyin;
 pub mod lexicon;
 pub mod lexicon_import;
@@ -43,10 +47,14 @@ pub mod lexicon_rag;
 pub mod lexicon_store;
 pub mod lm;
 mod lm_format;
+mod lm_image;
+mod prefix_image;
+mod prefix_image_build;
 mod prefix_index;
 pub mod punct;
 pub mod segmenter;
 pub mod session;
+mod session_cache;
 pub mod spelling;
 pub mod syllable;
 pub mod user_dict;
@@ -62,6 +70,7 @@ pub use beam::{
     candidates as beam_candidates, candidates_with_lexicon as beam_candidates_with_lexicon,
     BeamParams, MIN_BEAM_SYLLABLES,
 };
+pub use byte_store::ByteStore;
 pub use config::{default_config, normalize_syllable, DoublePinyin, EngineConfig, FuzzyConfig};
 pub use decoder::{
     candidates as decode_candidates, candidates_full as decode_candidates_full,
@@ -70,6 +79,7 @@ pub use decoder::{
     candidates_with_lm as decode_candidates_with_lm, Candidate, LEXICON_BOOST,
 };
 pub use dict::Dictionary;
+pub use dict_image::DictEntries;
 pub use double_pinyin::{parse_tsv as dp_parse_table, to_full as dp_to_full, DpTable};
 pub use lexicon::{
     add_alias as lexicon_add_alias, default_scope as default_lexicon_scope, diff as diff_lexicon,

@@ -34,6 +34,8 @@ mod daemon_effects;
 #[cfg(target_os = "linux")]
 pub mod daemon_run;
 #[cfg(target_os = "linux")]
+mod daemon_x11_retry;
+#[cfg(target_os = "linux")]
 mod dbus_api;
 #[cfg(target_os = "linux")]
 pub mod dbus_fcitx;

@@ -157,6 +157,7 @@ pub fn start(runtime: &mut VoiceRuntime, surrounding: Option<&str>, cursor: u32)
     let signals = std::sync::Arc::new(WorkerSignals::new());
     let (tx, rx) = mpsc::channel();
     let reader = uses_host_capture(runtime).then(|| host_pcm::open_pcm_reader(&runtime.pcm_feed));
+    settings::apply_resolved_auto_model(&mut runtime.settings);
     let settings = runtime.settings.clone();
     let worker_signals = std::sync::Arc::clone(&signals);
     let spawn = std::thread::Builder::new()

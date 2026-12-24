@@ -10,6 +10,7 @@ use std::os::fd::RawFd;
 use std::ptr;
 
 use crate::cui_wl::{CuiFrame, CuiPlacement, CuiPointerEvent};
+use crate::cui_wl_ops::copy_pixel_source_to_bgra;
 use crate::cui_x11_ffi::{
     self, free, XcbMotionEvent, XCB_CFG_H, XCB_CFG_STACK_MODE, XCB_CFG_W, XCB_CFG_X, XCB_CFG_Y,
     XCB_COLORMAP_ALLOC_NONE, XCB_CW_BACK_PIXEL, XCB_CW_BORDER_PIXEL, XCB_CW_COLORMAP,
@@ -253,14 +254,15 @@ pub fn present_cui_x11(st: &mut CuiX11State, frame: CuiFrame<'_>, placement: Cui
     let Some(api) = cui_x11_ffi::xcb_api() else {
         return false;
     };
-    let Some(need) = (frame.width_px as usize)
-        .checked_mul(frame.height_px as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
+    if st.conn.is_null() || frame.width_px == 0 || frame.height_px == 0 {
         return false;
-    };
-    if st.conn.is_null() || frame.width_px == 0 || frame.height_px == 0 || frame.pixels.len() < need
-    {
+    }
+    if !copy_pixel_source_to_bgra(
+        frame.pixels,
+        frame.width_px,
+        frame.height_px,
+        &mut st.last_frame,
+    ) {
         return false;
     }
     let w = frame.width_px as i32;
@@ -316,13 +318,11 @@ pub fn present_cui_x11(st: &mut CuiX11State, frame: CuiFrame<'_>, placement: Cui
             st.mapped = true;
         }
     }
-    st.last_frame.clear();
-    st.last_frame.extend_from_slice(&frame.pixels[..need]);
     upload_strips(api, st, &st.last_frame, frame.width_px, frame.height_px);
     true
 }
 
-/// Unmaps the X11 overlay window without tearing down the connection.
+/// Unmaps the X11 overlay window and releases its cached `last_frame` heap buffer.
 pub fn hide_cui_x11(st: &mut CuiX11State) {
     if st.mapped && !st.conn.is_null() {
         if let Some(api) = cui_x11_ffi::xcb_api() {
@@ -333,6 +333,8 @@ pub fn hide_cui_x11(st: &mut CuiX11State) {
         }
     }
     st.mapped = false;
+    st.last_frame.clear();
+    st.last_frame.shrink_to_fit();
 }
 
 /// Frees X11 resources and disconnects the XCB connection cleanly.

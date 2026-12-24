@@ -40,6 +40,8 @@ pub mod host_panel;
 pub mod host_state;
 pub mod keysym;
 pub mod lexicon_store;
+pub mod mmap_cache;
+mod mmap_cache_os;
 pub mod paths;
 pub mod startup;
 pub mod voice;

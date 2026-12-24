@@ -254,3 +254,125 @@ fn multi_layer_ior_overlays_sum_skip_corrupt_and_hot_reload() {
     let _ = fs::remove_dir_all(broken_cfg.parent().expect("parent"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mmap_cache_roundtrip_0600_invalidation_and_unwritable_fallback() {
+    let dir = std::env::temp_dir().join(format!("ior-mmap-cache-test-{}", std::process::id()));
+    let cache = dir.join("cache");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let dict_path = dir.join("core.ior");
+    fs::write(&dict_path, make_ior_v2(&[("ni'hao", &[("你好", 100)])])).expect("write dict");
+
+    // 1) Cold build populates cache with 0600 perms and immediately mmaps it.
+    let d1 = mmap_cache::load_or_build_dictionary(std::slice::from_ref(&dict_path), Some(&cache))
+        .expect("cold dict");
+    assert!(d1.is_external_backed(), "cold dict must settle on mmap");
+    assert_eq!(d1.lookup_top("ni'hao"), Some(("你好", 100)));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cached_files: Vec<PathBuf> = fs::read_dir(&cache)
+            .expect("read cache dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "iorc"))
+            .collect();
+        assert_eq!(cached_files.len(), 1);
+        let mode = fs::metadata(&cached_files[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "cache file must have 0600 permissions");
+    }
+
+    // 2) Warm hit loads via mmap without rebuilding.
+    let d2 = mmap_cache::load_or_build_dictionary(std::slice::from_ref(&dict_path), Some(&cache))
+        .expect("warm dict");
+    assert!(d2.is_external_backed());
+    assert_eq!(d2.source_fingerprint(), d1.source_fingerprint());
+
+    // 3) Modifying source file invalidates fingerprint and regenerates cache.
+    fs::write(
+        &dict_path,
+        make_ior_v2(&[("ni'hao", &[("你好", 200)]), ("shi'jie", &[("世界", 80)])]),
+    )
+    .expect("update dict");
+    let d3 = mmap_cache::load_or_build_dictionary(std::slice::from_ref(&dict_path), Some(&cache))
+        .expect("updated dict");
+    assert!(d3.is_external_backed());
+    assert_ne!(d3.source_fingerprint(), d1.source_fingerprint());
+    assert_eq!(d3.lookup_top("ni'hao"), Some(("你好", 200)));
+    assert_eq!(d3.lookup_top("shi'jie"), Some(("世界", 80)));
+
+    // 4) Language model mmap cache roundtrip.
+    let gram_path = dir.join("core.gram");
+    let mut gram_bytes = Vec::new();
+    gram_bytes.extend_from_slice(b"IOGRAM");
+    gram_bytes.extend_from_slice(&[1, 3]);
+    for count in [2u32, 1, 0, 16] {
+        gram_bytes.extend_from_slice(&count.to_le_bytes());
+    }
+    for key in ["你", "好"] {
+        gram_bytes.push(key.len() as u8);
+        gram_bytes.extend_from_slice(key.as_bytes());
+    }
+    gram_bytes.extend_from_slice(&[8u8, 8]);
+    gram_bytes.push(6);
+    gram_bytes.extend_from_slice("你好".as_bytes());
+    gram_bytes.push(8);
+    fs::write(&gram_path, &gram_bytes).expect("write gram");
+
+    let m1 = mmap_cache::load_or_build_lm(&gram_path, Some(&cache)).expect("cold lm");
+    assert!(m1.is_external_backed());
+    assert_eq!(m1.counts(), (2, 1, 0));
+    let m2 = mmap_cache::load_or_build_lm(&gram_path, Some(&cache)).expect("warm lm");
+    assert!(m2.is_external_backed());
+    assert_eq!(m2.source_fingerprint(), m1.source_fingerprint());
+
+    // 5) Unwritable/missing cache dir gracefully falls back to in-memory ByteStore.
+    let blocker = dir.join("not-a-dir");
+    fs::write(&blocker, b"file").expect("blocker");
+    let fallback_d =
+        mmap_cache::load_or_build_dictionary(std::slice::from_ref(&dict_path), Some(&blocker))
+            .expect("fallback dict");
+    assert!(!fallback_d.is_external_backed());
+    assert_eq!(fallback_d.lookup_top("ni'hao"), Some(("你好", 200)));
+
+    let fallback_m = mmap_cache::load_or_build_lm(&gram_path, Some(&blocker)).expect("fallback lm");
+    assert!(!fallback_m.is_external_backed());
+    assert_eq!(fallback_m.counts(), (2, 1, 0));
+
+    // 6) `advise_cold()` (MADV_DONTNEED) on read-only mmap preserves exact readability.
+    d3.advise_cold();
+    m2.advise_cold();
+    assert_eq!(d3.lookup_top("ni'hao"), Some(("你好", 200)));
+    assert_eq!(d3.lookup_top("shi'jie"), Some(("世界", 80)));
+    assert_eq!(m2.counts(), (2, 1, 0));
+
+    // 7) Cache quota pruning keeps at most 2 `.iorc` images and cleans legacy versions.
+    fs::write(cache.join("dict-v0-legacy000000000001.iorc"), b"old").expect("legacy1");
+    fs::write(cache.join("dict-v1-stale0000000000002.iorc"), b"old").expect("legacy2");
+    fs::write(
+        &dict_path,
+        make_ior_v2(&[
+            ("ni'hao", &[("你好", 300)]),
+            ("shi'jie", &[("世界", 90)]),
+            ("ce'shi", &[("测试", 50)]),
+        ]),
+    )
+    .expect("update dict 3");
+    let d4 = mmap_cache::load_or_build_dictionary(std::slice::from_ref(&dict_path), Some(&cache))
+        .expect("updated dict 3");
+    assert_eq!(d4.lookup_top("ce'shi"), Some(("测试", 50)));
+    let kept_iorc: usize = fs::read_dir(&cache)
+        .expect("read cache")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "iorc"))
+        .count();
+    assert!(
+        kept_iorc <= 2,
+        "pruning must cap cached .iorc images at <= 2, got {kept_iorc}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

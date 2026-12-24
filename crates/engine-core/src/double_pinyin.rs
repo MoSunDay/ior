@@ -41,7 +41,7 @@ use crate::syllable::is_syllable;
 pub struct DpTable {
     /// Final-slot key character -> finals typed with it (several finals
     /// may share one key; disambiguated by syllable validity).
-    finals: Vec<(char, Vec<String>)>,
+    pub(crate) finals: Vec<(char, Vec<String>)>,
     /// Initial-slot key character -> the zero-initial syllable it stands
     /// for (rows written `0a<TAB>o` in the table text). Several syllables
     /// may share one key.

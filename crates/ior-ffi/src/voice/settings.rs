@@ -9,7 +9,7 @@ use ior_config as user_config;
 use llm::ChatClient;
 use net::auth;
 use std::ffi::CString;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use voice::asr::{self, AsrSettings, HotwordsMode};
 use voice::engine::{self, EngineConfig, EngineOptions, EnginePolicy};
 use voice::hotkey::{self, Hotkey};
@@ -62,16 +62,82 @@ pub struct VoiceSettings {
     /// Immutable personal-lexicon snapshot shared lock-free across live/final
     /// voice rounds (`Arc::clone` per session, hot-swapped on lexicon reload).
     pub lexicon: Option<Arc<VoiceLexiconSnapshot>>,
+    /// Non-blocking result slot filled by the background `asr.model = "auto"`
+    /// probe so daemon startup never blocks on remote HTTP I/O.
+    pub pending_auto_model: Option<Arc<Mutex<Option<String>>>>,
 }
 
-/// Copies the config sections into worker settings. `hotkey = "none"`
-/// (or any unparsable spec) leaves the hotkey dead (`keysym 0`) after a
-/// journal diagnostic; a `polish_hotkey` equal to `hotkey` is treated as
-/// `none` the same way (the voice hotkey is handled first and would always
-/// win); `llm.enabled = false` drops the LLM client and the worker commits
-/// raw transcripts.
+/// Copies the config sections into worker settings without blocking startup on
+/// remote HTTP `/v1/models` probes. When `asr.model = "auto"`, uses the default
+/// fallback immediately and resolves the live server model on a background
+/// thread (`apply_resolved_auto_model` merges it on voice start).
 pub fn settings_from_config(config: &user_config::Config) -> VoiceSettings {
-    settings_from_config_with(config, probe_remote_model)
+    if cfg!(test) {
+        settings_from_config_with(config, probe_remote_model)
+    } else {
+        settings_from_config_async_with(config, probe_remote_model)
+    }
+}
+
+/// Non-blocking [`settings_from_config`] with an injectable probe function.
+pub fn settings_from_config_async_with(
+    config: &user_config::Config,
+    probe: fn(&AsrSettings) -> Result<String, String>,
+) -> VoiceSettings {
+    if config.asr.model != asr::MODEL_AUTO {
+        return settings_from_config_with(config, probe);
+    }
+    let slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut settings = settings_from_config_with(config, skip_sync_probe);
+    settings.pending_auto_model = Some(Arc::clone(&slot));
+    if let Some(EngineConfig::Remote(remote)) = settings
+        .asr
+        .iter()
+        .find(|e| matches!(e, EngineConfig::Remote(_)))
+    {
+        let remote_clone = remote.clone();
+        let _ = std::thread::Builder::new()
+            .name("ior-asr-probe".to_string())
+            .spawn(move || match probe(&remote_clone) {
+                Ok(model) => {
+                    let shown = asr::models_url(&remote_clone.endpoint)
+                        .map(|url| url.to_url_string())
+                        .unwrap_or_else(|_| format!("{}/v1/models", remote_clone.endpoint));
+                    eprintln!("ior: asr model auto -> {model} (from {shown})");
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(model);
+                    }
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "ior: asr model auto not resolved ({reason}); using {} \
+                         (set asr.model to pin a model)",
+                        asr::MODEL_FALLBACK
+                    );
+                }
+            });
+    }
+    settings
+}
+
+/// Merges any asynchronously resolved `asr.model = "auto"` id into `settings`.
+pub fn apply_resolved_auto_model(settings: &mut VoiceSettings) {
+    let resolved = settings
+        .pending_auto_model
+        .as_ref()
+        .and_then(|slot| slot.try_lock().ok().and_then(|guard| guard.clone()));
+    if let Some(model) = resolved {
+        for eng in &mut settings.asr {
+            if let EngineConfig::Remote(ref mut remote) = eng {
+                remote.model = model.clone();
+            }
+        }
+        settings.pending_auto_model = None;
+    }
+}
+
+fn skip_sync_probe(_remote: &AsrSettings) -> Result<String, String> {
+    Err("deferred to background probe".to_string())
 }
 
 /// [`settings_from_config`] with the `/v1/models` probe injected, so the
@@ -149,6 +215,7 @@ pub fn settings_from_config_with(
         llm_lexicon_max_entries: config.llm.lexicon_max_entries as usize,
         llm_lexicon_max_chars: config.llm.lexicon_max_chars as usize,
         lexicon: None,
+        pending_auto_model: None,
     }
 }
 
@@ -203,11 +270,13 @@ fn resolve_model(
             model
         }
         Err(reason) => {
-            eprintln!(
-                "ior: asr model auto not resolved ({reason}); using {} \
-                 (set asr.model to pin a model)",
-                asr::MODEL_FALLBACK
-            );
+            if reason != "deferred to background probe" {
+                eprintln!(
+                    "ior: asr model auto not resolved ({reason}); using {} \
+                     (set asr.model to pin a model)",
+                    asr::MODEL_FALLBACK
+                );
+            }
             asr::MODEL_FALLBACK.to_string()
         }
     }

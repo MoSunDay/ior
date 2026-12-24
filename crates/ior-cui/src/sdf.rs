@@ -2,7 +2,9 @@
 //! surface rasterizer (pure Rust, zero external crates, zero `unsafe`).
 
 use crate::canvas::{blend_px, Canvas, RectF};
-use crate::color::{lerp_color, with_alpha, Color};
+use crate::color::{
+    blend_premul_u8, exp_neg_lookup, exp_neg_lut, lerp_color, pack_premul, with_alpha, Color,
+};
 
 /// Signed distance from `(px, py)` (relative to center) to a rounded box with
 /// half-extents `(hx, hy)` and corner radius `r`. Negative inside, positive outside.
@@ -65,6 +67,10 @@ pub fn fill_rounded_rect_glass(
     let top_y = r.y * s;
     let inv_h = 1.0 / (r.h * s).max(1.0);
     let (x0, y0, x1, y1) = phys_bounds(canvas, r, 1.5);
+    let inner_x0 = (cx - (hx - rp - 1.5).max(0.0)).ceil().max(x0 as f32) as u32;
+    let inner_x1 = (cx + (hx - rp - 1.5).max(0.0)).floor().min(x1 as f32) as u32;
+    let inner_y = (hy - rp - 1.5).max(0.0);
+    let cw = canvas.width as usize;
 
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
@@ -85,11 +91,50 @@ pub fn fill_rounded_rect_glass(
             continue;
         }
         let dy = fy - cy;
-        for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            let cov = sdf_cov(sd_rounded_box(dx, dy, hx, hy, rp));
-            if cov > 0.0002 {
-                blend_px(canvas, px, py, row_color, cov);
+        let flat_row = dy.abs() < inner_y && inner_x1 > inner_x0;
+        let row_off = (py as usize) * cw;
+        let sa = row_color.a.clamp(0.0, 1.0);
+        let sa8 = (sa * 255.0 + 0.5) as u32;
+        let sr8 = (row_color.r.clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u32;
+        let sg8 = (row_color.g.clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u32;
+        let sb8 = (row_color.b.clamp(0.0, 1.0) * sa * 255.0 + 0.5) as u32;
+        let packed_full =
+            (sa8.min(255) << 24) | (sr8.min(sa8) << 16) | (sg8.min(sa8) << 8) | sb8.min(sa8);
+        let row = &mut canvas.pixels[row_off..row_off + cw];
+        if flat_row {
+            for px in (x0..inner_x0).chain(inner_x1..x1) {
+                let cov = sdf_cov(sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp));
+                if cov > 0.0002 {
+                    let a8 = (sa * cov * 255.0 + 0.5) as u32;
+                    row[px as usize] = blend_premul_u8(
+                        row[px as usize],
+                        (sr8 as f32 * cov + 0.5) as u32,
+                        (sg8 as f32 * cov + 0.5) as u32,
+                        (sb8 as f32 * cov + 0.5) as u32,
+                        a8,
+                    );
+                }
+            }
+            for dst in &mut row[inner_x0 as usize..inner_x1 as usize] {
+                if *dst == 0 || sa8 >= 255 {
+                    *dst = packed_full;
+                } else {
+                    *dst = blend_premul_u8(*dst, sr8, sg8, sb8, sa8);
+                }
+            }
+        } else {
+            for px in x0..x1 {
+                let cov = sdf_cov(sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp));
+                if cov > 0.0002 {
+                    let a8 = (sa * cov * 255.0 + 0.5) as u32;
+                    row[px as usize] = blend_premul_u8(
+                        row[px as usize],
+                        (sr8 as f32 * cov + 0.5) as u32,
+                        (sg8 as f32 * cov + 0.5) as u32,
+                        (sb8 as f32 * cov + 0.5) as u32,
+                        a8,
+                    );
+                }
             }
         }
     }
@@ -171,14 +216,22 @@ pub fn stroke_rounded_rect_vgrad(
     let skip_inner_y = hy - rp - half_w - 2.0;
     let skip_x0 = (cx - (hx - half_w - 2.0)).ceil().max(x0 as f32) as u32;
     let skip_x1 = (cx + (hx - half_w - 2.0)).floor().min(x1 as f32) as u32;
+    let cw = canvas.width as usize;
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
         let row_color = lerp_color(top, bottom, ((fy - top_y) * inv_h).clamp(0.0, 1.0));
-        if row_color.a <= 0.0002 {
+        let row_a = row_color.a.clamp(0.0, 1.0);
+        if row_a <= 0.0002 {
             continue;
         }
+        let cr = row_color.r.clamp(0.0, 1.0);
+        let cg = row_color.g.clamp(0.0, 1.0);
+        let cb = row_color.b.clamp(0.0, 1.0);
+        let sa_scale = row_a * 255.0;
         let dy = fy - cy;
         let mid_row = dy.abs() < skip_inner_y && skip_x1 > skip_x0;
+        let row_off = (py as usize) * cw;
+        let row = &mut canvas.pixels[row_off..row_off + cw];
         let mut px = x0;
         while px < x1 {
             if mid_row && px == skip_x0 {
@@ -188,7 +241,12 @@ pub fn stroke_rounded_rect_vgrad(
             let d = sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp).abs() - half_w;
             let cov = sdf_cov(d);
             if cov > 0.0002 {
-                blend_px(canvas, px, py, row_color, cov);
+                let s255 = sa_scale * cov;
+                let sa8 = (s255 + 0.5) as u32;
+                let sr8 = (cr * s255 + 0.5) as u32;
+                let sg8 = (cg * s255 + 0.5) as u32;
+                let sb8 = (cb * s255 + 0.5) as u32;
+                row[px as usize] = blend_premul_u8(row[px as usize], sr8, sg8, sb8, sa8);
             }
             px += 1;
         }
@@ -220,7 +278,12 @@ pub fn draw_drop_shadow(
     let sigma = (blur * 0.52 * s).max(0.75);
     let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
     let (x0, y0, x1, y1) = phys_bounds(canvas, shifted, blur * 1.45);
-    // Flat interior of the caster box: skip `sd_rounded_box` + `exp` where the
+    let exp_lut = exp_neg_lut();
+    let cr = color.r.clamp(0.0, 1.0);
+    let cg = color.g.clamp(0.0, 1.0);
+    let cb = color.b.clamp(0.0, 1.0);
+    let ca = color.a.clamp(0.0, 1.0);
+    // Flat interior of the caster box: skip `sd_rounded_box` + LUT where the
     // shadow sits cleanly behind the near-opaque card body.
     let card_cx = (r.x + r.w * 0.5) * s;
     let card_cy = (r.y + r.h * 0.5) * s;
@@ -228,24 +291,110 @@ pub fn draw_drop_shadow(
     let card_in_y = (r.h * 0.5 * s - rp - 1.5).max(0.0);
     let skip_x0 = (card_cx - card_in_x).ceil().max(x0 as f32) as u32;
     let skip_x1 = (card_cx + card_in_x).floor().min(x1 as f32) as u32;
+    // Straight horizontal top/bottom shadow apron: `sd_rounded_box` depends ONLY
+    // on `dy` whenever `|px + 0.5 - cx| <= hx - rp`, letting us compute falloff
+    // once per row across ~85% of the card width!
+    let flat_half_x = (hx - rp).max(0.0);
+    let flat_x0 = (cx - flat_half_x).ceil().max(x0 as f32) as u32;
+    let flat_x1 = (cx + flat_half_x).floor().min(x1 as f32) as u32;
+    // Straight vertical left/right shadow aprons: when `|dy| <= hy - rp`,
+    // `sd_rounded_box` depends ONLY on `dx`, so precompute side falloff once
+    // instead of running `sd_rounded_box` + `exp_neg_lookup` per row!
+    let flat_half_y = (hy - rp).max(0.0);
+    let cw = canvas.width as usize;
+
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
         let dy = fy - cy;
         let inside_card_y = (fy - card_cy).abs() < card_in_y && skip_x1 > skip_x0;
+        let row_off = (py as usize) * cw;
+
+        if !inside_card_y && flat_x1 > flat_x0 {
+            let row_d = dy.abs() - hy;
+            let row_falloff = if row_d <= 0.0 {
+                0.85
+            } else {
+                0.85 * exp_neg_lookup(exp_lut, row_d * row_d * inv_two_sigma2)
+            };
+            if row_falloff > 0.003 {
+                let sa = (ca * row_falloff).clamp(0.0, 1.0);
+                let sa8 = (sa * 255.0 + 0.5) as u32;
+                let sr8 = (cr * sa * 255.0 + 0.5) as u32;
+                let sg8 = (cg * sa * 255.0 + 0.5) as u32;
+                let sb8 = (cb * sa * 255.0 + 0.5) as u32;
+                let packed_zero = pack_premul(Color {
+                    r: cr,
+                    g: cg,
+                    b: cb,
+                    a: sa,
+                });
+                let span =
+                    &mut canvas.pixels[row_off + flat_x0 as usize..row_off + flat_x1 as usize];
+                if span.first().copied() == Some(0) && span.last().copied() == Some(0) {
+                    for dst in span.iter_mut() {
+                        if *dst == 0 {
+                            *dst = packed_zero;
+                        } else {
+                            *dst = blend_premul_u8(*dst, sr8, sg8, sb8, sa8);
+                        }
+                    }
+                } else {
+                    for dst in span.iter_mut() {
+                        *dst = blend_premul_u8(*dst, sr8, sg8, sb8, sa8);
+                    }
+                }
+            }
+            for px in (x0..flat_x0).chain(flat_x1..x1) {
+                let d = sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp);
+                let falloff = if d <= 0.0 {
+                    0.85
+                } else {
+                    0.85 * exp_neg_lookup(exp_lut, d * d * inv_two_sigma2)
+                };
+                if falloff > 0.003 {
+                    let sa = (ca * falloff).clamp(0.0, 1.0);
+                    let sa8 = (sa * 255.0 + 0.5) as u32;
+                    let idx = row_off + px as usize;
+                    canvas.pixels[idx] = blend_premul_u8(
+                        canvas.pixels[idx],
+                        (cr * sa * 255.0 + 0.5) as u32,
+                        (cg * sa * 255.0 + 0.5) as u32,
+                        (cb * sa * 255.0 + 0.5) as u32,
+                        sa8,
+                    );
+                }
+            }
+            continue;
+        }
+
+        let straight_side = dy.abs() <= flat_half_y;
         let mut px = x0;
         while px < x1 {
             if inside_card_y && px == skip_x0 {
                 px = skip_x1;
                 continue;
             }
-            let d = sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp);
+            let d = if straight_side {
+                (px as f32 + 0.5 - cx).abs() - hx
+            } else {
+                sd_rounded_box(px as f32 + 0.5 - cx, dy, hx, hy, rp)
+            };
             let falloff = if d <= 0.0 {
                 0.85
             } else {
-                0.85 * (-d * d * inv_two_sigma2).exp()
+                0.85 * exp_neg_lookup(exp_lut, d * d * inv_two_sigma2)
             };
             if falloff > 0.003 {
-                blend_px(canvas, px, py, color, falloff);
+                let sa = (ca * falloff).clamp(0.0, 1.0);
+                let sa8 = (sa * 255.0 + 0.5) as u32;
+                let idx = row_off + px as usize;
+                canvas.pixels[idx] = blend_premul_u8(
+                    canvas.pixels[idx],
+                    (cr * sa * 255.0 + 0.5) as u32,
+                    (cg * sa * 255.0 + 0.5) as u32,
+                    (cb * sa * 255.0 + 0.5) as u32,
+                    sa8,
+                );
             }
             px += 1;
         }

@@ -59,6 +59,9 @@ const FINAL_RULES: [(&str, &str); 3] = [("an", "ang"), ("en", "eng"), ("in", "in
 /// the result is exactly the canonical syllable. No syllable validation is
 /// done here: variants are probe strings, invalid ones simply miss.
 pub fn syllable_variants(fuzzy: &FuzzyConfig, syl: &str) -> Vec<String> {
+    if fuzzy.is_empty() {
+        return vec![syl.to_string()];
+    }
     let canonical = normalize_syllable(fuzzy, syl);
     // Initial-position expansions of the canonical syllable.
     let mut initials: Vec<String> = vec![canonical.clone()];
@@ -106,6 +109,9 @@ pub fn key_variants(fuzzy: &FuzzyConfig, key: &str, cap: usize) -> Vec<String> {
     if cap == 0 {
         return Vec::new();
     }
+    if fuzzy.is_empty() {
+        return vec![key.to_string()];
+    }
     let mut acc: Vec<String> = vec![String::new()];
     for syl in key.split('\'') {
         let variants = syllable_variants(fuzzy, syl);
@@ -132,12 +138,18 @@ pub fn key_variants(fuzzy: &FuzzyConfig, key: &str, cap: usize) -> Vec<String> {
 /// two letters long. A single letter is deliberately *not* 简拼 — the
 /// ambiguity against full pinyin and association is too high, so it stays
 /// with the regular full-pinyin path.
+/// Returns true when `raw` is a pure 简拼 initial-letter run (`>= 2` letters).
+#[inline]
+pub(crate) fn is_initials_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() && INITIAL_LETTERS.contains(&(b as char)))
+}
+
 pub fn initials_prefix(raw: &str) -> Option<String> {
-    let chars: Vec<char> = raw.chars().collect();
-    if chars.len() < 2 || !chars.iter().all(|c| INITIAL_LETTERS.contains(c)) {
-        return None;
-    }
-    Some(raw.to_string())
+    is_initials_prefix(raw).then(|| raw.to_string())
 }
 
 /// Whether the initial rule at `INITIAL_RULES[index]` is enabled.
