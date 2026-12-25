@@ -14,6 +14,7 @@ use crate::wl_im_proto::{
     ZWP_INPUT_METHOD_V2_INTERFACE, ZWP_INPUT_PANEL_SURFACE_V1_INTERFACE,
     ZWP_INPUT_PANEL_V1_INTERFACE, ZWP_INPUT_POPUP_SURFACE_V2_INTERFACE,
     ZWP_VIRTUAL_KEYBOARD_MANAGER_V1_INTERFACE, ZWP_VIRTUAL_KEYBOARD_V1_INTERFACE,
+    ZXDG_OUTPUT_MANAGER_V1_INTERFACE, ZXDG_OUTPUT_V1_INTERFACE,
 };
 use crate::wl_proto::{self, WlInterface};
 use crate::xkb;
@@ -165,6 +166,19 @@ fn wayland_im_v1_v2_and_overlay_interface_tables_match_wire_spec() {
     assert_eq!(
         method_sig(&ZWLR_LAYER_SURFACE_V1_INTERFACE, 6),
         ("ack_configure", "u")
+    );
+    assert_eq!(
+        iface_name(&ZXDG_OUTPUT_MANAGER_V1_INTERFACE),
+        "zxdg_output_manager_v1"
+    );
+    assert_eq!(
+        method_sig(&ZXDG_OUTPUT_MANAGER_V1_INTERFACE, 1),
+        ("get_xdg_output", "no")
+    );
+    assert_eq!(iface_name(&ZXDG_OUTPUT_V1_INTERFACE), "zxdg_output_v1");
+    assert_eq!(
+        event_sig(&ZXDG_OUTPUT_V1_INTERFACE, 1),
+        ("logical_size", "ii")
     );
     assert!((wl_proto::wl_fixed_to_f32(256 * 12 + 128) - 12.5).abs() < 1e-4);
 }

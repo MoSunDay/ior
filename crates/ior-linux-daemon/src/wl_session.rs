@@ -15,8 +15,8 @@ use crate::wl_im_v1::{self, ImV1State};
 use crate::wl_im_v2::{self, ImV2State};
 use crate::wl_proto::{
     self, wl_display_connect, wl_display_disconnect, wl_display_flush, wl_display_get_fd,
-    wl_proxy_add_listener, wl_proxy_destroy, WlCallbackListener, WlDisplay, WlProxy,
-    WlRegistryListener,
+    wl_proxy_add_listener, wl_proxy_destroy, wl_proxy_get_version, wl_proxy_marshal_flags,
+    WlCallbackListener, WlDisplay, WlProxy, WlRegistryListener, WL_MARSHAL_FLAG_DESTROY,
 };
 use crate::wl_session_cb::{BOOTSTRAP_SYNC_LISTENER, REGISTRY_LISTENER};
 use crate::wl_vkey::{self, VirtualKeyboard};
@@ -33,9 +33,12 @@ pub enum WlImMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WlOutputInfo {
     pub proxy: *mut WlProxy,
+    pub xdg_output_v1: *mut WlProxy,
     pub global_name: u32,
     pub width: i32,
     pub height: i32,
+    pub logical_width: i32,
+    pub logical_height: i32,
     pub scale: i32,
 }
 
@@ -47,6 +50,7 @@ pub struct WlGlobals {
     pub seat_caps: u32,
     pub input_panel_v1: *mut WlProxy,
     pub layer_shell_v1: *mut WlProxy,
+    pub xdg_output_mgr: *mut WlProxy,
     pub im_v1_name: Option<u32>,
     pub panel_v1_name: Option<u32>,
     pub im_v2_mgr_name: Option<u32>,
@@ -112,9 +116,12 @@ pub fn new_mock_session(mode: WlImMode) -> Box<WlSession> {
         globals: empty_globals(),
         outputs: vec![WlOutputInfo {
             proxy: ptr::null_mut(),
+            xdg_output_v1: ptr::null_mut(),
             global_name: 1,
             width: 2880,
             height: 1920,
+            logical_width: 0,
+            logical_height: 0,
             scale: 2,
         }],
         mode,
@@ -219,14 +226,39 @@ pub fn sync_metrics_if_dirty(sess: &mut WlSession) -> bool {
     }
 }
 
+/// Computes exact (possibly fractional) HiDPI scale from physical `wl_output`
+/// mode and `zxdg_output_v1::logical_size`, handling rotated outputs cleanly.
+/// Returns `0.0` when `logical_size` has not been received yet.
+pub fn output_exact_scale(out: &WlOutputInfo) -> f64 {
+    let phys_long = out.width.max(out.height);
+    let log_long = out.logical_width.max(out.logical_height);
+    if phys_long > 0 && log_long > 0 {
+        (f64::from(phys_long) / f64::from(log_long)).clamp(0.5, 4.0)
+    } else {
+        0.0
+    }
+}
+
 /// Returns logical `(width, height, scale)` of the primary output (fallback 1920x1080@1).
 pub fn primary_output_metrics(sess: &WlSession) -> (i32, i32, i32) {
     sess.outputs
         .first()
         .map(|o| {
             let s = o.scale.max(1);
-            let w = if o.width > 0 { o.width / s } else { 1920 };
-            let h = if o.height > 0 { o.height / s } else { 1080 };
+            let w = if o.logical_width > 0 {
+                o.logical_width
+            } else if o.width > 0 {
+                o.width / s
+            } else {
+                1920
+            };
+            let h = if o.logical_height > 0 {
+                o.logical_height
+            } else if o.height > 0 {
+                o.height / s
+            } else {
+                1080
+            };
             (w, h, s)
         })
         .unwrap_or((1920, 1080, 1))
@@ -260,9 +292,14 @@ pub fn destroy_session(sess: &mut WlSession) {
     wl_vkey::destroy_virtual_keyboard(&mut sess.vkey);
     destroy_proxy(&mut sess.sync_cb);
     for out in sess.outputs.drain(..) {
+        destroy_xdg_output_proxy(out.xdg_output_v1);
         if !out.proxy.is_null() {
             unsafe { wl_proxy_destroy(out.proxy) };
         }
+    }
+    if !sess.globals.xdg_output_mgr.is_null() {
+        destroy_xdg_output_proxy(sess.globals.xdg_output_mgr);
+        sess.globals.xdg_output_mgr = ptr::null_mut();
     }
     destroy_proxy(&mut sess.globals.input_panel_v1);
     destroy_proxy(&mut sess.globals.layer_shell_v1);
@@ -284,10 +321,25 @@ fn empty_globals() -> WlGlobals {
         seat_caps: 0,
         input_panel_v1: ptr::null_mut(),
         layer_shell_v1: ptr::null_mut(),
+        xdg_output_mgr: ptr::null_mut(),
         im_v1_name: None,
         panel_v1_name: None,
         im_v2_mgr_name: None,
         vkey_mgr_name: None,
+    }
+}
+
+pub(crate) fn destroy_xdg_output_proxy(proxy: *mut WlProxy) {
+    if !proxy.is_null() {
+        unsafe {
+            wl_proxy_marshal_flags(
+                proxy,
+                0,
+                ptr::null(),
+                wl_proxy_get_version(proxy),
+                WL_MARSHAL_FLAG_DESTROY,
+            );
+        }
     }
 }
 

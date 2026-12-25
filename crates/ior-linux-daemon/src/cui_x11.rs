@@ -149,6 +149,21 @@ pub fn init_cui_x11_for_display(display: Option<&str>) -> Option<CuiX11State> {
     }
 }
 
+/// Refreshes `st.dpi_scale` from root `RESOURCE_MANAGER` (`Xft.dpi`) if it was
+/// not yet populated at X11 connection time (e.g. `xrdb -merge` ran after boot).
+pub fn refresh_xft_dpi_if_unset(st: &mut CuiX11State) {
+    if st.mapped || st.dpi_scale > 0.5 || st.conn.is_null() {
+        return;
+    }
+    let Some(api) = cui_x11_ffi::xcb_api() else {
+        return;
+    };
+    if unsafe { (api.connection_has_error)(st.conn) != 0 } {
+        return;
+    }
+    st.dpi_scale = unsafe { probe_root_xft_dpi_scale(api, st.conn, st.root) };
+}
+
 /// Returns the XCB connection file descriptor for `sys_loop` epoll registration.
 pub fn cui_x11_fd(st: &CuiX11State) -> Option<RawFd> {
     let api = cui_x11_ffi::xcb_api()?;

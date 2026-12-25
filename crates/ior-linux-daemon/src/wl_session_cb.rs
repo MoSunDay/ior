@@ -4,16 +4,21 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 
-use crate::wl_im_proto::{ZWLR_LAYER_SHELL_V1_INTERFACE, ZWP_INPUT_PANEL_V1_INTERFACE};
+use crate::wl_im_proto::{
+    XdgOutputV1Listener, ZWLR_LAYER_SHELL_V1_INTERFACE, ZWP_INPUT_PANEL_V1_INTERFACE,
+    ZXDG_OUTPUT_MANAGER_V1_INTERFACE, ZXDG_OUTPUT_V1_INTERFACE,
+};
 use crate::wl_im_v1;
 use crate::wl_im_v2;
 use crate::wl_proto::{
     self, wl_compositor_interface, wl_output_interface, wl_proxy_add_listener, wl_proxy_destroy,
-    wl_seat_interface, wl_shm_interface, WlCallbackListener, WlOutputListener, WlProxy,
-    WlRegistryListener, WlSeatListener, WL_OUTPUT_MODE_CURRENT,
+    wl_proxy_get_version, wl_proxy_marshal_flags, wl_seat_interface, wl_shm_interface,
+    WlCallbackListener, WlOutputListener, WlProxy, WlRegistryListener, WlSeatListener,
+    WL_OUTPUT_MODE_CURRENT,
 };
 use crate::wl_session::{
-    fallback_v2_to_v1, flush_display, negotiate_im_mode, WlImMode, WlOutputInfo, WlSession,
+    destroy_xdg_output_proxy, fallback_v2_to_v1, flush_display, negotiate_im_mode, WlImMode,
+    WlOutputInfo, WlSession,
 };
 use crate::wl_vkey;
 
@@ -37,6 +42,38 @@ static SESSION_SEAT_LISTENER: WlSeatListener = WlSeatListener {
     capabilities: on_seat_capabilities,
     name: on_seat_name,
 };
+
+static XDG_OUTPUT_LISTENER: XdgOutputV1Listener = XdgOutputV1Listener {
+    logical_position: on_xdg_output_logical_position,
+    logical_size: on_xdg_output_logical_size,
+    done: on_xdg_output_done,
+    name: on_xdg_output_str,
+    description: on_xdg_output_str,
+};
+
+unsafe fn attach_xdg_output(sess: &mut WlSession, idx: usize, data: *mut c_void) {
+    let mgr = sess.globals.xdg_output_mgr;
+    let Some(out) = sess.outputs.get_mut(idx) else {
+        return;
+    };
+    if mgr.is_null() || out.proxy.is_null() || !out.xdg_output_v1.is_null() {
+        return;
+    }
+    let xo = wl_proxy_marshal_flags(
+        mgr,
+        1,
+        &ZXDG_OUTPUT_V1_INTERFACE,
+        wl_proxy_get_version(mgr),
+        0,
+        ptr::null::<c_void>(),
+        out.proxy,
+    );
+    if !xo.is_null() {
+        let xl = (&XDG_OUTPUT_LISTENER as *const XdgOutputV1Listener).cast::<*const c_void>();
+        wl_proxy_add_listener(xo, xl, data);
+        out.xdg_output_v1 = xo;
+    }
+}
 
 extern "C" fn on_registry_global(
     data: *mut c_void,
@@ -80,14 +117,30 @@ extern "C" fn on_registry_global(
                 if !p.is_null() {
                     let ol = (&OUTPUT_LISTENER as *const WlOutputListener).cast::<*const c_void>();
                     wl_proxy_add_listener(p, ol, data);
+                    let idx = sess.outputs.len();
                     sess.outputs.push(WlOutputInfo {
                         proxy: p,
+                        xdg_output_v1: ptr::null_mut(),
                         global_name: name,
                         width: 0,
                         height: 0,
+                        logical_width: 0,
+                        logical_height: 0,
                         scale: 1,
                     });
+                    attach_xdg_output(sess, idx, data);
                     sess.metrics_dirty = true;
+                }
+            }
+            "zxdg_output_manager_v1" if sess.globals.xdg_output_mgr.is_null() => {
+                sess.globals.xdg_output_mgr = wl_proto::registry_bind(
+                    registry,
+                    name,
+                    &ZXDG_OUTPUT_MANAGER_V1_INTERFACE,
+                    version.min(3),
+                );
+                for idx in 0..sess.outputs.len() {
+                    attach_xdg_output(sess, idx, data);
                 }
             }
             "zwp_input_panel_v1" => {
@@ -118,6 +171,7 @@ extern "C" fn on_registry_remove(data: *mut c_void, _: *mut WlProxy, name: u32) 
     let before = sess.outputs.len();
     sess.outputs.retain(|o| {
         if o.global_name == name && !o.proxy.is_null() {
+            destroy_xdg_output_proxy(o.xdg_output_v1);
             unsafe { wl_proxy_destroy(o.proxy) };
             false
         } else {
@@ -237,3 +291,23 @@ extern "C" fn on_seat_capabilities(data: *mut c_void, _: *mut WlProxy, caps: u32
 }
 
 extern "C" fn on_seat_name(_: *mut c_void, _: *mut WlProxy, _: *const c_char) {}
+
+extern "C" fn on_xdg_output_logical_position(_: *mut c_void, _: *mut WlProxy, _: i32, _: i32) {}
+
+extern "C" fn on_xdg_output_logical_size(data: *mut c_void, proxy: *mut WlProxy, w: i32, h: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let sess = unsafe { &mut *data.cast::<WlSession>() };
+    if let Some(out) = sess.outputs.iter_mut().find(|o| o.xdg_output_v1 == proxy) {
+        if out.logical_width != w || out.logical_height != h {
+            out.logical_width = w;
+            out.logical_height = h;
+            sess.metrics_dirty = true;
+        }
+    }
+}
+
+extern "C" fn on_xdg_output_done(_: *mut c_void, _: *mut WlProxy) {}
+
+extern "C" fn on_xdg_output_str(_: *mut c_void, _: *mut WlProxy, _: *const c_char) {}

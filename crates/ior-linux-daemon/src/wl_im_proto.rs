@@ -5,6 +5,7 @@
 //!   `zwp_input_popup_surface_v2` / `zwp_input_method_keyboard_grab_v2`
 //! - `zwp_virtual_keyboard_manager_v1` / `zwp_virtual_keyboard_v1`
 //! - `zwlr_layer_shell_v1` / `zwlr_layer_surface_v1`
+//! - `zxdg_output_manager_v1` / `zxdg_output_v1` (exact fractional output scale)
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
@@ -93,6 +94,15 @@ pub struct PopupV2Listener {
 pub struct LayerSurfaceListener {
     pub configure: extern "C" fn(*mut c_void, *mut WlProxy, u32, u32, u32),
     pub closed: extern "C" fn(*mut c_void, *mut WlProxy),
+}
+
+#[repr(C)]
+pub struct XdgOutputV1Listener {
+    pub logical_position: extern "C" fn(*mut c_void, *mut WlProxy, i32, i32),
+    pub logical_size: extern "C" fn(*mut c_void, *mut WlProxy, i32, i32),
+    pub done: extern "C" fn(*mut c_void, *mut WlProxy),
+    pub name: extern "C" fn(*mut c_void, *mut WlProxy, *const c_char),
+    pub description: extern "C" fn(*mut c_void, *mut WlProxy, *const c_char),
 }
 
 // --- input-method-unstable-v1 ---
@@ -342,6 +352,42 @@ pub static ZWLR_LAYER_SHELL_V1_INTERFACE: WlInterface = WlInterface {
     version: 4,
     method_count: 2,
     methods: LAYER_SHELL_REQS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+// --- xdg-output-unstable-v1 ---
+
+static XDG_OUTPUT_V1_REQS: [WlMessage; 1] = [null_msg(c"destroy", c"")];
+static XDG_OUTPUT_V1_EVS: [WlMessage; 5] = [
+    null_msg(c"logical_position", c"ii"),
+    null_msg(c"logical_size", c"ii"),
+    null_msg(c"done", c""),
+    null_msg(c"name", c"2s"),
+    null_msg(c"description", c"2s"),
+];
+pub static ZXDG_OUTPUT_V1_INTERFACE: WlInterface = WlInterface {
+    name: c"zxdg_output_v1".as_ptr(),
+    version: 3,
+    method_count: 1,
+    methods: XDG_OUTPUT_V1_REQS.as_ptr(),
+    event_count: 5,
+    events: XDG_OUTPUT_V1_EVS.as_ptr(),
+};
+
+static XDG_OUTPUT_MGR_GET_TYPES: [SyncPtr<WlInterface>; 2] = [
+    SyncPtr(&ZXDG_OUTPUT_V1_INTERFACE),
+    SyncPtr(unsafe { &wl_output_interface }),
+];
+static XDG_OUTPUT_MGR_REQS: [WlMessage; 2] = [
+    null_msg(c"destroy", c""),
+    wl_msg(c"get_xdg_output", c"no", XDG_OUTPUT_MGR_GET_TYPES.as_ptr()),
+];
+pub static ZXDG_OUTPUT_MANAGER_V1_INTERFACE: WlInterface = WlInterface {
+    name: c"zxdg_output_manager_v1".as_ptr(),
+    version: 3,
+    method_count: 2,
+    methods: XDG_OUTPUT_MGR_REQS.as_ptr(),
     event_count: 0,
     events: ptr::null(),
 };

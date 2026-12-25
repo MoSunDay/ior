@@ -40,7 +40,10 @@ pub struct CuiPresenter {
     pub has_wayland: bool,
     pub wl_output_w: i32,
     pub wl_output_h: i32,
+    pub wl_output_logical_w: i32,
+    pub wl_output_logical_h: i32,
     pub wl_output_scale: i32,
+    pub wl_output_exact_scale: f64,
     pub last_presented: Option<(u64, CuiRouteTarget, usize, CuiPlacement)>,
 }
 
@@ -61,7 +64,10 @@ pub fn new_presenter() -> CuiPresenter {
         has_wayland: false,
         wl_output_w: 1920,
         wl_output_h: 1080,
+        wl_output_logical_w: 0,
+        wl_output_logical_h: 0,
         wl_output_scale: 1,
+        wl_output_exact_scale: 0.0,
         last_presented: None,
     }
 }
@@ -86,18 +92,43 @@ pub fn attach_x11(pres: &mut CuiPresenter, x11: Option<CuiX11State>) {
     pres.last_presented = None;
 }
 
-/// Refreshes cached Wayland physical output dimensions, integer HiDPI scale,
-/// and seat pointer attachment.
+/// Refreshes cached Wayland physical output dimensions, integer & exact
+/// fractional HiDPI scale, and seat pointer attachment.
 pub fn sync_output_metrics(pres: &mut CuiPresenter, sess: &WlSession) {
+    let prev = (
+        pres.wl_output_w,
+        pres.wl_output_h,
+        pres.wl_output_logical_w,
+        pres.wl_output_logical_h,
+        pres.wl_output_scale,
+        pres.wl_output_exact_scale.to_bits(),
+    );
     if let Some(out) = sess.outputs.first() {
         pres.wl_output_scale = out.scale.max(1);
         pres.wl_output_w = if out.width > 0 { out.width } else { 1920 };
         pres.wl_output_h = if out.height > 0 { out.height } else { 1080 };
+        pres.wl_output_logical_w = out.logical_width;
+        pres.wl_output_logical_h = out.logical_height;
+        pres.wl_output_exact_scale = wl_session::output_exact_scale(out);
     } else {
         let (lw, lh, sc) = wl_session::primary_output_metrics(sess);
         pres.wl_output_scale = sc.max(1);
         pres.wl_output_w = lw * pres.wl_output_scale;
         pres.wl_output_h = lh * pres.wl_output_scale;
+        pres.wl_output_logical_w = 0;
+        pres.wl_output_logical_h = 0;
+        pres.wl_output_exact_scale = 0.0;
+    }
+    let next = (
+        pres.wl_output_w,
+        pres.wl_output_h,
+        pres.wl_output_logical_w,
+        pres.wl_output_logical_h,
+        pres.wl_output_scale,
+        pres.wl_output_exact_scale.to_bits(),
+    );
+    if next != prev {
+        pres.last_presented = None;
     }
     if pres.has_wayland && !sess.globals.seat.is_null() {
         unsafe { cui_wl::sync_seat_pointer(&mut pres.wl, sess.globals.seat_caps) };
@@ -148,6 +179,11 @@ pub fn present_for_ic(
     }
 
     let use_x11 = route == CuiRouteTarget::X11;
+    if use_x11 {
+        if let Some(x11) = pres.x11.as_mut() {
+            cui_x11::refresh_xft_dpi_if_unset(x11);
+        }
+    }
     let (screen_w, screen_h, scale) = compute_render_metrics(pres, use_x11, cursor.scale_factor);
     let sys_dark = if ctrl.engine.user_config.ui.theme == ior_config::UiTheme::Auto {
         cui_anchor::detect_linux_system_dark(&mut pres.dark_cache, now_ms)
@@ -316,6 +352,7 @@ fn compute_render_metrics(pres: &CuiPresenter, use_x11: bool, ic_scale: f64) -> 
                 has_wayland: pres.has_wayland,
                 wayland_output_w: pres.wl_output_w,
                 wayland_output_scale: pres.wl_output_scale,
+                wayland_exact_scale: pres.wl_output_exact_scale,
                 x11_screen_w: x11.screen_w,
                 x11_dpi_scale: x11.dpi_scale,
                 ic_scale_factor: ic_scale,
@@ -326,11 +363,17 @@ fn compute_render_metrics(pres: &CuiPresenter, use_x11: bool, ic_scale: f64) -> 
     if pres.has_wayland {
         let sc = pres.wl_output_scale.max(1);
         let scale = f64::from(sc).max(ic_scale).round().max(1.0);
-        return (
-            (pres.wl_output_w / sc).max(320),
-            (pres.wl_output_h / sc).max(240),
-            scale,
-        );
+        let lw = if pres.wl_output_logical_w > 0 {
+            pres.wl_output_logical_w
+        } else {
+            pres.wl_output_w / sc
+        };
+        let lh = if pres.wl_output_logical_h > 0 {
+            pres.wl_output_logical_h
+        } else {
+            pres.wl_output_h / sc
+        };
+        return (lw.max(320), lh.max(240), scale);
     }
     (1920, 1080, 1.0)
 }

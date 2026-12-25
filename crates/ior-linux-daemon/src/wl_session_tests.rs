@@ -96,6 +96,16 @@ fn registry_negotiates_v2_first_with_v1_fallback_and_output_metrics() {
 
     let mut sess = wl_session::new_mock_session(WlImMode::V2);
     assert_eq!(wl_session::primary_output_metrics(&sess), (1440, 960, 2));
+    assert_eq!(wl_session::output_exact_scale(&sess.outputs[0]), 0.0);
+    // Once zxdg_output_v1::logical_size arrives (2880x1920 @ 1.5x -> 1920x1280),
+    // exact fractional scale and logical dimensions match 1.5x (normal and rotated).
+    sess.outputs[0].logical_width = 1920;
+    sess.outputs[0].logical_height = 1280;
+    assert!((wl_session::output_exact_scale(&sess.outputs[0]) - 1.5).abs() < 1e-4);
+    assert_eq!(wl_session::primary_output_metrics(&sess), (1920, 1280, 2));
+    sess.outputs[0].logical_width = 1280;
+    sess.outputs[0].logical_height = 1920;
+    assert!((wl_session::output_exact_scale(&sess.outputs[0]) - 1.5).abs() < 1e-4);
     sess.globals.im_v1_name = Some(7);
     let mut ctrl = test_controller();
     sess.im_v2.events.push_back(ImV2Event::Activated);

@@ -18,6 +18,7 @@ pub struct X11ScaleInput {
     pub has_wayland: bool,
     pub wayland_output_w: i32,
     pub wayland_output_scale: i32,
+    pub wayland_exact_scale: f64,
     pub x11_screen_w: i32,
     pub x11_dpi_scale: f64,
     pub ic_scale_factor: f64,
@@ -58,6 +59,8 @@ pub fn compute_x11_pixel_scale(in_: X11ScaleInput) -> f64 {
             (f64::from(in_.wayland_output_w) / f64::from(in_.x11_screen_w)).max(1.0);
         let target = if in_.x11_dpi_scale > 0.5 {
             in_.x11_dpi_scale
+        } else if in_.wayland_exact_scale > 0.5 {
+            in_.wayland_exact_scale
         } else if in_.ic_scale_factor > 1.05 {
             in_.ic_scale_factor
         } else {
