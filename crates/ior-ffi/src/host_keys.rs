@@ -15,7 +15,7 @@
 
 use std::time::{Duration, Instant};
 
-use ::voice::hotkey::{MOD_ALT, MOD_CTRL, MOD_MASK, MOD_SUPER};
+use ::voice::hotkey::{MOD_ALT, MOD_CTRL, MOD_MASK, MOD_SHIFT, MOD_SUPER};
 
 use crate::engine_state::{self, IorEngine};
 use crate::ffi::keysym_to_char;
@@ -25,7 +25,7 @@ use crate::host_state::{
     ACT_FILTER_ONLY, ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_QUICK_ADD, ACT_SAVE_USERDB,
     ACT_UPDATE_UI, MODE_HINT_MS,
 };
-use crate::keysym::{XK_BACKSPACE, XK_ESCAPE, XK_SHIFT_L, XK_SHIFT_R};
+use crate::keysym::{XK_BACKSPACE, XK_ESCAPE, XK_KP_0, XK_KP_1, XK_KP_9, XK_SHIFT_L, XK_SHIFT_R};
 use crate::voice::{self, STATE_FINALIZING, STATE_RECORDING};
 
 /// X11 auto-repeat window after a consumed voice-key release (50 ms).
@@ -99,6 +99,12 @@ pub fn handle_key_event(
     if is_release {
         clear_suppressed_repeat(&mut engine.host, keysym);
         return prefix_actions;
+    }
+
+    // While composing (and voice idle), Ctrl+1..9/0 promotes a candidate to #1
+    // and Ctrl+Shift+1..9/0 moves it earlier by 1 slot (or demotes #1 to #2).
+    if let Some(actions) = handle_reorder_shortcut(engine, keysym, mods, is_repeat) {
+        return prefix_actions | actions;
     }
 
     // Application shortcuts (Ctrl/Alt/Cmd + key) pass straight through.
@@ -278,6 +284,58 @@ fn handle_voice_polish_key(
     actions |= host_panel::poll_voice(engine);
     actions |= host_panel::refresh_panel(engine);
     Some(actions)
+}
+
+fn handle_reorder_shortcut(
+    engine: &mut IorEngine,
+    keysym: u32,
+    mods: u32,
+    is_repeat: bool,
+) -> Option<u32> {
+    if engine.session.raw.is_empty() || voice::phase(&engine.voice) != 0 {
+        return None;
+    }
+    let clean_mods = mods & MOD_MASK;
+    if (clean_mods & (MOD_ALT | MOD_SUPER)) != 0 || (clean_mods & MOD_CTRL) == 0 {
+        return None;
+    }
+    let shift = (clean_mods & MOD_SHIFT) != 0;
+    let offset = digit_shortcut_offset(keysym, shift)?;
+    if is_repeat {
+        return Some(ACT_CONSUMED);
+    }
+    remember_suppressed_repeat(&mut engine.host, keysym);
+    if !shift {
+        return Some(host_panel::promote_candidate(engine, offset));
+    }
+    let size = engine.session.config.page_size.max(1);
+    let flat_index = engine.session.page * size + offset as usize;
+    let delta = if flat_index == 0 { 1 } else { -1 };
+    Some(host_panel::move_candidate(engine, offset, delta))
+}
+
+/// Maps top-row / keypad digits (plus US Shift-digit symbols when `shift` is
+/// held, since XKB translates `Ctrl+Shift+2` to `@`) to page-local `0..=9`.
+fn digit_shortcut_offset(keysym: u32, shift: bool) -> Option<u32> {
+    match keysym {
+        0x31..=0x39 => Some(keysym - 0x31),
+        0x30 | XK_KP_0 => Some(9),
+        XK_KP_1..=XK_KP_9 => Some(keysym - XK_KP_1),
+        _ if shift => match keysym {
+            0x21 => Some(0), // '!' -> 1
+            0x40 => Some(1), // '@' -> 2
+            0x23 => Some(2), // '#' -> 3
+            0x24 => Some(3), // '$' -> 4
+            0x25 => Some(4), // '%' -> 5
+            0x5E => Some(5), // '^' -> 6
+            0x26 => Some(6), // '&' -> 7
+            0x2A => Some(7), // '*' -> 8
+            0x28 => Some(8), // '(' -> 9
+            0x29 => Some(9), // ')' -> 0
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn handle_quick_add_hotkey(

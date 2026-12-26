@@ -32,7 +32,7 @@ use crate::width;
 /// paging math (still capped by `config.max_candidates` in `candidates`).
 /// rime's menu pages through dozens of candidates (`menu/page_size: 5`
 /// with many pages), so the flat window holds ten pages' worth.
-const FLAT_CANDIDATE_LIMIT: usize = 50;
+pub(crate) const FLAT_CANDIDATE_LIMIT: usize = 50;
 
 /// Minimum and maximum character lengths for multi-span auto-word formation.
 pub const AUTO_WORD_MIN_CHARS: usize = 2;
@@ -356,7 +356,7 @@ fn should_auto_learn_composed(s: &Session, full_key: &str, text: &str) -> bool {
 /// keys that do not literally cover the input, e.g. 简拼 `nh` -> `ni'hao`
 /// or prefix-fallback hits): those commit everything. In double-pinyin
 /// mode the covered syllables map back to two code letters each.
-fn uncovered_remainder(s: &Session, cand: &Candidate) -> Option<String> {
+pub(crate) fn uncovered_remainder(s: &Session, cand: &Candidate) -> Option<String> {
     let decode = decode_input(s);
     let mut pos = 0usize;
     let mut syllables = 0usize;
@@ -396,7 +396,7 @@ fn reset_composition(s: &mut Session) {
 
 /// Effective page size, never zero (a zero `config.page_size` degrades to
 /// one candidate per page rather than dividing by zero).
-fn page_size(s: &Session) -> usize {
+pub(crate) fn page_size(s: &Session) -> usize {
     s.config.page_size.max(1)
 }
 
@@ -498,6 +498,18 @@ pub fn delete_flat(s: &mut Session, flat_index: usize) -> DeleteOutcome {
     } else {
         DeleteOutcome::NotUserWord
     }
+}
+
+/// Promotes the flat-list candidate at `flat_index` directly to rank #1 of
+/// its key group (see [`crate::reorder::promote_flat`]).
+pub fn promote_flat(s: &mut Session, flat_index: usize) -> crate::reorder::ReorderOutcome {
+    crate::reorder::promote_flat(s, flat_index)
+}
+
+/// Moves the flat-list candidate at `flat_index` one slot earlier (`delta < 0`)
+/// or later (`delta > 0`) within its key group (see [`crate::reorder::move_flat`]).
+pub fn move_flat(s: &mut Session, flat_index: usize, delta: i32) -> crate::reorder::ReorderOutcome {
+    crate::reorder::move_flat(s, flat_index, delta)
 }
 
 /// Toggles Chinese/English mode. Switching to English with a pending
@@ -685,7 +697,7 @@ pub(crate) fn slot_cache_len(s: &Session) -> usize {
 /// double-pinyin expansion when a table is active. A transform that fails
 /// (odd length, unknown code, invalid syllable) keeps the raw letters so
 /// typing stays live.
-fn decode_input(s: &Session) -> String {
+pub(crate) fn decode_input(s: &Session) -> String {
     match (&s.config.double_pinyin, &s.dp_table) {
         (DoublePinyin::Off, _) | (_, None) => s.raw.clone(),
         (_, Some(table)) => double_pinyin::to_full(table, &s.raw).unwrap_or_else(|| s.raw.clone()),

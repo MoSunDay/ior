@@ -591,3 +591,53 @@ fn chinese_composition_and_commit_repeats_never_duplicate_or_leak() {
     assert_eq!(handle_key_event(&mut e, b'a' as u32, 0, false, false), 0);
     assert_eq!(handle_key_event(&mut e, b'a' as u32, 0, false, true), 0);
 }
+
+#[test]
+fn ctrl_digit_and_ctrl_shift_digit_reorder_candidates_while_composing() {
+    let tsv = "xian\t现\t900\nxian\t先\t800\nxian\t显\t700\nxian\t线\t600\n";
+    let dict = Dictionary::from_tsv(tsv).expect("dict");
+    let mut e = engine_state::new_engine_with(EngineConfig::default(), dict);
+
+    // Idle Ctrl+2 must still forward to applications untouched.
+    assert_eq!(
+        handle_key_event(&mut e, b'2' as u32, MOD_CTRL, false, false),
+        0
+    );
+
+    for ch in *b"xian" {
+        handle_key_event(&mut e, u32::from(ch), 0, false, false);
+    }
+    let cands = |e: &IorEngine| -> Vec<String> {
+        e.candidates_buf
+            .iter()
+            .map(|c| c.to_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(cands(&e), vec!["现", "先", "显", "线"]);
+
+    // Ctrl+3 promotes #3 ("显") directly to #1 and persists userdb.
+    let prom = handle_key_event(&mut e, b'3' as u32, MOD_CTRL, false, false);
+    assert_ne!(
+        prom & (ACT_CONSUMED | ACT_UPDATE_UI | ACT_HINT_TIMER | ACT_SAVE_USERDB),
+        0
+    );
+    assert_eq!(cands(&e), vec!["显", "现", "先", "线"]);
+    assert_eq!(panel_aux(&e), "置顶: 显");
+
+    // Ctrl+Shift+3 (XKB shifted '#') swaps #3 ("先") up one slot to #2.
+    let up = handle_key_event(&mut e, b'#' as u32, MOD_CTRL | MOD_SHIFT, false, false);
+    assert_ne!(up & (ACT_CONSUMED | ACT_SAVE_USERDB), 0);
+    assert_eq!(cands(&e), vec!["显", "先", "现", "线"]);
+    assert_eq!(panel_aux(&e), "前移: 先");
+
+    // Ctrl+Shift+1 (XKB shifted '!') demotes #1 ("显") down one slot to #2.
+    let down = handle_key_event(&mut e, b'!' as u32, MOD_CTRL | MOD_SHIFT, false, false);
+    assert_ne!(down & (ACT_CONSUMED | ACT_SAVE_USERDB), 0);
+    assert_eq!(cands(&e), vec!["先", "显", "现", "线"]);
+    assert_eq!(panel_aux(&e), "后移: 显");
+
+    // Space commits the newly #1 candidate ("先").
+    let sp = handle_key_event(&mut e, b' ' as u32, 0, false, false);
+    assert_ne!(sp & ACT_COMMIT, 0);
+    assert_eq!(host_state::take_commit(&mut e.host), "先");
+}

@@ -31,7 +31,9 @@ use std::collections::HashMap;
 
 use crate::beam_search::{build_lattice, search, SlotCache};
 use crate::config::FuzzyConfig;
-use crate::decoder::{candidates_with_combos, segmentation_combos_capped, Candidate};
+use crate::decoder::{
+    candidates_with_combos, segmentation_combos_capped, user_lookup_variants, Candidate,
+};
 use crate::dict::Dictionary;
 use crate::lexicon::Lexicon;
 use crate::lm::GramModel;
@@ -206,6 +208,43 @@ pub(crate) fn candidates_with_slot_cache(
         .take(limit)
         .map(|(_, _, text, pinyin)| Candidate { text, pinyin })
         .collect();
+    if let Some(u) = user {
+        let best_key = combos[0].join("'");
+        let exact_user = user_lookup_variants(u, fuzzy, &best_key);
+        if !exact_user.is_empty() {
+            let mut merged: Vec<Candidate> = Vec::with_capacity(limit);
+            if let Some(l) = lex {
+                for (hanzi, _prio, pinned) in crate::lexicon::lookup_variants(l, fuzzy, &best_key) {
+                    if pinned && merged.len() < limit && !merged.iter().any(|c| c.text == hanzi) {
+                        merged.push(Candidate {
+                            text: hanzi,
+                            pinyin: best_key.clone(),
+                        });
+                    }
+                }
+            }
+            for (hanzi, _freq) in exact_user {
+                if merged.len() >= limit {
+                    break;
+                }
+                if !merged.iter().any(|c| c.text == hanzi) {
+                    merged.push(Candidate {
+                        text: hanzi,
+                        pinyin: best_key.clone(),
+                    });
+                }
+            }
+            for cand in out {
+                if merged.len() >= limit {
+                    break;
+                }
+                if !merged.iter().any(|c| c.text == cand.text) {
+                    merged.push(cand);
+                }
+            }
+            out = merged;
+        }
+    }
     if out.len() < limit {
         for legacy in candidates_with_combos(dict, user, lex, fuzzy, raw, &combos, limit) {
             if out.len() >= limit {

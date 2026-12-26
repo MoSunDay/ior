@@ -52,6 +52,7 @@ mod prefix_image;
 mod prefix_image_build;
 mod prefix_index;
 pub mod punct;
+pub mod reorder;
 pub mod segmenter;
 pub mod session;
 mod session_cache;
@@ -112,12 +113,15 @@ pub use lexicon_rag::{
 pub use lexicon_store::{from_tsv as lexicon_from_tsv, to_tsv as lexicon_to_tsv, LEXICON_HEADER};
 pub use lm::{from_gram_bytes, GramModel, BACKOFF_PENALTY, GRAM_MAGIC, GRAM_ORDER, GRAM_VERSION};
 pub use punct::{map as punct_map, new as new_punct, reset as punct_reset, PunctOut, PunctState};
+pub use reorder::{
+    move_flat as reorder_move_flat, promote_flat as reorder_promote_flat, ReorderOutcome,
+};
 pub use segmenter::{best_segmentation, segmentations};
 pub use session::{
-    candidates as session_candidates, current_page, delete_flat, new_session, new_session_with,
-    next_page, normalized_key, page_count, preedit, prev_page, process_key, process_shift,
-    reset as reset_session, select_flat, set_double_pinyin, set_lexicon, toggle_ascii_punct,
-    DeleteOutcome, ProcessResult, Session,
+    candidates as session_candidates, current_page, delete_flat, move_flat, new_session,
+    new_session_with, next_page, normalized_key, page_count, preedit, prev_page, process_key,
+    process_shift, promote_flat, reset as reset_session, select_flat, set_double_pinyin,
+    set_lexicon, toggle_ascii_punct, DeleteOutcome, ProcessResult, Session,
 };
 pub use spelling::{initials_prefix, key_variants, syllable_variants};
 pub use syllable::{is_syllable, SYLLABLES};

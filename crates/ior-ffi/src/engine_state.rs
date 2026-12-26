@@ -14,6 +14,7 @@ use engine_core::annotator::PinyinAnnotator;
 use engine_core::config::EngineConfig;
 use engine_core::dict::Dictionary;
 use engine_core::lm::GramModel;
+use engine_core::reorder::ReorderOutcome;
 use engine_core::session::{self, ProcessResult, Session};
 use engine_core::user_dict::{self, UserDict};
 use ior_config as user_config;
@@ -248,6 +249,39 @@ pub fn delete_page_local(engine: &mut IorEngine, page_local_index: u32) -> i32 {
         session::DeleteOutcome::NotUserWord => 1,
         session::DeleteOutcome::OutOfRange => 2,
     }
+}
+
+/// Promotes the candidate at `page_local_index` of the current page to rank #1.
+pub fn promote_page_local(engine: &mut IorEngine, page_local_index: u32) -> ReorderOutcome {
+    let size = engine.session.config.page_size.max(1);
+    if page_local_index as usize >= size {
+        return ReorderOutcome::OutOfRange;
+    }
+    let flat_index = engine.session.page * size + page_local_index as usize;
+    let outcome = session::promote_flat(&mut engine.session, flat_index);
+    if matches!(outcome, ReorderOutcome::Moved { .. }) {
+        refresh(engine);
+    }
+    outcome
+}
+
+/// Moves the candidate at `page_local_index` by one slot (`delta < 0`: earlier,
+/// `delta > 0`: later) within its key group.
+pub fn move_page_local(
+    engine: &mut IorEngine,
+    page_local_index: u32,
+    delta: i32,
+) -> ReorderOutcome {
+    let size = engine.session.config.page_size.max(1);
+    if page_local_index as usize >= size {
+        return ReorderOutcome::OutOfRange;
+    }
+    let flat_index = engine.session.page * size + page_local_index as usize;
+    let outcome = session::move_flat(&mut engine.session, flat_index, delta);
+    if matches!(outcome, ReorderOutcome::Moved { .. }) {
+        refresh(engine);
+    }
+    outcome
 }
 
 /// Whether the session is in English (ASCII) mode.

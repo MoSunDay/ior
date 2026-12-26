@@ -5,14 +5,16 @@ use std::time::{Duration, Instant};
 
 use engine_core::annotator;
 use engine_core::lexicon::{self, default_scope, LexiconEntry, DEFAULT_PRIORITY};
+use engine_core::reorder::ReorderOutcome;
 use engine_core::session;
 use engine_core::width;
 
 use crate::engine_state::{self, IorEngine};
 use crate::host_keys::stop_voice_host_capture;
 use crate::host_state::{
-    self, ACT_DELETE_CHANGED, ACT_ERROR_TIMER, ACT_HINT_TIMER, ACT_PIN_CHANGED, ACT_SAVE_USERDB,
-    ACT_UPDATE_UI, ACT_WIDTH_CHANGED, MODE_HINT_MS, VOICE_ERROR_MS, VOICE_STREAM_PAINT_MS,
+    self, ACT_CONSUMED, ACT_DELETE_CHANGED, ACT_ERROR_TIMER, ACT_HINT_TIMER, ACT_PIN_CHANGED,
+    ACT_SAVE_USERDB, ACT_UPDATE_UI, ACT_WIDTH_CHANGED, MODE_HINT_MS, VOICE_ERROR_MS,
+    VOICE_STREAM_PAINT_MS,
 };
 use crate::voice::{self, STATE_ERROR, STATE_IDLE, STATE_RECORDING};
 
@@ -220,6 +222,33 @@ pub fn select_candidate(engine: &mut IorEngine, page_local_index: u32) -> u32 {
     }
     engine.host.transient_hint.clear();
     actions | refresh_panel(engine)
+}
+
+/// Promotes the candidate at `page_local_index` directly to rank #1 and
+/// schedules `userdb.tsv` persistence while keeping the composition active.
+pub fn promote_candidate(engine: &mut IorEngine, page_local_index: u32) -> u32 {
+    match engine_state::promote_page_local(engine, page_local_index) {
+        ReorderOutcome::Moved { text, .. } => {
+            engine.host.transient_hint = format!("置顶: {text}");
+            engine.host.hint_duration_ms = MODE_HINT_MS;
+            ACT_CONSUMED | ACT_UPDATE_UI | ACT_HINT_TIMER | ACT_SAVE_USERDB | refresh_panel(engine)
+        }
+        ReorderOutcome::Unchanged | ReorderOutcome::OutOfRange => ACT_CONSUMED,
+    }
+}
+
+/// Moves the candidate at `page_local_index` one slot earlier (`delta < 0`)
+/// or later (`delta > 0`) and persists the new ranking to `userdb.tsv`.
+pub fn move_candidate(engine: &mut IorEngine, page_local_index: u32, delta: i32) -> u32 {
+    match engine_state::move_page_local(engine, page_local_index, delta) {
+        ReorderOutcome::Moved { text, .. } => {
+            let dir = if delta < 0 { "前移" } else { "后移" };
+            engine.host.transient_hint = format!("{dir}: {text}");
+            engine.host.hint_duration_ms = MODE_HINT_MS;
+            ACT_CONSUMED | ACT_UPDATE_UI | ACT_HINT_TIMER | ACT_SAVE_USERDB | refresh_panel(engine)
+        }
+        ReorderOutcome::Unchanged | ReorderOutcome::OutOfRange => ACT_CONSUMED,
+    }
 }
 
 /// Toggles full-width mode from the menu/status area and sets the 1s hint.

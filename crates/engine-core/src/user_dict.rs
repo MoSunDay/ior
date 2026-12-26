@@ -66,6 +66,23 @@ pub fn learn(u: &mut UserDict, pinyin: &str, hanzi: &str) {
     add(u, &normalize_pinyin(pinyin), hanzi, 1);
 }
 
+/// Sets the exact frequency of `(pinyin, hanzi)` (inserting when unseen,
+/// removing via [`forget`] when `freq == 0`) and restores the sort invariant.
+pub fn set_freq(u: &mut UserDict, pinyin: &str, hanzi: &str, freq: u32) {
+    if freq == 0 {
+        forget(u, pinyin, hanzi);
+        return;
+    }
+    let key = normalize_pinyin(pinyin);
+    let vals = u.entries.entry(key).or_default();
+    match vals.iter_mut().find(|(h, _)| h == hanzi) {
+        Some((_, f)) => *f = freq,
+        None => vals.push((hanzi.to_string(), freq)),
+    }
+    sort_entries(vals);
+    u.revision = next_rev();
+}
+
 /// Adds `freq` to the `(key, hanzi)` entry (inserting it when unseen,
 /// saturating on overflow) and restores the sort invariant. `key` must
 /// already be normalized; shared by [`learn`], [`absorb`], snapshot

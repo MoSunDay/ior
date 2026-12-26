@@ -5,7 +5,7 @@
 //! voice hotkey toggle + Esc cancel, Backspace/Esc cancel, repeat ticks, and
 //! zero orphan key-release guarantees across both v1 and v2 frontends.
 
-use ::voice::hotkey::{KEY_GRAVE, MOD_CTRL};
+use ::voice::hotkey::{KEY_GRAVE, MOD_CTRL, MOD_SHIFT};
 use engine_core::config::EngineConfig;
 use engine_core::dict::Dictionary;
 use ior_config::Config;
@@ -309,4 +309,60 @@ fn wl_v2_e2e_compose_zero_orphan_release_and_repeat_timer() {
     let up_outs = wl_session_route::pump_im_events(&mut sess, &mut ctrl);
     assert!(up_outs.contains(&SessionOut::DisarmRepeat));
     let _ = wl_im_v1::repeat_period_ms(25);
+}
+
+#[test]
+fn shift_combos_question_mark_and_uppercase_forward_without_toggling_ascii() {
+    let mut ctrl = test_controller();
+    let mut sess = wl_session::new_mock_session(WlImMode::V1);
+    sess.im_v1.events.push_back(ImV1Event::Activated);
+    let _ = wl_session_route::pump_im_events(&mut sess, &mut ctrl);
+
+    for (keycode, sym) in [(53u32, b'?' as u32), (2, b'!' as u32), (30, b'A' as u32)] {
+        sess.im_v1.events.push_back(ImV1Event::Key {
+            serial: 1,
+            time: 100,
+            keycode: 42,
+            sym: XK_SHIFT_L,
+            mods: 0,
+            is_release: false,
+            is_repeat: false,
+        });
+        let shift_down = wl_session_route::pump_im_events(&mut sess, &mut ctrl);
+        assert!(shift_down
+            .iter()
+            .all(|o| !matches!(o, SessionOut::ForwardedKey { .. })));
+
+        let key_outs = push_v1_tap(&mut sess, &mut ctrl, keycode, sym, MOD_SHIFT);
+        assert_eq!(
+            key_outs,
+            vec![
+                SessionOut::ForwardedKey {
+                    keycode,
+                    sym,
+                    is_release: false,
+                },
+                SessionOut::ForwardedKey {
+                    keycode,
+                    sym,
+                    is_release: true,
+                },
+            ]
+        );
+
+        sess.im_v1.events.push_back(ImV1Event::Key {
+            serial: 2,
+            time: 110,
+            keycode: 42,
+            sym: XK_SHIFT_L,
+            mods: MOD_SHIFT,
+            is_release: true,
+            is_repeat: false,
+        });
+        let _ = wl_session_route::pump_im_events(&mut sess, &mut ctrl);
+        assert!(
+            !engine_state::ascii_mode(&ctrl.engine),
+            "Shift combo must not toggle Chinese/English mode"
+        );
+    }
 }
