@@ -203,8 +203,8 @@ pub(crate) fn layout_voice(m: &VoiceCardModel) -> LayoutScene {
 
     cur_y -= if !blocks.is_empty() { 8.0 } else { 10.0 };
 
-    let card_w = needed_w.clamp(VOICE_MIN_CARD_W, VOICE_MAX_CARD_W);
-    let card_h = (cur_y + CARD_PAD_Y - card_y).max(72.0);
+    let card_w = needed_w.clamp(VOICE_MIN_CARD_W, VOICE_MAX_CARD_W).ceil();
+    let card_h = (cur_y + CARD_PAD_Y - card_y).max(72.0).ceil();
     let card = rect(card_x, card_y, card_w, card_h);
     let inner_w = card_w - CARD_PAD_X * 2.0;
 

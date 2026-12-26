@@ -61,9 +61,9 @@ fn null_engine_is_safe_for_every_cui_symbol() {
         assert_eq!(ior_cui_voice_dock_mode(ptr::null()), 1);
         assert_eq!(ior_cui_is_voice_mode(ptr::null()), 0);
         assert_eq!(ior_engine_audio_level_packed(ptr::null()), 0);
-        assert!(ior_cui_shadow_pad_x() > 0.0);
-        assert!(ior_cui_shadow_pad_top() > 0.0);
-        assert!(ior_cui_shadow_pad_bottom() > 0.0);
+        assert_eq!(ior_cui_shadow_pad_x(), 0.0);
+        assert_eq!(ior_cui_shadow_pad_top(), 0.0);
+        assert_eq!(ior_cui_shadow_pad_bottom(), 0.0);
         assert!((ior_cui_user_scale(ptr::null()) - 1.0).abs() < 1e-6);
         let mut w = 99u32;
         let mut h = 99u32;

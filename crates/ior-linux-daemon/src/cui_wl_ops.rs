@@ -14,7 +14,9 @@ use crate::wl_im_proto::{
 use crate::wl_proto::{
     wl_display_flush, wl_display_get_error, wl_proxy_add_listener, wl_proxy_destroy,
     wl_proxy_get_version, wl_proxy_marshal_flags, wl_region_interface, wl_surface_interface,
-    WlDisplay, WlProxy, WL_MARSHAL_FLAG_DESTROY,
+    WlDisplay, WlProxy, WL_MARSHAL_FLAG_DESTROY, WL_SURFACE_ATTACH, WL_SURFACE_COMMIT,
+    WL_SURFACE_DAMAGE, WL_SURFACE_DAMAGE_BUFFER, WL_SURFACE_DESTROY, WL_SURFACE_SET_BUFFER_SCALE,
+    WL_SURFACE_SET_INPUT_REGION,
 };
 
 pub(crate) fn valid_frame_args(st: &CuiWlState, frame: CuiFrame<'_>) -> bool {
@@ -124,7 +126,11 @@ pub(crate) fn resolve_damage_rects(
     surface_ver: u32,
 ) -> (u32, [[i32; 4]; 4], usize) {
     let use_damage_buffer = surface_ver >= 4;
-    let dmg_op = if use_damage_buffer { 9 } else { 2 };
+    let dmg_op = if use_damage_buffer {
+        WL_SURFACE_DAMAGE_BUFFER
+    } else {
+        WL_SURFACE_DAMAGE
+    };
     let mut out = [[0i32; 4]; 4];
     if use_damage_buffer && same_surface_and_size && !dirty_rects.is_empty() {
         let mut n = 0usize;
@@ -182,7 +188,7 @@ pub(crate) fn destroy_wl_surface(surf: *mut WlProxy) {
         unsafe {
             wl_proxy_marshal_flags(
                 surf,
-                0,
+                WL_SURFACE_DESTROY,
                 ptr::null(),
                 wl_proxy_get_version(surf),
                 WL_MARSHAL_FLAG_DESTROY,
@@ -199,7 +205,7 @@ pub(crate) fn unmap_surface(display: *mut WlDisplay, surf: *mut WlProxy) {
         let ver = wl_proxy_get_version(surf);
         wl_proxy_marshal_flags(
             surf,
-            1,
+            WL_SURFACE_ATTACH,
             ptr::null(),
             ver,
             0,
@@ -207,7 +213,7 @@ pub(crate) fn unmap_surface(display: *mut WlDisplay, surf: *mut WlProxy) {
             0i32,
             0i32,
         );
-        wl_proxy_marshal_flags(surf, 6, ptr::null(), ver, 0);
+        wl_proxy_marshal_flags(surf, WL_SURFACE_COMMIT, ptr::null(), ver, 0);
         let _ = wl_display_flush(display);
     }
 }
@@ -241,7 +247,14 @@ pub(crate) fn apply_input_region(compositor: *mut WlProxy, surf: *mut WlProxy, p
                 p.input_h,
             );
         }
-        wl_proxy_marshal_flags(surf, 4, ptr::null(), wl_proxy_get_version(surf), 0, region);
+        wl_proxy_marshal_flags(
+            surf,
+            WL_SURFACE_SET_INPUT_REGION,
+            ptr::null(),
+            wl_proxy_get_version(surf),
+            0,
+            region,
+        );
         wl_proxy_marshal_flags(
             region,
             0,
@@ -283,16 +296,32 @@ pub(crate) fn commit_pixels_to_surface(
     unsafe {
         let ver = wl_proxy_get_version(surf);
         if ver >= 3 {
-            wl_proxy_marshal_flags(surf, 8, ptr::null(), ver, 0, buf_scale);
+            wl_proxy_marshal_flags(
+                surf,
+                WL_SURFACE_SET_BUFFER_SCALE,
+                ptr::null(),
+                ver,
+                0,
+                buf_scale,
+            );
         }
-        wl_proxy_marshal_flags(surf, 1, ptr::null(), ver, 0, slot.buffer, 0i32, 0i32);
+        wl_proxy_marshal_flags(
+            surf,
+            WL_SURFACE_ATTACH,
+            ptr::null(),
+            ver,
+            0,
+            slot.buffer,
+            0i32,
+            0i32,
+        );
         let (dmg_op, rects, count) =
             resolve_damage_rects(dirty_rects, width_px, height_px, same_surf_size, ver);
         for &[dx, dy, dw, dh] in &rects[..count] {
             wl_proxy_marshal_flags(surf, dmg_op, ptr::null(), ver, 0, dx, dy, dw, dh);
         }
         slot.busy = true;
-        wl_proxy_marshal_flags(surf, 6, ptr::null(), ver, 0);
+        wl_proxy_marshal_flags(surf, WL_SURFACE_COMMIT, ptr::null(), ver, 0);
         let _ = wl_display_flush(st.display);
     }
     st.last_committed_surf = surf;
@@ -387,7 +416,13 @@ pub(crate) fn ensure_layer_surface_async(
     apply_layer_placement(st, lw, lh, p);
     st.layer_configured = false;
     unsafe {
-        wl_proxy_marshal_flags(surf, 6, ptr::null(), wl_proxy_get_version(surf), 0);
+        wl_proxy_marshal_flags(
+            surf,
+            WL_SURFACE_COMMIT,
+            ptr::null(),
+            wl_proxy_get_version(surf),
+            0,
+        );
         let _ = wl_display_flush(st.display);
     }
     st.last_logical_w = lw;

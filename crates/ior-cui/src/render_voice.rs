@@ -52,7 +52,7 @@ fn render_voice_static_with_theme(
         .siri_palette_override
         .unwrap_or_else(|| siri_palette_for(scene.phase, theme.dark));
     let mut card_style = theme.card;
-    card_style.radius = 21.0;
+    card_style.radius = 12.0;
     card_style.ambient_glow = Some(siri.ambient_glow);
     card_style.border_top = lerp_color(card_style.border_top, siri.c0, 0.28);
     draw_liquid_glass_card(canvas, scene.card, &card_style, theme.dark, siri.c0);
@@ -182,7 +182,7 @@ fn render_voice_dynamic_with_theme(
         draw_animated_top_shimmer(
             canvas,
             scene.card,
-            21.0,
+            12.0,
             input.time_sec,
             (siri.c0, siri.c2),
             input.energy.rms,

@@ -8,11 +8,12 @@ use crate::model::{CandidateModel, CuiPanelModel, HitTarget};
 use crate::text::{ellipsize_end_px, ellipsize_start_px, measure_line, text_style, FontWeight};
 use crate::theme::SiriPhase;
 
-/// Outer transparent margin reserved around the glass card so multi-layer
-/// drop shadows and Siri ambient bloom never clip against surface edges.
-pub const SHADOW_PAD_X: f32 = 22.0;
-pub const SHADOW_PAD_TOP: f32 = 16.0;
-pub const SHADOW_PAD_BOTTOM: f32 = 28.0;
+/// Outer transparent margin around the glass card (`0.0` so compositor
+/// rounded-rect Dual-Kawase blur aligns pixel-for-pixel with the card edges
+/// without creating a frosted halo outside the card).
+pub const SHADOW_PAD_X: f32 = 0.0;
+pub const SHADOW_PAD_TOP: f32 = 0.0;
+pub const SHADOW_PAD_BOTTOM: f32 = 0.0;
 
 pub(crate) const CARD_PAD_X: f32 = 15.0;
 pub(crate) const CARD_PAD_Y: f32 = 12.0;
@@ -297,8 +298,10 @@ fn layout_candidate(m: &CandidateModel) -> LayoutScene {
         cur_y -= 8.0;
     }
 
-    let card_w = (content_w + CARD_PAD_X * 2.0).clamp(168.0, MAX_CAND_CARD_W);
-    let card_h = (cur_y + CARD_PAD_Y - card_y).max(44.0);
+    let card_w = (content_w + CARD_PAD_X * 2.0)
+        .clamp(168.0, MAX_CAND_CARD_W)
+        .ceil();
+    let card_h = (cur_y + CARD_PAD_Y - card_y).max(44.0).ceil();
     let card = rect(card_x, card_y, card_w, card_h);
 
     let mode_y = card_y + CARD_PAD_Y + 1.0;

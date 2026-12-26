@@ -46,24 +46,30 @@ pub fn draw_liquid_glass_card(
     dark: bool,
     bounce_tint: Color,
 ) {
-    draw_drop_shadow(
-        canvas,
-        r,
-        style.radius,
-        style.shadow_offset_y,
-        style.shadow_blur,
-        style.shadow_color,
-    );
-    draw_drop_shadow(
-        canvas,
-        r,
-        style.radius,
-        (style.shadow_offset_y * 0.35).max(1.5),
-        (style.shadow_blur * 0.32).max(3.0),
-        with_alpha(style.shadow_color, 0.78),
-    );
-    if let Some(glow) = style.ambient_glow.filter(|g| g.a > 0.002) {
-        draw_drop_shadow(canvas, r, style.radius + 2.5, 1.0, 16.0, glow);
+    let has_outer_margin = r.x >= 2.0
+        && r.y >= 2.0
+        && r.x + r.w + 2.0 <= canvas.logical_w as f32
+        && r.y + r.h + 2.0 <= canvas.logical_h as f32;
+    if has_outer_margin && style.shadow_color.a > 0.001 && style.shadow_blur > 0.0 {
+        draw_drop_shadow(
+            canvas,
+            r,
+            style.radius,
+            style.shadow_offset_y,
+            style.shadow_blur,
+            style.shadow_color,
+        );
+        draw_drop_shadow(
+            canvas,
+            r,
+            style.radius,
+            (style.shadow_offset_y * 0.35).max(1.5),
+            (style.shadow_blur * 0.32).max(3.0),
+            with_alpha(style.shadow_color, 0.78),
+        );
+        if let Some(glow) = style.ambient_glow.filter(|g| g.a > 0.002) {
+            draw_drop_shadow(canvas, r, style.radius + 2.5, 1.0, 16.0, glow);
+        }
     }
 
     fill_liquid_glass_body(canvas, r, style, dark, bounce_tint);

@@ -20,6 +20,16 @@ pub const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
 pub const WL_OUTPUT_MODE_CURRENT: u32 = 0x1;
 pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
+// `wl_surface` request opcodes (from `wayland-client-protocol.h`).
+pub const WL_SURFACE_DESTROY: u32 = 0;
+pub const WL_SURFACE_ATTACH: u32 = 1;
+pub const WL_SURFACE_DAMAGE: u32 = 2;
+pub const WL_SURFACE_SET_OPAQUE_REGION: u32 = 4;
+pub const WL_SURFACE_SET_INPUT_REGION: u32 = 5;
+pub const WL_SURFACE_COMMIT: u32 = 6;
+pub const WL_SURFACE_SET_BUFFER_SCALE: u32 = 8;
+pub const WL_SURFACE_DAMAGE_BUFFER: u32 = 9;
+
 #[repr(C)]
 pub struct WlDisplay {
     _private: [u8; 0],

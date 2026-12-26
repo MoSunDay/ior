@@ -176,6 +176,16 @@ fn write_slot_canvas_u32_handles_exact_pad_and_crop_and_damage_rects() {
     let (op_v3, rects_v3, n_v3) = resolve_damage_rects(&partial, 300, 200, true, 3);
     assert_eq!((op_v3, n_v3), (2, 1));
     assert_eq!(rects_v3[0], [0, 0, 300, 200]);
+
+    // Guard against the Wayland `wl_surface` opcode off-by-one (`set_opaque_region` == 4 vs
+    // `set_input_region` == 5): sending the card rect to opcode 4 causes GLES compositors to
+    // treat the 4 transparent rounded corners as opaque black.
+    assert_eq!(crate::wl_proto::WL_SURFACE_SET_OPAQUE_REGION, 4);
+    assert_eq!(crate::wl_proto::WL_SURFACE_SET_INPUT_REGION, 5);
+    assert_ne!(
+        crate::wl_proto::WL_SURFACE_SET_INPUT_REGION,
+        crate::wl_proto::WL_SURFACE_SET_OPAQUE_REGION
+    );
 }
 
 #[test]

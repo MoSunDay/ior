@@ -108,7 +108,11 @@ fn text_wrapping_and_cjk_measurement_are_consistent() {
 fn candidate_layout_hit_testing_and_visual_themes() {
     let model = CuiPanelModel::Candidate(sample_candidate_model());
     let scene = compute_layout(&model);
-    assert!(scene.logical_w >= 260 && scene.logical_h >= 90);
+    assert!(scene.logical_w >= 260 && scene.logical_h >= 64);
+    assert_eq!(scene.card_rect.x, 0.0);
+    assert_eq!(scene.card_rect.y, 0.0);
+    assert_eq!(scene.card_rect.w as u32, scene.logical_w);
+    assert_eq!(scene.card_rect.h as u32, scene.logical_h);
 
     let LayoutKind::Candidate(ref cand) = scene.kind else {
         panic!("expected candidate scene");
@@ -145,6 +149,26 @@ fn candidate_layout_hit_testing_and_visual_themes() {
             hovered: HitTarget::Candidate(1),
             ..CuiFrameInput::default()
         },
+    );
+    // Rounded 12px card keeps all 4 outer corners 100% transparent (zero black shadow),
+    // with clean crisp card body (no reliance on compositor backdrop blur).
+    let (w, h) = (canvas.width as usize, canvas.height as usize);
+    for (label, idx) in [
+        ("top-left", 0usize),
+        ("top-right", w - 1),
+        ("bottom-left", (h - 1) * w),
+        ("bottom-right", h * w - 1),
+    ] {
+        assert_eq!(
+            (canvas.pixels[idx] >> 24) & 0xFF,
+            0,
+            "{label} corner must be 100% transparent"
+        );
+    }
+    let inner_a = (canvas.pixels[(24 * canvas.width + canvas.width - 12) as usize] >> 24) & 0xFF;
+    assert!(
+        inner_a >= 210,
+        "rounded non-blurred card body should be crisp and opaque, got alpha={inner_a}"
     );
     let dark_png = encode_png(&flatten_over_bg(&canvas, rgb8(30, 38, 56)));
     assert!(dark_png.len() > 20_000);
